@@ -1,0 +1,148 @@
+{
+  "manifestVersion": 2,
+  "id": "turn-metrics",
+  "name": "对话速率与用量",
+  "version": "1.0.0",
+  "execution": "trusted-worker",
+  "description": "在底部状态栏实时显示当前对话的 Token 用量、缓存命中率、回合数、TTFT 首字延迟与生成速率（tok/s），点击可打开详情面板；支持 Antigravity、Claude Code、Codex、OpenCode、Gemini CLI 与 pi。",
+  "license": "MIT",
+  "repository": "https://github.com/lciop123/orca-turn-metrics",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "statusBarItems": [
+      {
+        "id": "metrics",
+        "text": "0 tokens • 0% 缓存 │ 0 回合 │ TTFT -- │ -- tok/s",
+        "icon": "bar-chart-3",
+        "tone": "neutral",
+        "tooltip": "对话实时速率与用量（点击查看详情）",
+        "command": "turn-metrics.openPanel"
+      }
+    ],
+    "panels": [
+      {
+        "id": "turn-metrics",
+        "title": "对话速率与用量",
+        "icon": "bar-chart-3",
+        "entry": "panel/index.html"
+      }
+    ],
+    "commands": [
+      {
+        "id": "turn-metrics.openPanel",
+        "title": "打开对话速率与用量面板"
+      },
+      {
+        "id": "turn-metrics.refresh",
+        "title": "立即刷新对话速率与用量"
+      }
+    ],
+    "settings": [
+      {
+        "key": "tokenScope",
+        "title": "状态栏 Tokens 口径",
+        "description": "选择状态栏左侧显示的 Token 与缓存率口径：会话累计（与回合数对齐）、最近一回合，或最新上下文窗口大小。",
+        "type": "string",
+        "enum": [
+          "session",
+          "turn",
+          "context"
+        ],
+        "default": "session"
+      },
+      {
+        "key": "showAgentPrefix",
+        "title": "状态栏显示 Agent 前缀",
+        "description": "开启后在状态栏指标前显示简短 Agent 标签（如 AGY、CC、CDX、OC、GEM、pi），关闭则保持与极简风格一致。",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "pollIntervalSec",
+        "title": "后台刷新间隔（秒）",
+        "description": "定时扫描活跃会话的时间间隔（单位秒，最小 2 秒，默认 3 秒；配合文件监听实时更新）。",
+        "type": "number",
+        "default": 3
+      },
+      {
+        "key": "opencodeDbPath",
+        "title": "OpenCode 数据库路径（可选）",
+        "description": "留空默认读取 ~/.local/share/opencode/opencode.db。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "piSessionsPath",
+        "title": "pi 会话目录（可选）",
+        "description": "留空默认读取 ~/.pi/agent/sessions。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "enableAntigravity",
+        "title": "启用 Antigravity",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableClaude",
+        "title": "启用 Claude Code",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableCodex",
+        "title": "启用 Codex",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableOpenCode",
+        "title": "启用 OpenCode",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableGemini",
+        "title": "启用 Gemini CLI",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enablePi",
+        "title": "启用 pi",
+        "type": "boolean",
+        "default": true
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "history:read"
+    }
+  ]
+}

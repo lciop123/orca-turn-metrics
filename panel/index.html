@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>对话速率与用量</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <main class="shell">
+    <header class="hdr">
+      <div class="hdr-left">
+        <span class="hdr-title">对话速率与用量</span>
+        <span class="badge live" id="liveBadge" style="display:none">生成中</span>
+        <span class="badge mode" id="modeBadge" style="display:none"></span>
+      </div>
+      <div class="hdr-actions">
+        <button class="btn-icon" id="followBtn" title="自动跟随当前工作区" style="display:none">跟随工作区</button>
+        <button class="btn-icon" id="refreshBtn" title="立即刷新">刷新</button>
+      </div>
+    </header>
+
+    <!-- 像素级复刻的状态栏卡片 -->
+    <section class="hero-bar" id="heroBar" aria-label="实时状态栏预览">
+      <div class="hero-icon" aria-hidden="true">
+        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+          <path d="M2.5 2.5v11h11"/>
+          <path d="M5.5 10.5v-3"/>
+          <path d="M8.5 10.5V5.5"/>
+          <path d="M11.5 10.5v-4"/>
+        </svg>
+      </div>
+      <span class="vsep"></span>
+      <div class="seg-tok">
+        <span id="mTokens">0 tokens</span>
+        <span class="dot-blue"></span>
+        <span id="mCache">0% 缓存</span>
+      </div>
+      <span class="vsep"></span>
+      <div class="seg-val" id="mTurns">0 回合</div>
+      <span class="vsep"></span>
+      <div class="seg-val" id="mTtft">TTFT --</div>
+      <span class="vsep"></span>
+      <div class="seg-val" id="mTps">-- tok/s</div>
+    </section>
+
+    <!-- 口径切换与状态栏前缀 -->
+    <section class="controls">
+      <div class="seg-ctrl" id="scopeCtrl">
+        <button data-scope="session" class="on">会话累计</button>
+        <button data-scope="turn">最近回合</button>
+        <button data-scope="context">当前上下文</button>
+      </div>
+      <label class="chk">
+        <input type="checkbox" id="prefixChk">
+        <span>状态栏加 Agent 前缀</span>
+      </label>
+    </section>
+
+    <!-- 当前会话摘要 -->
+    <section class="card" id="activeCard">
+      <div class="session-head">
+        <span class="agent-pill" id="agentPill">--</span>
+        <span class="model-name" id="modelName">--</span>
+        <span class="spacer"></span>
+        <span class="muted" id="updatedAt">--</span>
+      </div>
+      <div class="session-title" id="sessionTitle">等待会话数据…</div>
+      <div class="session-cwd muted" id="sessionCwd"></div>
+
+      <div class="grid-4">
+        <div class="stat">
+          <span class="k">输入 / 未命中</span>
+          <span class="v" id="sInput">0</span>
+        </div>
+        <div class="stat">
+          <span class="k">缓存命中</span>
+          <span class="v accent" id="sCached">0</span>
+        </div>
+        <div class="stat">
+          <span class="k">输出（含思考）</span>
+          <span class="v" id="sOutput">0</span>
+        </div>
+        <div class="stat">
+          <span class="k">会话均值</span>
+          <span class="v" id="sAvg">--</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 回合明细 -->
+    <section class="card">
+      <div class="sec-hd">
+        <span>回合明细</span>
+        <span class="muted" id="turnSummary"></span>
+      </div>
+      <div class="turn-list" id="turnList">
+        <div class="empty muted">暂无回合记录</div>
+      </div>
+    </section>
+
+    <!-- 全 Agent 近期会话列表 -->
+    <section class="card">
+      <div class="sec-hd">
+        <span>全部 Agent 近期会话</span>
+        <span class="muted" id="sessionCount">0 个</span>
+      </div>
+      <div class="sess-list" id="sessList">
+        <div class="empty muted">暂无可用会话</div>
+      </div>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

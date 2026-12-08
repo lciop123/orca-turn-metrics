@@ -1,0 +1,49 @@
+# 对话速率与用量 (`turn-metrics`)
+
+An [Orca](https://onorca.dev) plugin that displays live per-session token usage, prompt cache hit rate, turn count, TTFT (Time To First Token), and output generation speed (`tok/s`) directly in Orca's status bar and a companion sidebar panel.
+
+在 Orca 底部状态栏和右侧详情面板中，按会话独立实时显示当前对话的 **Token 用量、缓存命中率、回合数、TTFT（首字延迟）与生成速率（`tok/s`）**。
+
+```text
+📊 105.7k tokens • 63% 缓存 │ 4 回合 │ TTFT 4.7s │ 187.3 tok/s
+```
+
+## Features / 功能特性
+
+- **Per-session independent tracking / 每会话独立计数**：切换不同工作区或同目录下的不同 Orca 会话时，自动精确切换到该会话自身的数据，互不串台；新建空会话归零显示。
+- **Multi-Agent support / 全面支持 6 类主流 Agent**：
+  | Agent | Local data source (read-only) | Metrics |
+  | :--- | :--- | :--- |
+  | **Antigravity** | `~/.gemini/antigravity-cli/brain` & Orca `agy-sessions` + `conversations/*.db` | Tokens, Cache %, Turns, TTFT, tok/s |
+  | **Claude Code** | `~/.claude/projects/**/*.jsonl` | Tokens, Cache %, Turns, TTFT, tok/s |
+  | **Codex** | `~/.codex/sessions` & Orca `codex-runtime-home` | Tokens, Cache %, Turns, TTFT, tok/s |
+  | **OpenCode** | `~/.local/share/opencode/opencode.db` | Tokens, Cache %, Turns, TTFT, live tok/s |
+  | **Gemini CLI** | `~/.gemini/tmp/*/chats/*.json` | Tokens, Cache %, Turns, tok/s |
+  | **pi** | `~/.pi/agent/sessions/**/*.jsonl` | Tokens, Cache %, Turns, tok/s |
+- **Flexible token scopes / 三种口径一键切换**：支持在面板或设置中切换 **会话累计**、**最近回合**、**当前上下文**，以及是否在状态栏显示 Agent 前缀（`[AGY]`/`[CC]`/`[CDX]`/`[OC]`/`[GEM]`/`[pi]`）。
+- **Detail sidebar panel / 详情面板**：点击底部状态栏即可打开右侧面板，查看输入/缓存/输出明细、每轮独立 TTFT 与速率、以及全部 Agent 近期会话切换器。
+- **Forward-compatible with focused-tab API / 向前兼容聚焦标签页 API**：已预留兼容 Orca 即将推出的 `activeAgent` / `activeSessionId` 聚焦会话上下文。
+- **Zero dependencies & 100% local read-only / 零外部依赖、纯本地只读**：仅使用 Node.js 内置模块（含 `node:sqlite`），绝不修改任何会话数据库，不发起任何网络请求，不上传任何数据。
+
+## Installation / 安装方式
+
+### From Orca Community Plugins / 从社区插件市场安装
+1. Open Orca **Settings → Plugins** (`Ctrl + ,` / `Cmd + ,`)
+2. Search for **`对话速率与用量`** (`lciop123.turn-metrics`) and click **Install**
+
+### Or via Orca CLI / 或通过命令行安装
+```bash
+orca plugin install https://github.com/lciop123/orca-turn-metrics.git
+```
+
+## Development & Testing / 开发与测试
+
+```bash
+npm test
+orca plugin validate .
+orca plugin check .
+```
+
+## License
+
+[MIT](./LICENSE)

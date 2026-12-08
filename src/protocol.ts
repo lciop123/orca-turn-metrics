@@ -1,0 +1,176 @@
+export type AgentSource = 'antigravity' | 'claude' | 'codex' | 'opencode' | 'gemini' | 'pi'
+
+export type TokenScope = 'session' | 'turn' | 'context'
+
+export type FollowMode =
+  | 'pinned'
+  | 'focused-session'
+  | 'workspace-active'
+  | 'workspace-recent'
+  | 'workspace-empty'
+  | 'global-fallback'
+
+export const ALL_SOURCES: AgentSource[] = [
+  'antigravity',
+  'claude',
+  'codex',
+  'opencode',
+  'gemini',
+  'pi'
+]
+
+export const SOURCE_LABELS: Record<AgentSource, { name: string; tag: string; color: string }> = {
+  antigravity: { name: 'Antigravity', tag: 'AGY', color: '#38bdf8' },
+  claude: { name: 'Claude Code', tag: 'CC', color: '#ff8b6b' },
+  codex: { name: 'Codex', tag: 'CDX', color: '#34d399' },
+  opencode: { name: 'OpenCode', tag: 'OC', color: '#60a5fa' },
+  gemini: { name: 'Gemini CLI', tag: 'GEM', color: '#c084fc' },
+  pi: { name: 'pi', tag: 'pi', color: '#fbbf24' }
+}
+
+export interface TurnMetric {
+  turnIndex: number
+  startedAt: number
+  endedAt: number
+  model?: string
+  input: number
+  cached: number
+  cacheWrite: number
+  output: number
+  reasoning: number
+  /** First-token latency (ms) from user/request start to first response token. */
+  ttftMs: number | null
+  /** Effective generation duration (ms) used for tok/s calculation. */
+  genMs: number | null
+  /** Total step/turn wall duration (ms). */
+  durMs: number | null
+  tps: number | null
+  live: boolean
+}
+
+export interface ContextSnapshot {
+  input: number
+  cached: number
+  cacheWrite: number
+  output: number
+  reasoning: number
+  totalTokens: number
+  cachePct: number
+}
+
+export interface SessionMetrics {
+  key: string
+  source: AgentSource
+  sessionId: string
+  title: string
+  cwd?: string
+  branch?: string
+  model?: string
+  updatedAt: number
+  running: boolean
+  turnCount: number
+  /** Cumulative totals across all turns in this session. */
+  totals: ContextSnapshot
+  /** Latest turn aggregated totals (all model calls within the last user turn). */
+  latestTurn: TurnMetric | null
+  /** Latest single model call context footprint. */
+  latestContext: ContextSnapshot | null
+  /** Session-wide average speed across timed turns. */
+  avgTps: number | null
+  avgTtftMs: number | null
+  /** Recent turns (newest first, up to 30). */
+  turns: TurnMetric[]
+  /** Whether this session belongs to the currently focused workspace. */
+  inFocusedWorkspace?: boolean
+}
+
+export interface PluginConfig {
+  tokenScope: TokenScope
+  showAgentPrefix: boolean
+  pollIntervalSec: number
+  opencodeDbPath: string
+  piSessionsPath: string
+  enabledSources: Record<AgentSource, boolean>
+}
+
+export interface MetricsStatePayload {
+  updatedAt: number
+  focusedWorkspace: {
+    id?: string
+    name?: string
+    path?: string
+    branch?: string
+  } | null
+  config: PluginConfig
+  selectedKey: string | null
+  pinnedKey: string | null
+  followMode: FollowMode
+  active: SessionMetrics | null
+  sessions: SessionMetrics[]
+  statusBarText: string
+  statusBarTone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+}
+
+export function calcCachePct(input: number, cached: number, cacheWrite = 0): number {
+  const denom = Math.max(0, input) + Math.max(0, cached) + Math.max(0, cacheWrite)
+  if (denom <= 0) return 0
+  return Math.min(100, Math.max(0, Math.round((Math.max(0, cached) / denom) * 100)))
+}
+
+export function fmtTokens(n: number): string {
+  const v = Math.max(0, Number.isFinite(n) ? n : 0)
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(v >= 10_000_000 ? 1 : 2)}M`
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`
+  return String(Math.round(v))
+}
+
+export function fmtTtft(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return 'TTFT --'
+  if (ms < 1000) return `TTFT ${Math.round(ms)}ms`
+  return `TTFT ${(ms / 1000).toFixed(1)}s`
+}
+
+export function fmtTps(tps: number | null | undefined, live = false): string {
+  if (tps == null || !Number.isFinite(tps) || tps <= 0) return '-- tok/s'
+  return `${live ? '~' : ''}${tps.toFixed(1)} tok/s`
+}
+
+export function pickScopeNumbers(
+  session: SessionMetrics,
+  scope: TokenScope
+): { tokens: number; cachePct: number } {
+  if (scope === 'context' && session.latestContext) {
+    return {
+      tokens: session.latestContext.totalTokens,
+      cachePct: session.latestContext.cachePct
+    }
+  }
+  if (scope === 'turn' && session.latestTurn) {
+    const t = session.latestTurn
+    return {
+      tokens: t.input + t.cached + t.cacheWrite + t.output,
+      cachePct: calcCachePct(t.input, t.cached, t.cacheWrite)
+    }
+  }
+  return {
+    tokens: session.totals.totalTokens,
+    cachePct: session.totals.cachePct
+  }
+}
+
+export function formatStatusBarText(
+  session: SessionMetrics | null,
+  scope: TokenScope,
+  showAgentPrefix: boolean
+): string {
+  if (!session) {
+    return '0 tokens • 0% 缓存 │ 0 回合 │ TTFT -- │ -- tok/s'
+  }
+  const { tokens, cachePct } = pickScopeNumbers(session, scope)
+  const latest = session.latestTurn
+  const ttftStr = fmtTtft(latest?.ttftMs ?? session.avgTtftMs)
+  const tpsStr = fmtTps(latest?.tps ?? session.avgTps, Boolean(latest?.live))
+  const core = `${fmtTokens(tokens)} tokens • ${cachePct}% 缓存 │ ${session.turnCount} 回合 │ ${ttftStr} │ ${tpsStr}`
+  if (!showAgentPrefix) return core
+  return `[${SOURCE_LABELS[session.source].tag}] ${core}`
+}

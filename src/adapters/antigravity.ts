@@ -1,0 +1,333 @@
+import fs from 'node:fs'
+import { createRequire } from 'node:module'
+import path from 'node:path'
+import type { SessionMetrics } from '../protocol.ts'
+import {
+  buildSessionMetrics,
+  defaultHomeDir,
+  listRecentFiles,
+  normalizeModelName,
+  orcaAppDataRoots,
+  parseIsoMs,
+  statSafe,
+  type RawStep
+} from './common.ts'
+
+export type StepTiming = { startMs?: number; firstMs?: number; endMs?: number; ttftMs?: number; genMs?: number; durMs?: number }
+export type AgyDbInfo = { cwd?: string; timings: Map<number, StepTiming> }
+
+function readVarint(buf: Uint8Array, pos: number): [number, number] {
+  let res = 0n
+  let shift = 0n
+  while (pos < buf.length) {
+    const b = buf[pos++]
+    res |= BigInt(b & 0x7f) << shift
+    if ((b & 0x80) === 0) return [Number(res), pos]
+    shift += 7n
+  }
+  return [Number(res), pos]
+}
+
+function asTimestampMs(buf: Uint8Array): number | undefined {
+  let pos = 0
+  let sec = 0
+  let nanos = 0
+  while (pos < buf.length) {
+    const [tag, p1] = readVarint(buf, pos)
+    pos = p1
+    const fn = tag >>> 3
+    const wt = tag & 7
+    if (wt === 0) {
+      const [v, p2] = readVarint(buf, pos)
+      pos = p2
+      if (fn === 1) sec = v
+      else if (fn === 2) nanos = v
+    } else break
+  }
+  return sec > 1e9 && sec < 3e9 ? Math.round(sec * 1000 + nanos / 1e6) : undefined
+}
+
+function parseStepMetadata(buf: Uint8Array): StepTiming {
+  let pos = 0
+  const tsMap = new Map<number, number>()
+  while (pos < buf.length) {
+    const [tag, p1] = readVarint(buf, pos)
+    pos = p1
+    const fn = tag >>> 3
+    const wt = tag & 7
+    if (wt === 0) [, pos] = readVarint(buf, pos)
+    else if (wt === 2) {
+      const [len, p2] = readVarint(buf, pos)
+      pos = p2
+      const sub = buf.subarray(pos, pos + len)
+      pos += len
+      if (fn === 1 || fn === 6 || fn === 7 || fn === 8) {
+        const ms = asTimestampMs(sub)
+        if (ms) tsMap.set(fn, ms)
+      }
+    } else if (wt === 1) pos += 8
+    else if (wt === 5) pos += 4
+    else break
+  }
+  const startMs = tsMap.get(1)
+  const firstMs = tsMap.get(6)
+  const endMs = tsMap.get(7) || tsMap.get(8)
+  const ttftMs = startMs && firstMs && firstMs >= startMs ? firstMs - startMs : undefined
+  const durMs = startMs && endMs && endMs >= startMs ? endMs - startMs : undefined
+  const genMs = firstMs && endMs && endMs > firstMs ? endMs - firstMs : undefined
+  return { startMs, firstMs, endMs, ttftMs, genMs, durMs }
+}
+
+const dbMemo = new Map<string, { sig: number; info: AgyDbInfo }>()
+const req = createRequire(import.meta.url)
+
+function readAntigravityDb(transcriptPath: string, convId: string): AgyDbInfo {
+  const timings = new Map<number, StepTiming>()
+  const dbPath = path.resolve(path.dirname(transcriptPath), '../../../../conversations', `${convId}.db`)
+  if (!fs.existsSync(dbPath)) return { timings }
+  try {
+    const dbStat = fs.statSync(dbPath)
+    const walPath = `${dbPath}-wal`
+    const walMtime = fs.existsSync(walPath) ? fs.statSync(walPath).mtimeMs : 0
+    const sig = Math.round(dbStat.mtimeMs + walMtime)
+    const hit = dbMemo.get(dbPath)
+    if (hit && hit.sig === sig) return hit.info
+
+    const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o: object) => any }
+    const db = new DatabaseSync(dbPath, { open: true, readOnly: true })
+    let cwd: string | undefined
+    try {
+      const meta = db.prepare("SELECT data FROM trajectory_metadata_blob WHERE id='main'").get() as
+        | { data?: Uint8Array }
+        | undefined
+      if (meta?.data) {
+        const str = Buffer.from(meta.data).toString('utf8')
+        const m = str.match(/file:\/\/(\/(?:[A-Za-z]:)?[^\x00-\x1f"<>|]+)/)
+        if (m?.[1]) {
+          let decoded = m[1].replace(/^\/([A-Za-z]:)/, '$1').trim()
+          try {
+            if (/%[0-9a-f]{2}/i.test(decoded)) decoded = decodeURIComponent(decoded)
+          } catch {
+            /* ignore */
+          }
+          cwd = decoded
+        }
+      }
+      const rows = db.prepare('SELECT idx, metadata FROM steps').all() as {
+        idx: number
+        metadata?: Uint8Array
+      }[]
+      for (const r of rows) {
+        if (r.metadata) timings.set(Number(r.idx), parseStepMetadata(r.metadata))
+      }
+    } finally {
+      db.close()
+    }
+    const info: AgyDbInfo = { cwd, timings }
+    if (dbMemo.size > 200) dbMemo.clear()
+    dbMemo.set(dbPath, { sig, info })
+    return info
+  } catch {
+    return { timings }
+  }
+}
+
+function extractWorkspaceFromText(text: string): string | undefined {
+  const m1 = text.match(/Active Workspaces:\s*\n-\s*([^\r\n"<]+)/)
+  if (m1?.[1]) return m1[1].trim()
+  const m2 = text.match(/Command Working Directory:\s*([^\r\n"<]+)/)
+  return m2?.[1]?.trim()
+}
+
+function extractRequestTitle(text: string): string | undefined {
+  const unescaped = text.replace(/\\r/g, '').replace(/\\n/g, '\n').replace(/\\"/g, '"')
+  const m = unescaped.match(/<USER_REQUEST>\s*([\s\S]*?)(?:<\/USER_REQUEST>|$)/)
+  if (m?.[1]) {
+    const lines = m[1]
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l && !l.startsWith('The saved chat history') && !l.startsWith('```'))
+    const candidate = lines[lines.length - 1] || lines[0]
+    if (candidate) return candidate
+  }
+  return undefined
+}
+
+function discoverBrainDirs(homeDir: string): string[] {
+  const dirs: string[] = []
+  const cliBrain = path.join(homeDir, '.gemini', 'antigravity-cli', 'brain')
+  if (fs.existsSync(cliBrain)) dirs.push(cliBrain)
+
+  for (const appRoot of orcaAppDataRoots(homeDir)) {
+    const agySessions = path.join(appRoot, 'agy-sessions')
+    if (!fs.existsSync(agySessions)) continue
+    try {
+      for (const ent of fs.readdirSync(agySessions, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue
+        const b = path.join(agySessions, ent.name, 'brain')
+        if (fs.existsSync(b)) dirs.push(b)
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return dirs
+}
+
+const sessionCache = new Map<string, { sig: string; session: SessionMetrics | null }>()
+
+export function parseAntigravityFile(filePath: string, mtimeMs: number): SessionMetrics | null {
+  const normPath = filePath.replace(/\\/g, '/')
+  const convMatch = normPath.match(/\/brain\/([^/]+)\/\.system_generated\//)
+  const convId = convMatch?.[1] || path.basename(path.dirname(filePath))
+  const dbPath = path.resolve(path.dirname(filePath), '../../../../conversations', `${convId}.db`)
+  const dbSt = statSafe(dbPath)
+  const walSt = statSafe(`${dbPath}-wal`)
+  const st = statSafe(filePath)
+  if (!st) return null
+
+  const sig = `${st.size}:${Math.round(st.mtimeMs)}:${Math.round(dbSt?.mtimeMs || 0)}:${Math.round(walSt?.mtimeMs || 0)}`
+  const cached = sessionCache.get(filePath)
+  if (cached && cached.sig === sig) return cached.session
+
+  const dbInfo = readAntigravityDb(filePath, convId)
+  let cwd = dbInfo.cwd
+  let title = ''
+  let turnCount = 0
+  let model: string | undefined
+  let prevStepTs = 0
+  const steps: RawStep[] = []
+
+  let raw = ''
+  try {
+    raw = fs.readFileSync(filePath, 'utf8')
+  } catch {
+    return cached?.session ?? null
+  }
+
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    if (!cwd && trimmed.includes('Workspaces')) {
+      const ws = extractWorkspaceFromText(trimmed.replace(/\\n/g, '\n'))
+      if (ws) cwd = ws
+    }
+    let row: Record<string, unknown>
+    try {
+      row = JSON.parse(trimmed) as Record<string, unknown>
+    } catch {
+      continue
+    }
+
+    const stepIdx = Number(row.step_index ?? -1)
+    const createdMs = parseIsoMs(row.created_at)
+    const dbt = stepIdx >= 0 ? dbInfo.timings.get(stepIdx) : undefined
+    const ts = dbt?.startMs || createdMs || prevStepTs
+
+    if (row.type === 'USER_INPUT') {
+      turnCount++
+      if (!title) {
+        const t = extractRequestTitle(trimmed)
+        if (t) title = t
+      }
+      if (ts) prevStepTs = ts
+      continue
+    }
+
+    const hasUsage = Boolean(row.model && (row.input_tokens || row.output_tokens || row.cache_read_tokens))
+    if (!hasUsage) {
+      if (ts) prevStepTs = ts
+      continue
+    }
+
+    const rowModel = normalizeModelName(String(row.model || ''))
+    if (rowModel) model = rowModel
+    const turnIdx = Math.max(1, turnCount)
+    const fallbackDur =
+      !dbt?.durMs && prevStepTs && ts > prevStepTs && ts - prevStepTs < 300_000
+        ? ts - prevStepTs
+        : undefined
+    const durMs = dbt?.durMs ?? fallbackDur
+    const endTs = dbt?.endMs || (ts && durMs ? ts + durMs : ts)
+
+    steps.push({
+      turnIndex: turnIdx,
+      startedAt: ts,
+      endedAt: endTs,
+      model: rowModel,
+      input: Math.max(0, Number(row.input_tokens || 0)),
+      cached: Math.max(0, Number(row.cache_read_tokens || 0)),
+      cacheWrite: 0,
+      output: Math.max(0, Number(row.output_tokens || 0)),
+      reasoning: 0,
+      ttftMs: dbt?.ttftMs ?? null,
+      durMs: durMs ?? null,
+      genMs: dbt?.genMs ?? null
+    })
+    if (endTs) prevStepTs = endTs
+  }
+
+  const latestUpdate = Math.max(mtimeMs, walSt?.mtimeMs || 0, dbSt?.mtimeMs || 0)
+  const session = buildSessionMetrics({
+    source: 'antigravity',
+    sessionId: convId,
+    title: title || `Antigravity ${convId.slice(0, 8)}`,
+    cwd,
+    model,
+    updatedAt: latestUpdate,
+    running: Date.now() - latestUpdate < 8000,
+    turnCount,
+    steps
+  })
+
+  if (sessionCache.size > 150) sessionCache.clear()
+  sessionCache.set(filePath, { sig, session })
+  return session
+}
+
+export function scanAntigravitySessions(
+  homeDir = defaultHomeDir(),
+  limit = 24,
+  priorityIds: string[] = []
+): SessionMetrics[] {
+  const candidates: string[] = []
+  for (const brainDir of discoverBrainDirs(homeDir)) {
+    try {
+      for (const d of fs.readdirSync(brainDir, { withFileTypes: true })) {
+        if (!d.isDirectory() || d.name.startsWith('.')) continue
+        const logsDir = path.join(brainDir, d.name, '.system_generated', 'logs')
+        const full = path.join(logsDir, 'transcript_full.jsonl')
+        if (fs.existsSync(full)) candidates.push(full)
+        else {
+          const compact = path.join(logsDir, 'transcript.jsonl')
+          if (fs.existsSync(compact)) candidates.push(compact)
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const recent = listRecentFiles(candidates, limit)
+  const seenFiles = new Set(recent.map((r) => r.file))
+  if (priorityIds.length) {
+    const lowPrio = priorityIds.map((p) => p.toLowerCase()).filter(Boolean)
+    for (const file of candidates) {
+      if (seenFiles.has(file)) continue
+      const lowFile = file.replace(/\\/g, '/').toLowerCase()
+      if (lowPrio.some((id) => lowFile.includes(`/brain/${id}/`))) {
+        const st = statSafe(file)
+        if (st && st.size > 0) {
+          recent.push({ file, mtimeMs: st.mtimeMs, size: st.size })
+          seenFiles.add(file)
+        }
+      }
+    }
+  }
+  const out: SessionMetrics[] = []
+  for (const item of recent) {
+    const s = parseAntigravityFile(item.file, item.mtimeMs)
+    if (s) out.push(s)
+  }
+  return out
+}

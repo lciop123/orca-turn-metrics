@@ -1,0 +1,124 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import type { SessionMetrics } from '../protocol.ts'
+import {
+  buildSessionMetrics,
+  defaultHomeDir,
+  listRecentFiles,
+  normalizeModelName,
+  parseIsoMs,
+  statSafe,
+  walkFiles,
+  type RawStep
+} from './common.ts'
+
+const geminiCache = new Map<string, { sig: string; session: SessionMetrics | null }>()
+
+export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetrics | null {
+  const st = statSafe(filePath)
+  if (!st) return null
+  const sig = `${st.size}:${Math.round(st.mtimeMs)}`
+  const hit = geminiCache.get(filePath)
+  if (hit && hit.sig === sig) return hit.session
+
+  let doc: Record<string, unknown>
+  try {
+    doc = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>
+  } catch {
+    return hit?.session ?? null
+  }
+  const messages = Array.isArray(doc.messages) ? (doc.messages as Record<string, unknown>[]) : []
+  if (!messages.length) return null
+
+  const chatsDir = path.dirname(filePath)
+  const projDir = path.dirname(chatsDir)
+  const rootFile = path.join(projDir, '.project_root')
+  let cwd: string | undefined
+  if (fs.existsSync(rootFile)) {
+    try {
+      cwd = fs.readFileSync(rootFile, 'utf8').trim() || undefined
+    } catch {
+      cwd = undefined
+    }
+  }
+
+  const sessionId = String(doc.sessionId || path.basename(filePath, '.json'))
+  let turnCount = 0
+  let title = ''
+  let model: string | undefined
+  let prevTs = parseIsoMs(doc.startTime)
+  const steps: RawStep[] = []
+
+  for (const m of messages) {
+    const ts = parseIsoMs(m.timestamp) || prevTs
+    const mType = String(m.type || m.role || '')
+    if (mType === 'user') {
+      turnCount++
+      if (!title && typeof m.content === 'string' && m.content.trim()) {
+        title = m.content.trim()
+      }
+      if (ts) prevTs = ts
+      continue
+    }
+
+    const tokens = m.tokens as Record<string, unknown> | undefined
+    if (!tokens) {
+      if (ts) prevTs = ts
+      continue
+    }
+
+    const mModel = normalizeModelName(String(m.model || ''))
+    if (mModel) model = mModel
+    const rawInput = Math.max(0, Number(tokens.input || 0))
+    const cached = Math.max(0, Number(tokens.cached || 0))
+    const input = Math.max(0, rawInput - cached)
+    const reasoning = Math.max(0, Number(tokens.thoughts || 0))
+    const output = Math.max(0, Number(tokens.output || 0)) + reasoning
+    const durMs = prevTs && ts > prevTs && ts - prevTs < 600_000 ? ts - prevTs : undefined
+
+    steps.push({
+      turnIndex: Math.max(1, turnCount),
+      startedAt: prevTs || ts,
+      endedAt: ts,
+      model: mModel,
+      input,
+      cached,
+      cacheWrite: 0,
+      output,
+      reasoning,
+      ttftMs: null,
+      durMs: durMs ?? null
+    })
+    if (ts) prevTs = ts
+  }
+
+  const session = buildSessionMetrics({
+    source: 'gemini',
+    sessionId,
+    title: title || `Gemini ${sessionId.slice(0, 8)}`,
+    cwd,
+    model,
+    updatedAt: mtimeMs,
+    running: Date.now() - mtimeMs < 8000,
+    turnCount,
+    steps
+  })
+
+  if (geminiCache.size > 150) geminiCache.clear()
+  geminiCache.set(filePath, { sig, session })
+  return session
+}
+
+export function scanGeminiSessions(homeDir = defaultHomeDir(), limit = 8): SessionMetrics[] {
+  const files = walkFiles(
+    path.join(homeDir, '.gemini', 'tmp'),
+    (p) => p.replace(/\\/g, '/').includes('/chats/') && p.endsWith('.json')
+  )
+  const recent = listRecentFiles(files, limit)
+  const out: SessionMetrics[] = []
+  for (const item of recent) {
+    const s = parseGeminiFile(item.file, item.mtimeMs)
+    if (s) out.push(s)
+  }
+  return out
+}

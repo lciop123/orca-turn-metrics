@@ -1,0 +1,11 @@
+{
+  "name": "orca-turn-metrics",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "repository": "https://github.com/lciop123/orca-turn-metrics",
+  "scripts": {
+    "test": "node --test tests/*.test.ts"
+  }
+}
