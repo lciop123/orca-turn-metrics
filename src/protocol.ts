@@ -2,6 +2,8 @@ export type AgentSource = 'antigravity' | 'claude' | 'codex' | 'opencode' | 'gem
 
 export type TokenScope = 'session' | 'turn' | 'context'
 
+export type HistoryRange = 'all' | '90d' | '30d' | '7d'
+
 export type FollowMode =
   | 'pinned'
   | 'focused-session'
@@ -109,6 +111,65 @@ export interface MetricsStatePayload {
   sessions: SessionMetrics[]
   statusBarText: string
   statusBarTone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
+}
+
+export interface DailyHeatmapCell {
+  date: string
+  totalTokens: number
+  cachedTokens: number
+  sessions: number
+  turns: number
+  level: 0 | 1 | 2 | 3 | 4
+}
+
+export interface ModelUsageSummary {
+  model: string
+  sources: AgentSource[]
+  sessionCount: number
+  turnCount: number
+  input: number
+  cached: number
+  cacheWrite: number
+  output: number
+  reasoning: number
+  totalTokens: number
+  cachePct: number
+  avgTtftMs: number | null
+  avgTps: number | null
+  estimatedCostUsd: number | null
+  sharePct: number
+}
+
+export interface AgentUsageSummary {
+  source: AgentSource
+  sessionCount: number
+  turnCount: number
+  totalTokens: number
+  cachedTokens: number
+  cachePct: number
+  sharePct: number
+}
+
+export interface UsageHistoryPayload {
+  generatedAt: number
+  range: HistoryRange
+  sessionCount: number
+  turnCount: number
+  totalTokens: number
+  inputTokens: number
+  cachedTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+  reasoningTokens: number
+  cachePct: number
+  cacheSavedTokens: number
+  activeDays: number
+  currentStreakDays: number
+  longestStreakDays: number
+  estimatedCostUsd: number | null
+  heatmapDays: DailyHeatmapCell[]
+  models: ModelUsageSummary[]
+  agents: AgentUsageSummary[]
 }
 
 export function calcCachePct(input: number, cached: number, cacheWrite = 0): number {

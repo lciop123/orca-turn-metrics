@@ -109,12 +109,16 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
   return session
 }
 
-export function scanGeminiSessions(homeDir = defaultHomeDir(), limit = 8): SessionMetrics[] {
+export function scanGeminiSessions(
+  homeDir = defaultHomeDir(),
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000
+): SessionMetrics[] {
   const files = walkFiles(
     path.join(homeDir, '.gemini', 'tmp'),
     (p) => p.replace(/\\/g, '/').includes('/chats/') && p.endsWith('.json')
   )
-  const recent = listRecentFiles(files, limit)
+  const recent = listRecentFiles(files, limit, maxAgeMs)
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parseGeminiFile(item.file, item.mtimeMs)

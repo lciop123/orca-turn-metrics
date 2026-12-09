@@ -131,11 +131,12 @@ export function parsePiFile(filePath: string, mtimeMs: number): SessionMetrics |
 export function scanPiSessions(
   homeDir = defaultHomeDir(),
   rootOverride?: string,
-  limit = 8
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000
 ): SessionMetrics[] {
   const root = defaultPiSessionsRoot(homeDir, rootOverride)
   const files = walkFiles(root, (p) => p.endsWith('.jsonl'))
-  const recent = listRecentFiles(files, limit)
+  const recent = listRecentFiles(files, limit, maxAgeMs)
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parsePiFile(item.file, item.mtimeMs)

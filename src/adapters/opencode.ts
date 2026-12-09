@@ -40,12 +40,13 @@ interface OcMsgRow {
 export function scanOpenCodeSessions(
   homeDir = defaultHomeDir(),
   dbOverride?: string,
-  limit = 8
+  limit = 8,
+  maxAgeMs = 14 * 86_400_000
 ): SessionMetrics[] {
   const dbPath = defaultOpenCodeDbPath(homeDir, dbOverride)
   if (!fs.existsSync(dbPath)) return []
 
-  const cutoff = Date.now() - 14 * 86_400_000
+  const cutoff = Date.now() - maxAgeMs
   let db: any
   try {
     const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o: object) => any }

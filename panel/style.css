@@ -23,7 +23,9 @@ body {
   line-height: 1.45;
 }
 
-.shell {
+.shell,
+.view-pane,
+.hist-pane {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -39,18 +41,21 @@ body {
 .hdr-left {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 6px;
+  min-width: 0;
 }
 
 .hdr-title {
   font-size: 13px;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .hdr-actions {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 .badge {
@@ -58,6 +63,7 @@ body {
   padding: 1px 6px;
   border-radius: 999px;
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .badge.live {
@@ -96,7 +102,7 @@ body {
   border-color: var(--accent);
 }
 
-/* 复刻截图中的深海蓝黑紧凑状态栏条 */
+/* 紧凑状态栏条 */
 .hero-bar {
   display: flex;
   align-items: center;
@@ -113,6 +119,15 @@ body {
   font-size: 11px;
   font-weight: 500;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.03);
+  transition: border-color 0.15s ease;
+}
+
+.hero-bar.clickable {
+  cursor: pointer;
+}
+
+.hero-bar.clickable:hover {
+  border-color: rgba(77, 166, 255, 0.55);
 }
 
 .hero-bar::-webkit-scrollbar {
@@ -156,6 +171,35 @@ body {
   white-space: nowrap;
 }
 
+/* 顶层 Tab 切换 */
+.main-tabs {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.main-tabs button {
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.main-tabs button.on {
+  background: rgba(77, 166, 255, 0.18);
+  color: var(--text);
+  font-weight: 600;
+}
+
 .controls {
   display: flex;
   align-items: center;
@@ -166,7 +210,7 @@ body {
 
 .seg-ctrl {
   display: inline-flex;
-  background: var(--surface);
+  background: rgba(0, 0, 0, 0.22);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 2px;
@@ -181,10 +225,11 @@ body {
   padding: 3px 8px;
   font-size: 11px;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .seg-ctrl button.on {
-  background: rgba(77, 166, 255, 0.18);
+  background: rgba(77, 166, 255, 0.2);
   color: var(--text);
   font-weight: 600;
 }
@@ -221,12 +266,16 @@ body {
   border-radius: 4px;
   background: rgba(77, 166, 255, 0.15);
   color: var(--accent);
+  white-space: nowrap;
 }
 
 .model-name {
   font-size: 11px;
   color: var(--text);
   opacity: 0.9;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .spacer {
@@ -277,8 +326,13 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-.stat .v.accent {
+.stat .v.accent,
+.kpi .v.accent {
   color: var(--accent);
+}
+
+.kpi .v.good {
+  color: var(--good);
 }
 
 .sec-hd {
@@ -357,4 +411,282 @@ body {
   padding: 10px 4px;
   text-align: center;
   font-size: 11px;
+}
+
+/* ========== 用量历史（Kun 风格） ========== */
+.history-card {
+  gap: 10px;
+  padding: 12px;
+}
+
+.history-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.history-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+
+.history-sub {
+  font-size: 10.5px;
+}
+
+.history-subtabs-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.history-loading {
+  font-size: 10.5px;
+}
+
+.kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
+  gap: 6px;
+}
+
+.kpi {
+  background: rgba(8, 13, 24, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  border-radius: 7px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.kpi .k {
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.kpi .v {
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
+}
+
+/* 365 天热力图 */
+.heatmap-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 4px;
+}
+
+.heatmap-scroll {
+  overflow-x: auto;
+  padding-bottom: 6px;
+}
+
+.heatmap-months {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 11px;
+  gap: 3px;
+  padding-left: 20px;
+  margin-bottom: 4px;
+  font-size: 9.5px;
+  color: var(--muted);
+  height: 13px;
+}
+
+.heatmap-months span {
+  white-space: nowrap;
+}
+
+.heatmap-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.heatmap-weekdays {
+  display: grid;
+  grid-template-rows: repeat(7, 11px);
+  gap: 3px;
+  width: 15px;
+  flex-shrink: 0;
+  font-size: 9.5px;
+  line-height: 11px;
+  color: var(--muted);
+}
+
+.heatmap-grid {
+  display: grid;
+  grid-template-rows: repeat(7, 11px);
+  grid-auto-flow: column;
+  grid-auto-columns: 11px;
+  gap: 3px;
+}
+
+.hm-cell {
+  width: 11px;
+  height: 11px;
+  border-radius: 2.5px;
+  background: #182338;
+  display: inline-block;
+  transition: transform 0.1s ease, outline-color 0.1s ease;
+}
+
+.heatmap-grid .hm-cell {
+  cursor: pointer;
+}
+
+.heatmap-grid .hm-cell:hover,
+.heatmap-grid .hm-cell.sel {
+  outline: 1.5px solid #e2e8f0;
+  outline-offset: 0.5px;
+  transform: scale(1.12);
+}
+
+.hm-cell.pad {
+  background: transparent;
+  cursor: default;
+  pointer-events: none;
+}
+
+.hm-cell.lv-0 { background: #182338; }
+.hm-cell.lv-1 { background: #127a56; }
+.hm-cell.lv-2 { background: #14b884; }
+.hm-cell.lv-3 { background: #22d3ee; }
+.hm-cell.lv-4 { background: #60a5fa; }
+
+.heatmap-legend {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  font-size: 10px;
+}
+
+.heatmap-tip {
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+  min-height: 16px;
+}
+
+.heatmap-foot {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 模型与 Agent 分布 */
+.agent-dist {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dist-bar {
+  display: flex;
+  height: 7px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.28);
+  gap: 1px;
+}
+
+.dist-seg {
+  height: 100%;
+  min-width: 3px;
+}
+
+.dist-legend {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.dist-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.dist-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.model-card {
+  background: rgba(8, 13, 24, 0.5);
+  border: 1px solid rgba(255, 255, 255, 0.05);
+  border-radius: 7px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.model-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.model-title {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-share {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.model-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+  overflow: hidden;
+}
+
+.model-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #14b884, #4da6ff);
+}
+
+.model-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  font-size: 10.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.model-meta strong {
+  color: var(--text);
+  font-weight: 600;
 }

@@ -288,7 +288,8 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
 export function scanAntigravitySessions(
   homeDir = defaultHomeDir(),
   limit = 24,
-  priorityIds: string[] = []
+  priorityIds: string[] = [],
+  maxAgeMs = 30 * 86_400_000
 ): SessionMetrics[] {
   const candidates: string[] = []
   for (const brainDir of discoverBrainDirs(homeDir)) {
@@ -308,7 +309,7 @@ export function scanAntigravitySessions(
     }
   }
 
-  const recent = listRecentFiles(candidates, limit)
+  const recent = listRecentFiles(candidates, limit, maxAgeMs)
   const seenFiles = new Set(recent.map((r) => r.file))
   if (priorityIds.length) {
     const lowPrio = priorityIds.map((p) => p.toLowerCase()).filter(Boolean)

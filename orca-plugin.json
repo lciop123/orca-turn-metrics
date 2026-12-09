@@ -2,9 +2,13 @@
   "manifestVersion": 2,
   "id": "turn-metrics",
   "name": "对话速率与用量",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "execution": "trusted-worker",
-  "description": "在底部状态栏实时显示当前对话的 Token 用量、缓存命中率、回合数、TTFT 首字延迟与生成速率（tok/s），点击可打开详情面板；支持 Antigravity、Claude Code、Codex、OpenCode、Gemini CLI 与 pi。",
+  "description": "在底部状态栏实时显示当前对话的 Token 用量、缓存命中率、回合数、TTFT 首字延迟与生成速率（tok/s），点击可展开详细面板（含 365 天用量历史热力图与模型分布）；支持 Antigravity、Claude Code、Codex、OpenCode、Gemini CLI 与 pi。",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "对话速率与用量插件在 Orca 底部状态栏与右侧详情面板的实时展示效果，包含 Token 用量、缓存命中率、TTFT、tok/s 以及 365 天活动热力图与模型统计。"
+  },
   "license": "MIT",
   "repository": "https://github.com/lciop123/orca-turn-metrics",
   "engines": {

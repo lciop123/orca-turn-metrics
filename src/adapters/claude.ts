@@ -208,9 +208,13 @@ export function parseClaudeFile(filePath: string, mtimeMs: number): SessionMetri
   return session
 }
 
-export function scanClaudeSessions(homeDir = defaultHomeDir(), limit = 8): SessionMetrics[] {
+export function scanClaudeSessions(
+  homeDir = defaultHomeDir(),
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000
+): SessionMetrics[] {
   const files = walkFiles(path.join(homeDir, '.claude', 'projects'), (p) => p.endsWith('.jsonl'))
-  const recent = listRecentFiles(files, limit)
+  const recent = listRecentFiles(files, limit, maxAgeMs)
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parseClaudeFile(item.file, item.mtimeMs)

@@ -216,13 +216,17 @@ export function parseCodexFile(filePath: string, mtimeMs: number): SessionMetric
   return session
 }
 
-export function scanCodexSessions(homeDir = defaultHomeDir(), limit = 8): SessionMetrics[] {
+export function scanCodexSessions(
+  homeDir = defaultHomeDir(),
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000
+): SessionMetrics[] {
   const allFiles: string[] = []
   for (const root of codexSessionRoots(homeDir)) {
     walkFiles(root, (p) => p.endsWith('.jsonl'), allFiles)
   }
   const deduped = dedupeCodexFiles(allFiles)
-  const recent = listRecentFiles(deduped, limit)
+  const recent = listRecentFiles(deduped, limit, maxAgeMs)
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parseCodexFile(item.file, item.mtimeMs)

@@ -4,6 +4,7 @@ import path from 'node:path'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { collectAllSessions } from './adapters/index.ts'
 import { defaultHomeDir, normFsPath } from './adapters/common.ts'
+import { buildUsageHistory, normalizeHistoryRange } from './history.ts'
 import { loadOrcaDomainIndex, resolveWorkspaceDomainMatch } from './orca-domain.ts'
 import {
   extractFocusedSessionHint,
@@ -17,10 +18,12 @@ import {
   fmtTps,
   formatStatusBarText,
   type FollowMode,
+  type HistoryRange,
   type MetricsStatePayload,
   type PluginConfig,
   type SessionMetrics,
-  type TokenScope
+  type TokenScope,
+  type UsageHistoryPayload
 } from './protocol.ts'
 
 const ITEM_ID = 'metrics'
@@ -111,6 +114,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let config = defaultConfig()
   let pinnedKey: string | null = null
   let lastState: MetricsStatePayload | null = null
+  let historyCache: { fetchedAt: number; sessions: SessionMetrics[] } | null = null
+  let cachedOpenTarget: { bin: string; key: string } | null = null
   let lastBarSig = ''
   let lastEventWorkspaceId: string | null = null
   let lastEventFocusedHint: FocusedSessionHint | null = null
@@ -357,12 +362,33 @@ export default function activate(orca: OrcaWorkerApi): void {
     pollTimer.unref?.()
   }
 
+  const getHistoryPayload = (range: HistoryRange, force = false): UsageHistoryPayload => {
+    const now = Date.now()
+    if (force || !historyCache || now - historyCache.fetchedAt > 60_000) {
+      const scanned = collectAllSessions(config, homeDir, 400, [], 366 * 86_400_000)
+      historyCache = { fetchedAt: now, sessions: scanned }
+    }
+    const merged = lastState?.sessions?.length
+      ? [...historyCache.sessions, ...lastState.sessions]
+      : historyCache.sessions
+    return buildUsageHistory(merged, range, now)
+  }
+
   subs.push(
     orca.panels.handle('getState', async () => {
       return cleanJson(lastState || (await refresh())) as any
     }),
     orca.panels.handle('refresh', async () => {
+      historyCache = null
       return cleanJson(await refresh()) as any
+    }),
+    orca.panels.handle('getHistory', async (input) => {
+      const rec = (input && typeof input === 'object' ? input : {}) as {
+        range?: string
+        force?: boolean
+      }
+      const range = normalizeHistoryRange(rec.range)
+      return cleanJson(getHistoryPayload(range, Boolean(rec.force))) as any
     }),
     orca.panels.handle('pinSession', async (input) => {
       const rec = (input && typeof input === 'object' ? input : {}) as { key?: string | null }
@@ -387,6 +413,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   subs.push(
     orca.commands.register('turn-metrics.refresh', async () => {
+      historyCache = null
       const s = await refresh()
       return s.statusBarText
     }),
@@ -397,6 +424,18 @@ export default function activate(orca: OrcaWorkerApi): void {
             resolve({ ok: !err, stdout: String(stdout || '') })
           })
         })
+
+      if (cachedOpenTarget) {
+        const fast = await runOrca(cachedOpenTarget.bin, [
+          'plugin',
+          'open',
+          cachedOpenTarget.key,
+          '--panel',
+          PANEL_ID
+        ])
+        if (fast.ok) return
+        cachedOpenTarget = null
+      }
 
       const bins = orcaCliCandidates().filter((b) => b === 'orca' || fs.existsSync(b))
       for (const bin of bins) {
@@ -409,7 +448,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         ]
         for (const key of new Set(keyCandidates)) {
           const opened = await runOrca(bin, ['plugin', 'open', key, '--panel', PANEL_ID])
-          if (opened.ok) return
+          if (opened.ok) {
+            cachedOpenTarget = { bin, key }
+            return
+          }
         }
       }
       if (orca.host.has('commands.run')) {
