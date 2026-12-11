@@ -13,6 +13,10 @@ export type PanelTheme = 'auto' | 'light' | 'dark'
 
 export type HistoryRange = 'all' | '90d' | '30d' | '7d'
 
+export type ClickOpenMode = 'sidebar' | 'popover'
+
+export type PanelTab = 'history' | 'live'
+
 export type FollowMode =
   | 'pinned'
   | 'focused-session'
@@ -98,6 +102,9 @@ export interface SessionMetrics {
 }
 
 export interface PluginConfig {
+  clickOpenMode: ClickOpenMode
+  defaultPanelTab: PanelTab
+  popoverAutoClose: boolean
   tokenScope: TokenScope
   panelTheme: PanelTheme
   showAgentPrefix: boolean

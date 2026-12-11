@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { collectAllSessions } from './adapters/index.ts'
 import { defaultHomeDir, normFsPath } from './adapters/common.ts'
@@ -16,6 +17,7 @@ import {
   normalizeNativeIdVariants,
   resolveWorkspaceDomainMatch
 } from './orca-domain.ts'
+import { createPopoverController } from './popover.ts'
 import {
   extractFocusedSessionHint,
   matchesSessionIdSet,
@@ -28,9 +30,11 @@ import {
   fmtTokens,
   fmtTps,
   formatStatusBarText,
+  type ClickOpenMode,
   type FollowMode,
   type HistoryRange,
   type MetricsStatePayload,
+  type PanelTab,
   type PanelTheme,
   type PluginConfig,
   type SessionMetrics,
@@ -40,9 +44,13 @@ import {
 
 const ITEM_ID = 'metrics'
 const PANEL_ID = 'turn-metrics'
+const PANEL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'panel')
 
 function defaultConfig(): PluginConfig {
   return {
+    clickOpenMode: 'sidebar',
+    defaultPanelTab: 'history',
+    popoverAutoClose: true,
     tokenScope: 'session',
     panelTheme: 'auto',
     showAgentPrefix: false,
@@ -76,6 +84,14 @@ function normalizeTheme(v: unknown): PanelTheme {
   return 'auto'
 }
 
+function normalizeClickOpenMode(v: unknown): ClickOpenMode {
+  return v === 'popover' ? 'popover' : 'sidebar'
+}
+
+function normalizePanelTab(v: unknown): PanelTab {
+  return v === 'live' ? 'live' : 'history'
+}
+
 function normalizePollSec(v: unknown): number {
   const n = Number(v)
   if (!Number.isFinite(n)) return 3
@@ -86,19 +102,22 @@ function buildTooltip(
   session: SessionMetrics | null,
   _scope: TokenScope,
   followMode: FollowMode,
+  clickOpenMode: ClickOpenMode,
   focusedName?: string
 ): string {
+  const actionHint =
+    clickOpenMode === 'popover' ? '点击展开/收起上方浮窗' : '点击展开/收起详情面板'
   if (!session) {
     if (followMode === 'workspace-empty') {
-      return `当前会话${focusedName ? `（${focusedName}）` : ''}暂无记录 · 点击查看详情`
+      return `当前会话${focusedName ? `（${focusedName}）` : ''}暂无记录 · ${actionHint}`
     }
-    return '暂未检测到近期会话 · 点击查看详情'
+    return `暂未检测到近期会话 · ${actionHint}`
   }
   const meta = SOURCE_LABELS[session.source]
   const head = `${meta.name}${session.model ? ` · ${session.model}` : ''}`
   const breakdown = `入 ${fmtTokens(session.totals.input)} / 缓 ${fmtTokens(session.totals.cached)} / 出 ${fmtTokens(session.totals.output)}`
   const avg = session.avgTps ? ` · 均速 ${fmtTps(session.avgTps)}` : ''
-  return `${head} ｜ ${breakdown}${avg} · 点击查看详情`
+  return `${head} ｜ ${breakdown}${avg} · ${actionHint}`
 }
 
 function computeTone(session: SessionMetrics | null): MetricsStatePayload['statusBarTone'] {
@@ -140,6 +159,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastEventWorkspaceId: string | null = null
   let lastEventFocusedHint: FocusedSessionHint | null = null
   const lastEventSessionByWorkspace = new Map<string, string>()
+  const pendingPings = new Map<string, () => void>()
+  let pingSeq = 0
+  let lastHostTheme: 'light' | 'dark' | null = null
   let stopped = false
   let refreshing = false
   let pendingRefresh = false
@@ -153,6 +175,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     try {
       const s = await orca.settings.get()
       config = {
+        clickOpenMode: normalizeClickOpenMode(s.clickOpenMode),
+        defaultPanelTab: normalizePanelTab(s.defaultPanelTab),
+        popoverAutoClose: s.popoverAutoClose !== false,
         tokenScope: normalizeScope(s.tokenScope),
         panelTheme: normalizeTheme(s.panelTheme),
         showAgentPrefix: Boolean(s.showAgentPrefix),
@@ -272,12 +297,93 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  const openSidebarPanel = async (): Promise<void> => {
+    const runOrca = (bin: string, args: string[]) =>
+      new Promise<{ ok: boolean; stdout: string }>((resolve) => {
+        execFile(bin, args, { timeout: 5000 }, (err, stdout) => {
+          resolve({ ok: !err, stdout: String(stdout || '') })
+        })
+      })
+
+    if (cachedOpenTarget) {
+      const fast = await runOrca(cachedOpenTarget.bin, [
+        'plugin',
+        'open',
+        cachedOpenTarget.key,
+        '--panel',
+        PANEL_ID
+      ])
+      if (fast.ok) return
+      cachedOpenTarget = null
+    }
+
+    const bins = orcaCliCandidates().filter((b) => b === 'orca' || fs.existsSync(b))
+    for (const bin of bins) {
+      const listed = await runOrca(bin, ['plugin', 'list'])
+      const m = listed.stdout.match(/^([a-z0-9_-]+\.turn-metrics)\s+/m)
+      const keyCandidates = [
+        ...(m?.[1] ? [m[1]] : []),
+        'lciop123.turn-metrics',
+        'local.turn-metrics'
+      ]
+      for (const key of new Set(keyCandidates)) {
+        const opened = await runOrca(bin, ['plugin', 'open', key, '--panel', PANEL_ID])
+        if (opened.ok) {
+          cachedOpenTarget = { bin, key }
+          return
+        }
+      }
+    }
+    if (orca.host.has('commands.run')) {
+      void orca.host.call('commands.run', { action: 'sidebar.right.toggle' }).catch(() => undefined)
+    }
+  }
+
+  const isSidebarPanelVisible = (): Promise<boolean> => {
+    return new Promise((resolve) => {
+      const id = `p-${++pingSeq}`
+      let done = false
+      const timer = setTimeout(() => {
+        if (done) return
+        done = true
+        pendingPings.delete(id)
+        resolve(false)
+      }, 140)
+      pendingPings.set(id, () => {
+        if (done) return
+        done = true
+        clearTimeout(timer)
+        pendingPings.delete(id)
+        resolve(true)
+      })
+      try {
+        orca.panels.post('panel.ping', { id })
+      } catch {
+        clearTimeout(timer)
+        pendingPings.delete(id)
+        resolve(false)
+      }
+    })
+  }
+
+  const toggleSidebarPanel = async (): Promise<void> => {
+    const visible = await isSidebarPanelVisible()
+    if (visible && orca.host.has('commands.run')) {
+      await orca.host
+        .call('commands.run', { action: 'sidebar.right.toggle' })
+        .catch(() => undefined)
+      return
+    }
+    await openSidebarPanel()
+  }
+
   const pushStatusBar = (state: MetricsStatePayload): void => {
     if (!orca.host.has('statusBar.update')) return
     const tooltip = buildTooltip(
       state.active,
       state.config.tokenScope,
       state.followMode,
+      state.config.clickOpenMode,
       state.focusedWorkspace?.name
     )
     const sig = `${state.statusBarText}\n${state.statusBarTone}\n${tooltip}`
@@ -298,6 +404,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  let broadcastState = (state: MetricsStatePayload): void => {
+    const payload = cleanJson(state)
+    orca.panels.post('metrics.updated', payload as any)
+  }
+
   const applyConfigToLastState = (): MetricsStatePayload | null => {
     if (!lastState) return null
     const statusBarText = formatStatusBarText(
@@ -314,7 +425,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     lastState = nextState
     pushStatusBar(nextState)
-    orca.panels.post('metrics.updated', cleanJson(nextState) as any)
+    broadcastState(nextState)
     return nextState
   }
 
@@ -394,7 +505,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         lastState = state
         pushStatusBar(state)
-        orca.panels.post('metrics.updated', cleanJson(state) as any)
+        broadcastState(state)
         return state
       } finally {
         refreshing = false
@@ -480,76 +591,134 @@ export default function activate(orca: OrcaWorkerApi): void {
     return buildUsageHistory(merged, range, now, catalog)
   }
 
-  subs.push(
-    orca.panels.handle('getState', async () => {
-      return cleanJson(lastState || (await refresh())) as any
-    }),
-    orca.panels.handle('refresh', async () => {
-      historyCache = null
-      return cleanJson(await refresh()) as any
-    }),
-    orca.panels.handle('getHistory', async (input) => {
-      const rec = (input && typeof input === 'object' ? input : {}) as {
-        range?: string
-        force?: boolean
+  const handleRpc = async (name: string, input?: unknown): Promise<unknown> => {
+    const rec = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
+    switch (name) {
+      case 'getState':
+        return cleanJson(lastState || (await refresh()))
+      case 'refresh':
+        historyCache = null
+        return cleanJson(await refresh())
+      case 'getHistory': {
+        const range = normalizeHistoryRange(rec.range)
+        return cleanJson(await getHistoryPayload(range, Boolean(rec.force)))
       }
-      const range = normalizeHistoryRange(rec.range)
-      return cleanJson(await getHistoryPayload(range, Boolean(rec.force))) as any
-    }),
-    orca.panels.handle('pinSession', async (input) => {
-      const rec = (input && typeof input === 'object' ? input : {}) as { key?: string | null }
-      pinnedKey = typeof rec.key === 'string' && rec.key ? rec.key : null
-      if (lastState) {
-        const pinned = pinnedKey ? lastState.sessions.find((s) => s.key === pinnedKey) || null : null
-        if (pinned) {
-          const statusBarText = formatStatusBarText(
-            pinned,
-            config.tokenScope,
-            config.showAgentPrefix
-          )
-          lastState = {
-            ...lastState,
-            updatedAt: Date.now(),
-            pinnedKey,
-            selectedKey: pinned.key,
-            followMode: 'pinned',
-            active: pinned,
-            statusBarText,
-            statusBarTone: computeTone(pinned)
+      case 'pinSession': {
+        pinnedKey = typeof rec.key === 'string' && rec.key ? rec.key : null
+        if (lastState) {
+          const pinned = pinnedKey
+            ? lastState.sessions.find((s) => s.key === pinnedKey) || null
+            : null
+          if (pinned) {
+            const statusBarText = formatStatusBarText(
+              pinned,
+              config.tokenScope,
+              config.showAgentPrefix
+            )
+            lastState = {
+              ...lastState,
+              updatedAt: Date.now(),
+              pinnedKey,
+              selectedKey: pinned.key,
+              followMode: 'pinned',
+              active: pinned,
+              statusBarText,
+              statusBarTone: computeTone(pinned)
+            }
+            pushStatusBar(lastState)
+            broadcastState(lastState)
+          } else {
+            lastState = { ...lastState, pinnedKey }
           }
-          pushStatusBar(lastState)
-          orca.panels.post('metrics.updated', cleanJson(lastState) as any)
-        } else {
-          lastState = { ...lastState, pinnedKey }
         }
+        return cleanJson(await refresh())
       }
-      return cleanJson(await refresh()) as any
+      case 'setScope': {
+        const next = normalizeScope(rec.scope)
+        config = { ...config, tokenScope: next }
+        const immediate = applyConfigToLastState()
+        await orca.settings.set('tokenScope', next).catch(() => undefined)
+        return cleanJson(immediate || (await refresh()))
+      }
+      case 'setTheme': {
+        const next = normalizeTheme(rec.theme)
+        config = { ...config, panelTheme: next }
+        const immediate = applyConfigToLastState()
+        await orca.settings.set('panelTheme', next).catch(() => undefined)
+        return cleanJson(immediate || (await refresh()))
+      }
+      case 'togglePrefix': {
+        const next = Boolean(rec.show)
+        config = { ...config, showAgentPrefix: next }
+        const immediate = applyConfigToLastState()
+        await orca.settings.set('showAgentPrefix', next).catch(() => undefined)
+        return cleanJson(immediate || (await refresh()))
+      }
+      case 'setClickOpenMode': {
+        const next = normalizeClickOpenMode(rec.mode)
+        config = { ...config, clickOpenMode: next }
+        const immediate = applyConfigToLastState()
+        await orca.settings.set('clickOpenMode', next).catch(() => undefined)
+        return cleanJson(immediate || (await refresh()))
+      }
+      case 'togglePopover':
+        return popover.toggle()
+      case 'panelPong': {
+        const id = typeof rec.id === 'string' ? rec.id : ''
+        const fn = pendingPings.get(id)
+        if (fn) fn()
+        return { ok: true }
+      }
+      case 'reportHostTheme': {
+        const scheme = rec.colorScheme
+        if (scheme === 'light' || scheme === 'dark') {
+          if (lastHostTheme !== scheme) {
+            lastHostTheme = scheme
+            popover.broadcast('theme.host', { colorScheme: scheme })
+          }
+        }
+        return { ok: true }
+      }
+      default:
+        throw new Error(`Unknown RPC method: ${name}`)
+    }
+  }
+
+  const popover = createPopoverController({
+    panelDir: PANEL_DIR,
+    rpc: handleRpc,
+    getTheme: () => ({
+      panelTheme: config.panelTheme,
+      hostTheme: lastHostTheme
     }),
-    orca.panels.handle('setScope', async (input) => {
-      const rec = (input && typeof input === 'object' ? input : {}) as { scope?: string }
-      const next = normalizeScope(rec.scope)
-      config = { ...config, tokenScope: next }
-      const immediate = applyConfigToLastState()
-      await orca.settings.set('tokenScope', next).catch(() => undefined)
-      return cleanJson(immediate || (await refresh())) as any
-    }),
-    orca.panels.handle('setTheme', async (input) => {
-      const rec = (input && typeof input === 'object' ? input : {}) as { theme?: string }
-      const next = normalizeTheme(rec.theme)
-      config = { ...config, panelTheme: next }
-      const immediate = applyConfigToLastState()
-      await orca.settings.set('panelTheme', next).catch(() => undefined)
-      return cleanJson(immediate || (await refresh())) as any
-    }),
-    orca.panels.handle('togglePrefix', async (input) => {
-      const rec = (input && typeof input === 'object' ? input : {}) as { show?: boolean }
-      const next = Boolean(rec.show)
-      config = { ...config, showAgentPrefix: next }
-      const immediate = applyConfigToLastState()
-      await orca.settings.set('showAgentPrefix', next).catch(() => undefined)
-      return cleanJson(immediate || (await refresh())) as any
-    })
-  )
+    log: (msg) => orca.log(msg),
+    onFallbackToSidebar: openSidebarPanel
+  })
+
+  broadcastState = (state: MetricsStatePayload): void => {
+    const payload = cleanJson(state)
+    orca.panels.post('metrics.updated', payload as any)
+    popover.broadcast('metrics.updated', payload)
+  }
+
+  const rpcNames = [
+    'getState',
+    'refresh',
+    'getHistory',
+    'pinSession',
+    'setScope',
+    'setTheme',
+    'togglePrefix',
+    'setClickOpenMode',
+    'togglePopover',
+    'panelPong',
+    'reportHostTheme'
+  ]
+  for (const name of rpcNames) {
+    subs.push(
+      orca.panels.handle(name, async (input) => (await handleRpc(name, input)) as any)
+    )
+  }
 
   subs.push(
     orca.commands.register('turn-metrics.refresh', async () => {
@@ -557,46 +726,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       const s = await refresh()
       return s.statusBarText
     }),
+    orca.commands.register('turn-metrics.togglePopover', async () => {
+      await popover.toggle()
+    }),
     orca.commands.register('turn-metrics.openPanel', async () => {
-      const runOrca = (bin: string, args: string[]) =>
-        new Promise<{ ok: boolean; stdout: string }>((resolve) => {
-          execFile(bin, args, { timeout: 5000 }, (err, stdout) => {
-            resolve({ ok: !err, stdout: String(stdout || '') })
-          })
-        })
-
-      if (cachedOpenTarget) {
-        const fast = await runOrca(cachedOpenTarget.bin, [
-          'plugin',
-          'open',
-          cachedOpenTarget.key,
-          '--panel',
-          PANEL_ID
-        ])
-        if (fast.ok) return
-        cachedOpenTarget = null
+      if (config.clickOpenMode === 'popover') {
+        await popover.toggle()
+        return
       }
-
-      const bins = orcaCliCandidates().filter((b) => b === 'orca' || fs.existsSync(b))
-      for (const bin of bins) {
-        const listed = await runOrca(bin, ['plugin', 'list'])
-        const m = listed.stdout.match(/^([a-z0-9_-]+\.turn-metrics)\s+/m)
-        const keyCandidates = [
-          ...(m?.[1] ? [m[1]] : []),
-          'lciop123.turn-metrics',
-          'local.turn-metrics'
-        ]
-        for (const key of new Set(keyCandidates)) {
-          const opened = await runOrca(bin, ['plugin', 'open', key, '--panel', PANEL_ID])
-          if (opened.ok) {
-            cachedOpenTarget = { bin, key }
-            return
-          }
-        }
-      }
-      if (orca.host.has('commands.run')) {
-        void orca.host.call('commands.run', { action: 'sidebar.right.toggle' }).catch(() => undefined)
-      }
+      await toggleSidebarPanel()
     })
   )
 
@@ -639,6 +777,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (debounceTimer) clearTimeout(debounceTimer)
     pollTimer = null
     debounceTimer = null
+    pendingPings.clear()
+    void popover.dispose()
     for (const s of subs) {
       try {
         s.dispose()
