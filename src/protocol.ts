@@ -226,8 +226,12 @@ export function calcCachePct(input: number, cached: number, cacheWrite = 0): num
   return Math.min(100, Math.max(0, Math.round((Math.max(0, cached) / denom) * 100)))
 }
 
+export const STATUS_BAR_TEXT_MAX_LEN = 64
+export const STATUS_BAR_TOOLTIP_MAX_LEN = 256
+
 export function fmtTokens(n: number): string {
   const v = Math.max(0, Number.isFinite(n) ? n : 0)
+  if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(2)}B`
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(v >= 10_000_000 ? 1 : 2)}M`
   if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`
   return String(Math.round(v))
@@ -267,6 +271,13 @@ export function pickScopeNumbers(
   }
 }
 
+export function clampStatusBarText(raw: string, maxLen = STATUS_BAR_TEXT_MAX_LEN): string {
+  const singleLine = raw.replace(/[\r\n]+/g, ' ').trim()
+  if (singleLine.length <= maxLen) return singleLine
+  if (maxLen <= 1) return singleLine.slice(0, Math.max(0, maxLen))
+  return `${singleLine.slice(0, maxLen - 1).trimEnd()}…`
+}
+
 export function formatStatusBarText(
   session: SessionMetrics | null,
   scope: TokenScope,
@@ -280,12 +291,42 @@ export function formatStatusBarText(
   }
   const { tokens, cachePct } = pickScopeNumbers(session, scope)
   const latest = session.latestTurn
+  const tok = fmtTokens(tokens)
+  const turns = session.turnCount
   const ttftStr = fmtTtft(latest?.ttftMs ?? session.avgTtftMs)
+  const ttftShort = ttftStr.replace(/^TTFT /, 'T ')
   const tpsStr = fmtTps(latest?.tps ?? session.avgTps, Boolean(latest?.live))
-  const core =
+  const tpsShort = tpsStr.replace(/ tok\/s$/, ' t/s')
+  const tpsTight = tpsShort.replace(/ t\/s$/, 't/s')
+  const prefix = showAgentPrefix ? `[${SOURCE_LABELS[session.source].tag}] ` : ''
+
+  // Orca enforces a 64-character max length on statusBar.update `text`.
+  // Step through progressively tighter formats so neither English nor Chinese
+  // (with or without agent prefix) is ever rejected by the host.
+  const candidates =
     lang === 'en'
-      ? `${fmtTokens(tokens)} tokens • ${cachePct}% cache │ ${session.turnCount} ${session.turnCount === 1 ? 'turn' : 'turns'} │ ${ttftStr} │ ${tpsStr}`
-      : `${fmtTokens(tokens)} tokens • ${cachePct}% 缓存 │ ${session.turnCount} 回合 │ ${ttftStr} │ ${tpsStr}`
-  if (!showAgentPrefix) return core
-  return `[${SOURCE_LABELS[session.source].tag}] ${core}`
+      ? (() => {
+          const turnUnit = turns === 1 ? 'turn' : 'turns'
+          return [
+            `${prefix}${tok} tokens • ${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
+            `${prefix}${tok} tok • ${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
+            `${prefix}${tok} tok • ${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok} tok·${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok} tok·${cachePct}% cache │ ${turns}t │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok} tok·${cachePct}% │ ${turns}t │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok}·${cachePct}%│${turns}t│${ttftShort}│${tpsTight}`
+          ]
+        })()
+      : [
+          `${prefix}${tok} tokens • ${cachePct}% 缓存 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
+          `${prefix}${tok} tok • ${cachePct}% 缓存 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
+          `${prefix}${tok} tok • ${cachePct}% 缓存 │ ${turns} 回合 │ ${ttftStr} │ ${tpsShort}`,
+          `${prefix}${tok} tok·${cachePct}%缓存 │ ${turns}回合 │ ${ttftStr} │ ${tpsShort}`,
+          `${prefix}${tok}·${cachePct}%│${turns}轮│${ttftShort}│${tpsTight}`
+        ]
+
+  for (const candidate of candidates) {
+    if (candidate.length <= STATUS_BAR_TEXT_MAX_LEN) return candidate
+  }
+  return clampStatusBarText(candidates[candidates.length - 1])
 }

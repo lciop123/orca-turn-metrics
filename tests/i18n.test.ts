@@ -15,7 +15,14 @@ import {
   resolveLanguage
 } from '../src/i18n.ts'
 import { createPopoverController } from '../src/popover.ts'
-import { formatStatusBarText, type MetricsStatePayload, type SessionMetrics } from '../src/protocol.ts'
+import {
+  ALL_SOURCES,
+  STATUS_BAR_TEXT_MAX_LEN,
+  STATUS_BAR_TOOLTIP_MAX_LEN,
+  formatStatusBarText,
+  type MetricsStatePayload,
+  type SessionMetrics
+} from '../src/protocol.ts'
 import activate, { deactivate } from '../src/worker.ts'
 
 const CJK_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/
@@ -695,4 +702,254 @@ test('sidebar startup awaits reportHostLocale before requesting initial getState
     'getState:hostLocale=en-US'
   ])
   assert.equal(rt.docEl.dataset.lang, 'en')
+})
+
+test('status bar text strictly stays within Orca 64-char limit across English/Chinese with prefix and large metrics', () => {
+  // Exact regression case: [AGY] + 233.8k + 99% cache + 31 turns + TTFT 5.5s + 302.6 tok/s
+  // Previously produced 68 chars in English, causing Orca statusBar.update to reject with invalid_params
+  // and leaving the green status bar frozen on the previous 62-char Chinese text.
+  const agyLive = makeSession({
+    key: 'antigravity:agy-live',
+    source: 'antigravity',
+    running: true,
+    turnCount: 31,
+    totals: {
+      input: 1_440_000,
+      cached: 17_500_000,
+      cacheWrite: 0,
+      output: 77_100,
+      reasoning: 0,
+      totalTokens: 19_017_100,
+      cachePct: 92
+    },
+    latestContext: {
+      input: 2300,
+      cached: 231_000,
+      cacheWrite: 0,
+      output: 500,
+      reasoning: 0,
+      totalTokens: 233_800,
+      cachePct: 99
+    },
+    latestTurn: {
+      turnIndex: 31,
+      startedAt: 1000,
+      endedAt: 8000,
+      input: 2300,
+      cached: 231_000,
+      cacheWrite: 0,
+      output: 500,
+      reasoning: 0,
+      ttftMs: 5500,
+      genMs: 1652,
+      durMs: 7152,
+      tps: 302.6,
+      live: false
+    },
+    avgTtftMs: 6400,
+    avgTps: 172.1
+  })
+
+  const enAgy = formatStatusBarText(agyLive, 'context', true, 'en')
+  assert.ok(
+    enAgy.length <= STATUS_BAR_TEXT_MAX_LEN,
+    `Expected <= ${STATUS_BAR_TEXT_MAX_LEN} chars, got ${enAgy.length}: ${enAgy}`
+  )
+  assert.equal(enAgy, '[AGY] 233.8k tok • 99% cache │ 31 turns │ TTFT 5.5s │ 302.6 t/s')
+  assert.doesNotMatch(enAgy, CJK_RE)
+
+  const zhAgy = formatStatusBarText(agyLive, 'context', true, 'zh')
+  assert.ok(zhAgy.length <= STATUS_BAR_TEXT_MAX_LEN, `Got ${zhAgy.length}: ${zhAgy}`)
+
+  // Exhaustive matrix across all 7 agents, scopes, prefixes, languages, and extreme values
+  const extremeSession = makeSession({
+    turnCount: 9999,
+    totals: {
+      input: 500_000_000,
+      cached: 750_000_000,
+      cacheWrite: 0,
+      output: 25_000_000,
+      reasoning: 0,
+      totalTokens: 1_275_000_000,
+      cachePct: 100
+    },
+    latestContext: {
+      input: 0,
+      cached: 999_900_000,
+      cacheWrite: 0,
+      output: 0,
+      reasoning: 0,
+      totalTokens: 999_900_000,
+      cachePct: 100
+    },
+    latestTurn: {
+      turnIndex: 9999,
+      startedAt: 1000,
+      endedAt: 130_000,
+      input: 1000,
+      cached: 999_000,
+      cacheWrite: 0,
+      output: 5000,
+      reasoning: 0,
+      ttftMs: 125_400,
+      genMs: 3665,
+      durMs: 129_065,
+      tps: 1364.1,
+      live: true
+    },
+    avgTtftMs: 125_400,
+    avgTps: 1364.1
+  })
+
+  for (const source of ALL_SOURCES) {
+    const s = { ...extremeSession, source }
+    for (const scope of ['session', 'turn', 'context'] as const) {
+      for (const prefix of [false, true]) {
+        for (const lang of ['en', 'zh'] as const) {
+          const out = formatStatusBarText(s, scope, prefix, lang)
+          assert.ok(
+            out.length <= STATUS_BAR_TEXT_MAX_LEN,
+            `Overflow (${out.length} > ${STATUS_BAR_TEXT_MAX_LEN}) for ${source}/${scope}/prefix=${prefix}/${lang}: ${out}`
+          )
+          assert.doesNotMatch(out, /[\r\n]/)
+          if (lang === 'en') {
+            assert.doesNotMatch(out, CJK_RE, `Stray CJK in English status bar: ${out}`)
+          }
+        }
+      }
+    }
+  }
+})
+
+test('status bar tooltip strictly stays within Orca 256-char limit even with huge model/workspace names', () => {
+  const longModel = 'claude-ultra-super-long-model-name-'.repeat(10)
+  const longWorkspace = 'very-long-workspace-display-name-'.repeat(10)
+  const s = makeSession({ model: `${longModel}\nsecond-line` })
+
+  for (const lang of ['en', 'zh'] as const) {
+    const activeTip = buildStatusBarTooltip(s, 'session', 'workspace-active', 'sidebar', longWorkspace, lang)
+    assert.ok(
+      activeTip.length <= STATUS_BAR_TOOLTIP_MAX_LEN,
+      `Active tooltip too long (${activeTip.length}): ${activeTip}`
+    )
+    assert.doesNotMatch(activeTip, /[\r\n]/)
+    if (lang === 'en') {
+      assert.doesNotMatch(activeTip, CJK_RE)
+      assert.match(activeTip, /Click to toggle panel$/)
+    }
+
+    const emptyTip = buildStatusBarTooltip(null, 'session', 'workspace-empty', 'popover', `${longWorkspace}\nline2`, lang)
+    assert.ok(
+      emptyTip.length <= STATUS_BAR_TOOLTIP_MAX_LEN,
+      `Empty tooltip too long (${emptyTip.length}): ${emptyTip}`
+    )
+    assert.doesNotMatch(emptyTip, /[\r\n]/)
+    if (lang === 'en') {
+      assert.doesNotMatch(emptyTip, CJK_RE)
+      assert.match(emptyTip, /Click to toggle popover$/)
+    }
+  }
+})
+
+test('worker statusBar.update enforces Orca 64/256 host limits, switches to English immediately with prefix, and survives settings.onDidChange', async () => {
+  const settingsStore: Record<string, unknown> = {
+    language: 'zh',
+    showAgentPrefix: true,
+    tokenScope: 'context',
+    enableAntigravity: false,
+    enableClaude: false,
+    enableCodex: false,
+    enableOpenCode: false,
+    enableGemini: false,
+    enablePi: false,
+    enableHermes: false
+  }
+  const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const settingsListeners: Array<() => void> = []
+  const statusUpdates: Array<{ text: string; tooltip: string }> = []
+  const logs: string[] = []
+
+  const mockOrca: any = {
+    api: { major: 1, minor: 10 },
+    settings: {
+      get: async () => ({ ...settingsStore }),
+      set: async (k: string, v: unknown) => {
+        settingsStore[k] = v
+        for (const fn of settingsListeners) fn()
+      },
+      onDidChange: (fn: () => void) => {
+        settingsListeners.push(fn)
+        return { dispose() {} }
+      }
+    },
+    panels: {
+      handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+        rpcHandlers.set(name, fn)
+        return { dispose() {} }
+      },
+      post: () => undefined
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    host: {
+      has: (method: string) => method === 'statusBar.update',
+      call: async (method: string, params: any) => {
+        if (method === 'statusBar.update') {
+          if (typeof params.text === 'string' && params.text.length > STATUS_BAR_TEXT_MAX_LEN) {
+            throw new Error(`invalid_params: text exceeds ${STATUS_BAR_TEXT_MAX_LEN} chars (${params.text.length})`)
+          }
+          if (typeof params.tooltip === 'string' && params.tooltip.length > STATUS_BAR_TOOLTIP_MAX_LEN) {
+            throw new Error(`invalid_params: tooltip exceeds ${STATUS_BAR_TOOLTIP_MAX_LEN} chars`)
+          }
+          statusUpdates.push({ text: params.text, tooltip: params.tooltip })
+        }
+        return { ok: true }
+      }
+    },
+    log: (msg: string) => logs.push(msg)
+  }
+
+  activate(mockOrca)
+  try {
+    const getState = rpcHandlers.get('getState')!
+    const setLanguage = rpcHandlers.get('setLanguage')!
+    const refreshRpc = rpcHandlers.get('refresh')!
+
+    const initial = (await getState(undefined)) as MetricsStatePayload
+    assert.equal(initial.resolvedLanguage, 'zh')
+    assert.match(initial.statusBarText, /0% 缓存/)
+
+    // Switch to English: must update status bar immediately within 64 chars and stay English after onDidChange + refresh
+    const enState = (await setLanguage({ language: 'en' })) as MetricsStatePayload
+    assert.equal(enState.resolvedLanguage, 'en')
+    assert.ok(enState.statusBarText.length <= STATUS_BAR_TEXT_MAX_LEN)
+    assert.doesNotMatch(enState.statusBarText, CJK_RE)
+
+    await new Promise((r) => setTimeout(r, 30))
+    const afterRefresh = (await refreshRpc(undefined)) as MetricsStatePayload
+    assert.equal(afterRefresh.resolvedLanguage, 'en')
+    assert.doesNotMatch(afterRefresh.statusBarText, CJK_RE)
+
+    const lastBar = statusUpdates[statusUpdates.length - 1]
+    assert.ok(lastBar)
+    assert.ok(lastBar.text.length <= STATUS_BAR_TEXT_MAX_LEN)
+    assert.ok(lastBar.tooltip.length <= STATUS_BAR_TOOLTIP_MAX_LEN)
+    assert.doesNotMatch(lastBar.text, CJK_RE)
+    assert.doesNotMatch(lastBar.tooltip, CJK_RE)
+    assert.equal(logs.length, 0, `Unexpected worker error logs: ${logs.join('; ')}`)
+
+    // External settings change (e.g. from Orca Settings UI) updates status bar immediately
+    settingsStore.language = 'zh'
+    for (const fn of settingsListeners) fn()
+    await new Promise((r) => setTimeout(r, 30))
+    assert.match(statusUpdates[statusUpdates.length - 1].text, /0% 缓存/)
+
+    settingsStore.language = 'en'
+    for (const fn of settingsListeners) fn()
+    await new Promise((r) => setTimeout(r, 30))
+    assert.match(statusUpdates[statusUpdates.length - 1].text, /0% cache/)
+    assert.doesNotMatch(statusUpdates[statusUpdates.length - 1].text, CJK_RE)
+  } finally {
+    deactivate()
+  }
 })
