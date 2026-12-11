@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import http, { type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
-import type { PanelTheme } from './protocol.ts'
+import type { LanguagePreference, PanelTheme } from './protocol.ts'
 
 export interface RectBox {
   left: number
@@ -35,6 +35,11 @@ export interface PopoverThemeSnapshot {
   hostTheme?: 'light' | 'dark' | null
 }
 
+export interface PopoverLocaleSnapshot {
+  language: LanguagePreference
+  hostLocale?: string | null
+}
+
 export type PopoverRpcHandler = (name: string, input: unknown) => Promise<unknown>
 
 export interface PopoverController {
@@ -52,6 +57,7 @@ const STATIC_FILES: Record<string, { file: string; mime: string }> = {
   '/': { file: 'index.html', mime: 'text/html; charset=utf-8' },
   '/index.html': { file: 'index.html', mime: 'text/html; charset=utf-8' },
   '/style.css': { file: 'style.css', mime: 'text/css; charset=utf-8' },
+  '/i18n.js': { file: 'i18n.js', mime: 'text/javascript; charset=utf-8' },
   '/app.js': { file: 'app.js', mime: 'text/javascript; charset=utf-8' }
 }
 
@@ -558,6 +564,7 @@ export function createPopoverController(options: {
   dataDir?: string
   rpc: PopoverRpcHandler
   getTheme?: () => PopoverThemeSnapshot
+  getLocale?: () => PopoverLocaleSnapshot
   log?: (msg: string) => void
   onFallbackToSidebar?: () => Promise<void>
   launcher?: (params: { url: string; browser: string; windowTag: string }) => Promise<void> | void
@@ -879,6 +886,7 @@ export function createPopoverController(options: {
 
       const windowTag = `TM-${crypto.randomBytes(4).toString('hex')}`
       const themeSnapshot = options.getTheme?.()
+      const localeSnapshot = options.getLocale?.()
       const params = new URLSearchParams({
         mode: 'popover',
         token,
@@ -889,6 +897,12 @@ export function createPopoverController(options: {
       }
       if (themeSnapshot?.hostTheme === 'light' || themeSnapshot?.hostTheme === 'dark') {
         params.set('hostTheme', themeSnapshot.hostTheme)
+      }
+      if (localeSnapshot?.language) {
+        params.set('lang', localeSnapshot.language)
+      }
+      if (localeSnapshot?.hostLocale) {
+        params.set('hostLocale', localeSnapshot.hostLocale)
       }
       const url = `http://127.0.0.1:${p}/?${params.toString()}`
       lastOpenedAt = Date.now()

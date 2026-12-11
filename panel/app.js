@@ -1,14 +1,13 @@
+const I18N = window.TurnMetricsI18n
+
 const urlParams = new URLSearchParams(window.location.search)
 const IS_POPOVER = urlParams.get('mode') === 'popover'
 const POPOVER_TOKEN = urlParams.get('token') || ''
 const WINDOW_TAG = urlParams.get('wtag') || ''
 const URL_THEME = urlParams.get('theme') || ''
 const URL_HOST_THEME = urlParams.get('hostTheme') || ''
-
-if (IS_POPOVER) {
-  document.documentElement.classList.add('popover-mode')
-  document.title = WINDOW_TAG ? `用量历史 · ${WINDOW_TAG}` : '用量历史'
-}
+const URL_LANG = urlParams.get('lang') || ''
+const URL_HOST_LOCALE = urlParams.get('hostLocale') || ''
 
 const SOURCE_LABELS = {
   antigravity: { name: 'Antigravity', cls: 'src-antigravity', segCls: 'src-seg-antigravity' },
@@ -21,22 +20,10 @@ const SOURCE_LABELS = {
 }
 
 const THEME_ORDER = ['auto', 'light', 'dark']
-const THEME_META = {
-  auto: {
-    label: '自动',
-    title: '当前主题：自动跟随 Orca（点击切换浅色）',
-    svg: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11a5.5 5.5 0 0 0 0-11z" fill="currentColor" stroke="none"/></svg>'
-  },
-  light: {
-    label: '浅色',
-    title: '当前主题：浅色模式（点击切换深色）',
-    svg: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>'
-  },
-  dark: {
-    label: '深色',
-    title: '当前主题：深色模式（点击恢复自动跟随）',
-    svg: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 9.8A5.5 5.5 0 0 1 6.2 3a5.5 5.5 0 1 0 6.8 6.8z"/></svg>'
-  }
+const THEME_SVGS = {
+  auto: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11a5.5 5.5 0 0 0 0-11z" fill="currentColor" stroke="none"/></svg>',
+  light: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>',
+  dark: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 9.8A5.5 5.5 0 0 1 6.2 3a5.5 5.5 0 1 0 6.8 6.8z"/></svg>'
 }
 
 const sseListeners = new Map()
@@ -68,6 +55,7 @@ function ensurePopoverEvents() {
   sseSource = src
   src.addEventListener('metrics.updated', (ev) => dispatchSseEvent('metrics.updated', ev.data))
   src.addEventListener('theme.host', (ev) => dispatchSseEvent('theme.host', ev.data))
+  src.addEventListener('locale.host', (ev) => dispatchSseEvent('locale.host', ev.data))
   src.addEventListener('popover.close', () => {
     closeSseSource()
     window.close()
@@ -175,13 +163,7 @@ function fmtTps(tps, live) {
 }
 
 function fmtRelTime(ts) {
-  if (!ts) return '--'
-  const diff = Math.max(0, Date.now() - ts)
-  if (diff < 10_000) return '刚刚'
-  if (diff < 60_000) return `${Math.floor(diff / 1000)}秒前`
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}分钟前`
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}小时前`
-  return `${Math.floor(diff / 86_400_000)}天前`
+  return I18N.formatRelativeTime(ts, activeLang)
 }
 
 function calcCachePct(input, cached, cacheWrite = 0) {
@@ -213,30 +195,234 @@ function pickScope(session, scope) {
 
 const el = (id) => document.getElementById(id)
 
-const FOLLOW_MODE_TEXT = {
-  pinned: '已固定会话',
-  'focused-session': '独立会话计数',
-  'workspace-active': '当前会话运行中',
-  'workspace-recent': '当前会话',
-  'workspace-empty': '新会话（0 回合）',
-  'global-fallback': '全局最近'
-}
-
 let activeMainTab = 'history'
 let activeHistSub = 'overview'
 let activeRange = 'all'
 let activeThemeMode = 'auto'
+let activeLangPref = 'auto'
+let activeLang = 'en'
 let hostThemeHint =
   URL_HOST_THEME === 'light' || URL_HOST_THEME === 'dark' ? URL_HOST_THEME : null
+let hostLocaleHint = URL_HOST_LOCALE ? URL_HOST_LOCALE.trim() : null
 let lastReportedHostTheme = null
+let lastReportedHostLocale = null
 let initialTabApplied = false
 let popoverAutoClose = true
 let popoverPinned = false
 let currentClickMode = 'sidebar'
+let lastState = null
 let lastHistory = null
+let selectedHeatmapDay = null
 let historyReqSeq = 0
+let langReqSeq = 0
+let pendingLangPref = null
+let launchNoBrowserActive = false
 let colorCanvasCtx = null
 const pageMountedAt = Date.now()
+
+function detectHostLocale() {
+  if (!IS_POPOVER && window.orca && typeof window.orca.locale === 'string' && window.orca.locale.trim()) {
+    return window.orca.locale.trim()
+  }
+  if (hostLocaleHint) return hostLocaleHint
+  if (typeof navigator !== 'undefined') {
+    if (typeof navigator.language === 'string' && navigator.language.trim()) {
+      return navigator.language.trim()
+    }
+    if (Array.isArray(navigator.languages) && navigator.languages[0]) {
+      return String(navigator.languages[0]).trim()
+    }
+  }
+  try {
+    const intlLoc = Intl.DateTimeFormat().resolvedOptions().locale
+    if (intlLoc) return intlLoc
+  } catch {
+    /* ignore */
+  }
+  return 'en'
+}
+
+if (IS_POPOVER) {
+  document.documentElement.classList.add('popover-mode')
+  const bootPref = I18N.normalizeLanguage(URL_LANG || 'auto')
+  const bootLang = I18N.resolveLanguage(bootPref, detectHostLocale())
+  const baseTitle = I18N.dict(bootLang).popoverHistoryTitle
+  document.title = WINDOW_TAG ? `${baseTitle} · ${WINDOW_TAG}` : baseTitle
+}
+
+function reportHostLocaleToWorker() {
+  if (IS_POPOVER || !window.orca?.plugin?.request) return
+  const locale = detectHostLocale()
+  if (!locale || locale === lastReportedHostLocale) return
+  lastReportedHostLocale = locale
+  void window.orca.plugin.request('reportHostLocale', { locale }).catch(() => undefined)
+}
+
+function syncThemeButton() {
+  const d = I18N.dict(activeLang)
+  const btn = el('themeBtn')
+  const iconEl = el('themeIcon')
+  const labelEl = el('themeLabel')
+  const label = d.themeLabels[activeThemeMode] || d.themeLabels.auto
+  const title = d.themeTitles[activeThemeMode] || d.themeTitles.auto
+  if (iconEl) iconEl.innerHTML = THEME_SVGS[activeThemeMode] || THEME_SVGS.auto
+  if (labelEl) labelEl.textContent = label
+  if (btn) {
+    btn.title = title
+    btn.setAttribute('aria-label', title)
+  }
+}
+
+function syncLangButton() {
+  const hostLang = I18N.detectLanguageFromLocale(detectHostLocale())
+  const info = I18N.formatLangButton(activeLangPref, activeLang, hostLang)
+  const btn = el('langBtn')
+  const labelEl = el('langLabel')
+  if (labelEl) labelEl.textContent = info.label
+  if (btn) {
+    btn.title = info.title
+    btn.setAttribute('aria-label', info.title)
+  }
+}
+
+function syncPinButton() {
+  const d = I18N.dict(activeLang)
+  const btn = el('pinPopoverBtn')
+  if (!btn) return
+  btn.textContent = popoverPinned ? d.pinnedPopover : d.pinPopover
+  btn.title = popoverPinned ? d.pinnedPopoverTitle : d.pinPopoverTitle
+}
+
+function syncHeaderTitle() {
+  const d = I18N.dict(activeLang)
+  if (!IS_POPOVER) {
+    el('hdrTitle').textContent = d.appTitle
+    el('hdrSubtitle').style.display = 'none'
+    document.title = d.appTitle
+    return
+  }
+  if (activeMainTab === 'history') {
+    el('hdrTitle').textContent = d.popoverHistoryTitle
+    el('hdrSubtitle').textContent = d.popoverHistorySubtitle
+    el('hdrSubtitle').style.display = 'block'
+    document.title = WINDOW_TAG
+      ? `${d.popoverHistoryTitle} · ${WINDOW_TAG}`
+      : d.popoverHistoryTitle
+  } else {
+    el('hdrTitle').textContent = d.popoverLiveTitle
+    el('hdrSubtitle').textContent = d.popoverLiveSubtitle
+    el('hdrSubtitle').style.display = 'block'
+    document.title = WINDOW_TAG
+      ? `${d.popoverLiveTitle} · ${WINDOW_TAG}`
+      : d.popoverLiveTitle
+  }
+}
+
+function applyStaticTranslations() {
+  const d = I18N.dict(activeLang)
+  document.documentElement.lang = d.htmlLang
+  document.documentElement.dataset.lang = activeLang
+
+  for (const node of document.querySelectorAll('[data-i18n]')) {
+    const key = node.dataset.i18n
+    if (key && typeof d[key] === 'string') {
+      node.textContent = d[key]
+    }
+  }
+
+  syncHeaderTitle()
+  syncLangButton()
+  syncThemeButton()
+  syncPinButton()
+
+  const followBtn = el('followBtn')
+  if (followBtn) followBtn.title = d.followBtnTitle
+
+  const modeBtn = el('popoverModeBtn')
+  if (modeBtn) {
+    const isPop = currentClickMode === 'popover'
+    modeBtn.textContent = isPop ? d.popoverModeOn : d.popoverModeOff
+    modeBtn.title = d.popoverModeTitle
+  }
+
+  const launchBtn = el('launchPopoverBtn')
+  if (launchBtn) {
+    launchBtn.textContent = launchNoBrowserActive ? d.noBrowserBtn : d.launchPopover
+    launchBtn.title = launchNoBrowserActive ? d.noBrowserTitle : d.launchPopoverTitle
+  }
+
+  const refreshBtn = el('refreshBtn')
+  if (refreshBtn) refreshBtn.title = d.refreshBtnTitle
+
+  const closeBtn = el('closePopoverBtn')
+  if (closeBtn) {
+    closeBtn.title = d.closeBtnTitle
+    closeBtn.setAttribute('aria-label', d.closeBtnAria)
+  }
+
+  const heroBar = el('heroBar')
+  if (heroBar) {
+    heroBar.title = d.heroBarTitle
+    heroBar.setAttribute('aria-label', d.heroBarAria)
+  }
+
+  const mainTabs = el('mainTabs')
+  if (mainTabs) mainTabs.setAttribute('aria-label', d.mainTabsAria)
+
+  const weekdaysEl = el('heatmapWeekdays')
+  if (weekdaysEl) {
+    const spans = weekdaysEl.querySelectorAll('span')
+    for (let i = 0; i < spans.length && i < d.heatmapWeekdays.length; i++) {
+      spans[i].textContent = d.heatmapWeekdays[i]
+    }
+  }
+
+  const tipEl = el('heatmapTip')
+  if (tipEl) {
+    if (selectedHeatmapDay) {
+      tipEl.textContent = I18N.formatHeatmapDayTip(
+        selectedHeatmapDay,
+        fmtTokens(selectedHeatmapDay.totalTokens),
+        activeLang
+      )
+    } else {
+      tipEl.textContent = d.heatmapTipDefault
+    }
+  }
+
+  if (!lastHistory) {
+    el('hCurStreak').textContent = I18N.formatStreakDays(0, activeLang)
+    el('hMaxStreak').textContent = I18N.formatStreakDays(0, activeLang)
+    el('heatmapSummary').textContent = I18N.formatHeatmapSummary(activeRange, '0', 0, activeLang)
+  }
+
+  if (!lastState) {
+    el('mCache').textContent = I18N.formatCacheShort(0, activeLang)
+    el('mTurns').textContent = I18N.formatTurnsShort(0, activeLang)
+    el('sessionTitle').textContent = d.waitingSession
+    el('sessionCount').textContent = I18N.formatSessionCount(0, activeLang)
+  }
+}
+
+function applyPanelLanguage(pref, resolvedOverride) {
+  const nextPref = I18N.normalizeLanguage(pref)
+  const resolved =
+    resolvedOverride === 'zh' || resolvedOverride === 'en'
+      ? resolvedOverride
+      : I18N.resolveLanguage(nextPref, detectHostLocale())
+  const changed = nextPref !== activeLangPref || resolved !== activeLang
+  activeLangPref = nextPref
+  activeLang = resolved
+
+  try {
+    localStorage.setItem('orca-turn-metrics:language', nextPref)
+  } catch {
+    /* ignore storage failures in sandboxed frames */
+  }
+
+  applyStaticTranslations()
+  return changed
+}
 
 function resolveCssColorToRgba(raw) {
   if (!raw || typeof raw !== 'string') return null
@@ -251,7 +437,6 @@ function resolveCssColorToRgba(raw) {
     return null
   }
 
-  // Primary path: 1x1 canvas resolves all CSS Color 4 formats (oklch, hsl, lab, #rrggbbaa, named, % rgb) to sRGB
   try {
     if (!colorCanvasCtx && typeof document !== 'undefined') {
       const c = document.createElement('canvas')
@@ -272,7 +457,6 @@ function resolveCssColorToRgba(raw) {
     /* fall through to computed-style probe */
   }
 
-  // Fallback path: probe element getComputedStyle().color
   if (typeof document !== 'undefined' && document.body) {
     const probe = document.createElement('span')
     probe.style.display = 'none'
@@ -345,29 +529,7 @@ function applyPanelTheme(mode) {
     /* ignore storage failures in sandboxed frames */
   }
 
-  const meta = THEME_META[next]
-  const btn = el('themeBtn')
-  const iconEl = el('themeIcon')
-  const labelEl = el('themeLabel')
-  if (iconEl) iconEl.innerHTML = meta.svg
-  if (labelEl) labelEl.textContent = meta.label
-  if (btn) {
-    btn.title = meta.title
-    btn.setAttribute('aria-label', meta.title)
-  }
-}
-
-function syncHeaderTitle() {
-  if (!IS_POPOVER) return
-  if (activeMainTab === 'history') {
-    el('hdrTitle').textContent = '用量历史'
-    el('hdrSubtitle').textContent = '365 天活动、项目与模型用量'
-    el('hdrSubtitle').style.display = 'block'
-  } else {
-    el('hdrTitle').textContent = '对话速率与用量'
-    el('hdrSubtitle').textContent = '当前会话实时指标与近期回合'
-    el('hdrSubtitle').style.display = 'block'
-  }
+  syncThemeButton()
 }
 
 function setMainTab(tab) {
@@ -419,11 +581,11 @@ function renderHeatmap(days) {
   const grid = el('heatmapGrid')
   const monthsEl = el('heatmapMonths')
   const tipEl = el('heatmapTip')
+  const d = I18N.dict(activeLang)
   grid.innerHTML = ''
   monthsEl.innerHTML = ''
   if (!days || !days.length) return
 
-  // Pad leading empty cells so columns align Sunday (0) .. Saturday (6)
   const [y0, m0, d0] = days[0].date.split('-').map(Number)
   const firstDow = new Date(y0, m0 - 1, d0).getDay()
   const totalCols = Math.ceil((firstDow + days.length) / 7)
@@ -434,8 +596,12 @@ function renderHeatmap(days) {
     const col = Math.floor((firstDow + i) / 7)
     const m = Number(days[i].date.slice(5, 7))
     if (m !== prevMonth) {
-      if (col === 0 || !monthLabels[col - 1]) {
-        monthLabels[col] = `${m}月`
+      const hasNeighbor =
+        col > 0 &&
+        (Boolean(monthLabels[col - 1]) ||
+          (activeLang === 'en' && col > 1 && Boolean(monthLabels[col - 2])))
+      if (!hasNeighbor) {
+        monthLabels[col] = d.heatmapMonths[m - 1] || `${m}`
       }
       prevMonth = m
     }
@@ -456,27 +622,33 @@ function renderHeatmap(days) {
   const showTip = (day, cellEl) => {
     if (selectedCell) selectedCell.classList.remove('sel')
     selectedCell = cellEl
+    selectedHeatmapDay = day
     if (cellEl) cellEl.classList.add('sel')
-    if (day.totalTokens > 0) {
-      tipEl.textContent = `${day.date} · ${fmtTokens(day.totalTokens)} tokens · ${day.sessions} 会话 · ${day.turns} 回合`
-    } else {
-      tipEl.textContent = `${day.date} · 无活动记录`
-    }
+    tipEl.textContent = I18N.formatHeatmapDayTip(day, fmtTokens(day.totalTokens), activeLang)
   }
+
+  const prevSelectedDate = selectedHeatmapDay?.date || null
+  let matchedPrev = null
 
   for (const day of days) {
     const cell = document.createElement('span')
     cell.className = `hm-cell lv-${day.level || 0}`
-    cell.title =
-      day.totalTokens > 0
-        ? `${day.date}: ${fmtTokens(day.totalTokens)} tokens (${day.sessions} 会话 / ${day.turns} 回合)`
-        : `${day.date}: 0 tokens`
+    cell.title = I18N.formatHeatmapDayTitle(day, fmtTokens(day.totalTokens), activeLang)
     cell.addEventListener('mouseenter', () => showTip(day, cell))
     cell.addEventListener('click', () => showTip(day, cell))
+    if (prevSelectedDate && day.date === prevSelectedDate) {
+      matchedPrev = { day, cell }
+    }
     grid.appendChild(cell)
   }
 
-  // Auto-scroll to the newest week on the right
+  if (matchedPrev) {
+    showTip(matchedPrev.day, matchedPrev.cell)
+  } else {
+    selectedHeatmapDay = null
+    tipEl.textContent = d.heatmapTipDefault
+  }
+
   requestAnimationFrame(() => {
     const sc = el('heatmapScroll')
     if (sc) sc.scrollLeft = sc.scrollWidth
@@ -486,19 +658,19 @@ function renderHeatmap(days) {
 function renderProjects(projects) {
   const distEl = el('projectDist')
   const listEl = el('projectList')
+  const d = I18N.dict(activeLang)
   const items = Array.isArray(projects) ? projects : []
 
   if (!items.length) {
     distEl.innerHTML = ''
-    listEl.innerHTML = '<div class="empty muted">当前时间范围内暂无项目用量</div>'
+    listEl.innerHTML = `<div class="empty muted">${escapeHtml(d.emptyProjects)}</div>`
     return
   }
 
-  // Top 5 projects + optional "其他" bucket for the stacked bar
   const top = items.slice(0, 5)
   const rest = items.slice(5)
   const chartEntries = top.map((p, idx) => ({
-    name: p.projectName,
+    name: I18N.translateProjectName(p.projectKey, p.projectName, activeLang),
     totalTokens: p.totalTokens,
     sharePct: p.sharePct,
     colorCls: `proj-dot-${idx % 6}`
@@ -507,7 +679,7 @@ function renderProjects(projects) {
     const restTokens = rest.reduce((s, p) => s + p.totalTokens, 0)
     const restShare = Math.round(rest.reduce((s, p) => s + p.sharePct, 0) * 10) / 10
     chartEntries.push({
-      name: `其他 (${rest.length})`,
+      name: I18N.formatOtherBucket(rest.length, activeLang),
       totalTokens: restTokens,
       sharePct: restShare,
       colorCls: 'proj-dot-5'
@@ -532,6 +704,7 @@ function renderProjects(projects) {
   for (const p of items) {
     const card = document.createElement('div')
     card.className = 'model-card project-card'
+    const displayName = I18N.translateProjectName(p.projectKey, p.projectName, activeLang)
     const pills = (p.sources || [])
       .map((src) => {
         const meta = getSourceMeta(src)
@@ -539,15 +712,18 @@ function renderProjects(projects) {
       })
       .join('')
     const costPart =
-      p.estimatedCostUsd != null ? `<span>费用 <strong>${fmtCost(p.estimatedCostUsd)}</strong></span>` : ''
+      p.estimatedCostUsd != null
+        ? `<span>${escapeHtml(d.cardCost)} <strong>${fmtCost(p.estimatedCostUsd)}</strong></span>`
+        : ''
     const speedPart =
       p.avgTps != null || p.avgTtftMs != null
         ? `<span>${fmtTtft(p.avgTtftMs)} · ${fmtTps(p.avgTps, false)}</span>`
         : ''
-    const topModelPart =
-      p.models && p.models.length
-        ? `<span>主力 <strong>${escapeHtml(p.models[0])}</strong>${p.models.length > 1 ? ` +${p.models.length - 1}` : ''}</span>`
-        : ''
+    const topModelName =
+      p.models && p.models.length ? I18N.translateModelName(p.models[0], activeLang) : ''
+    const topModelPart = topModelName
+      ? `<span>${escapeHtml(d.cardTopModel)} <strong>${escapeHtml(topModelName)}</strong>${p.models.length > 1 ? ` +${p.models.length - 1}` : ''}</span>`
+      : ''
     card.innerHTML = `
       <div class="model-head">
         <span class="model-title"></span>
@@ -558,16 +734,16 @@ function renderProjects(projects) {
       <div class="model-bar"><div class="model-bar-fill" style="width:${Math.min(100, Math.max(2, p.sharePct))}%"></div></div>
       <div class="model-meta">
         ${pills}
-        <span>总计 <strong>${fmtTokens(p.totalTokens)}</strong></span>
-        <span>输出 <strong>${fmtTokens(p.output)}</strong></span>
-        <span>缓存 <strong>${p.cachePct}%</strong></span>
-        <span>${p.sessionCount} 会话 · ${p.turnCount} 回合</span>
+        <span>${escapeHtml(d.cardTotal)} <strong>${fmtTokens(p.totalTokens)}</strong></span>
+        <span>${escapeHtml(d.cardOutput)} <strong>${fmtTokens(p.output)}</strong></span>
+        <span>${escapeHtml(d.cardCache)} <strong>${p.cachePct}%</strong></span>
+        <span>${escapeHtml(I18N.formatSessionsTurns(p.sessionCount, p.turnCount, activeLang))}</span>
         ${costPart}
         ${topModelPart}
         ${speedPart}
       </div>
     `
-    card.querySelector('.model-title').textContent = p.projectName
+    card.querySelector('.model-title').textContent = displayName
     const pathEl = card.querySelector('.project-path')
     if (pathEl && p.projectPath) {
       pathEl.textContent = p.projectPath
@@ -579,6 +755,7 @@ function renderProjects(projects) {
 
 function renderHistory(data) {
   if (!data) return
+  const d = I18N.dict(activeLang)
   for (const btn of el('rangeCtrl').querySelectorAll('button')) {
     btn.classList.toggle('on', btn.dataset.range === data.range)
   }
@@ -587,27 +764,23 @@ function renderHistory(data) {
   el('hTurns').textContent = String(data.turnCount || 0)
   el('hTotalTokens').textContent = fmtTokens(data.totalTokens || 0)
   el('hActiveDays').textContent = String(data.activeDays || 0)
-  el('hCurStreak').textContent = `${data.currentStreakDays || 0}天`
-  el('hMaxStreak').textContent = `${data.longestStreakDays || 0}天`
+  el('hCurStreak').textContent = I18N.formatStreakDays(data.currentStreakDays || 0, activeLang)
+  el('hMaxStreak').textContent = I18N.formatStreakDays(data.longestStreakDays || 0, activeLang)
   el('hCost').textContent = fmtCost(data.estimatedCostUsd)
   el('hCacheSaved').textContent = `${fmtTokens(data.cacheSavedTokens || 0)} tokens`
   el('hOutput').textContent = `${fmtTokens(data.outputTokens || 0)} tokens`
   el('hCachePct').textContent = `${data.cachePct || 0}%`
 
-  const rangeLabel =
-    data.range === '7d'
-      ? '近 7 天'
-      : data.range === '30d'
-        ? '近 30 天'
-        : data.range === '90d'
-          ? '近 90 天'
-          : '最近'
-  el('heatmapSummary').textContent = `${rangeLabel}共使用 ${fmtTokens(data.totalTokens || 0)} Token，活跃 ${data.activeDays || 0} 天。`
+  el('heatmapSummary').textContent = I18N.formatHeatmapSummary(
+    data.range,
+    fmtTokens(data.totalTokens || 0),
+    data.activeDays || 0,
+    activeLang
+  )
 
   renderHeatmap(data.heatmapDays || [])
   renderProjects(data.projects || [])
 
-  // Render Agent distribution
   const distEl = el('agentDist')
   const agents = data.agents || []
   if (!agents.length) {
@@ -628,16 +801,16 @@ function renderHistory(data) {
     distEl.innerHTML = `<div class="dist-bar">${barSegs}</div><div class="dist-legend">${legItems}</div>`
   }
 
-  // Render Model breakdown
   const modelList = el('modelList')
   const models = data.models || []
   if (!models.length) {
-    modelList.innerHTML = '<div class="empty muted">当前时间范围内暂无模型用量</div>'
+    modelList.innerHTML = `<div class="empty muted">${escapeHtml(d.emptyModels)}</div>`
   } else {
     modelList.innerHTML = ''
     for (const m of models) {
       const card = document.createElement('div')
       card.className = 'model-card'
+      const displayModel = I18N.translateModelName(m.model, activeLang)
       const pills = (m.sources || [])
         .map((src) => {
           const meta = getSourceMeta(src)
@@ -645,7 +818,9 @@ function renderHistory(data) {
         })
         .join('')
       const costPart =
-        m.estimatedCostUsd != null ? `<span>费用 <strong>${fmtCost(m.estimatedCostUsd)}</strong></span>` : ''
+        m.estimatedCostUsd != null
+          ? `<span>${escapeHtml(d.cardCost)} <strong>${fmtCost(m.estimatedCostUsd)}</strong></span>`
+          : ''
       const speedPart =
         m.avgTps != null || m.avgTtftMs != null
           ? `<span>${fmtTtft(m.avgTtftMs)} · ${fmtTps(m.avgTps, false)}</span>`
@@ -659,14 +834,14 @@ function renderHistory(data) {
         <div class="model-bar"><div class="model-bar-fill" style="width:${Math.min(100, Math.max(2, m.sharePct))}%"></div></div>
         <div class="model-meta">
           ${pills}
-          <span>总计 <strong>${fmtTokens(m.totalTokens)}</strong></span>
-          <span>缓存 <strong>${m.cachePct}%</strong></span>
-          <span>${m.sessionCount} 会话 · ${m.turnCount} 回合</span>
+          <span>${escapeHtml(d.cardTotal)} <strong>${fmtTokens(m.totalTokens)}</strong></span>
+          <span>${escapeHtml(d.cardCache)} <strong>${m.cachePct}%</strong></span>
+          <span>${escapeHtml(I18N.formatSessionsTurns(m.sessionCount, m.turnCount, activeLang))}</span>
           ${costPart}
           ${speedPart}
         </div>
       `
-      card.querySelector('.model-title').textContent = m.model
+      card.querySelector('.model-title').textContent = displayModel
       modelList.appendChild(card)
     }
   }
@@ -675,21 +850,40 @@ function renderHistory(data) {
 function syncModeButtons(cfg) {
   currentClickMode = cfg?.clickOpenMode === 'popover' ? 'popover' : 'sidebar'
   popoverAutoClose = cfg?.popoverAutoClose !== false
+  const d = I18N.dict(activeLang)
 
   const modeBtn = el('popoverModeBtn')
   if (modeBtn) {
     const isPop = currentClickMode === 'popover'
-    modeBtn.textContent = isPop ? '底栏浮窗: 开' : '底栏浮窗: 关'
+    modeBtn.textContent = isPop ? d.popoverModeOn : d.popoverModeOff
+    modeBtn.title = d.popoverModeTitle
     modeBtn.classList.toggle('on', isPop)
   }
 }
 
 function render(state) {
   if (!state) return
+  lastState = state
+
   if (state.config?.panelTheme && normalizeThemeMode(state.config.panelTheme) !== activeThemeMode) {
     applyPanelTheme(state.config.panelTheme)
   }
 
+  if (pendingLangPref === null) {
+    const nextPref = state.config?.language
+      ? I18N.normalizeLanguage(state.config.language)
+      : activeLangPref
+    const nextResolved =
+      state.resolvedLanguage === 'zh' || state.resolvedLanguage === 'en'
+        ? state.resolvedLanguage
+        : I18N.resolveLanguage(nextPref, detectHostLocale())
+    if (nextPref !== activeLangPref || nextResolved !== activeLang) {
+      applyPanelLanguage(nextPref, nextResolved)
+      if (lastHistory) renderHistory(lastHistory)
+    }
+  }
+
+  const d = I18N.dict(activeLang)
   syncModeButtons(state.config)
 
   if (!initialTabApplied) {
@@ -703,7 +897,7 @@ function render(state) {
 
   el('liveBadge').style.display = s?.running || s?.latestTurn?.live ? 'inline-block' : 'none'
   const modeEl = el('modeBadge')
-  const modeText = FOLLOW_MODE_TEXT[state.followMode] || ''
+  const modeText = d.followMode[state.followMode] || ''
   modeEl.textContent = modeText
   modeEl.style.display = !IS_POPOVER && modeText ? 'inline-block' : 'none'
   el('followBtn').style.display = state.pinnedKey ? 'inline-block' : 'none'
@@ -715,8 +909,8 @@ function render(state) {
 
   const { tokens, cachePct } = pickScope(s, scope)
   el('mTokens').textContent = `${fmtTokens(tokens)} tokens`
-  el('mCache').textContent = `${cachePct}% 缓存`
-  el('mTurns').textContent = `${s ? s.turnCount : 0} 回合`
+  el('mCache').textContent = I18N.formatCacheShort(cachePct, activeLang)
+  el('mTurns').textContent = I18N.formatTurnsShort(s ? s.turnCount : 0, activeLang)
   el('mTtft').textContent = fmtTtft(s?.latestTurn?.ttftMs ?? s?.avgTtftMs)
   el('mTps').textContent = fmtTps(s?.latestTurn?.tps ?? s?.avgTps, Boolean(s?.latestTurn?.live))
 
@@ -726,20 +920,20 @@ function render(state) {
     pill.textContent = meta.name
     pill.className = `agent-pill ${meta.cls}`
 
-    el('modelName').textContent = s.model || '默认模型'
+    el('modelName').textContent = s.model || d.defaultModel
     el('updatedAt').textContent = fmtRelTime(s.updatedAt)
-    el('sessionTitle').textContent = s.title || s.sessionId
+    el('sessionTitle').textContent = I18N.translateSessionTitle(s.title, s.sessionId, activeLang)
     el('sessionCwd').textContent = s.cwd ? (s.branch ? `${s.cwd} (${s.branch})` : s.cwd) : ''
 
     el('sInput').textContent = fmtTokens(s.totals.input)
     el('sCached').textContent = `${fmtTokens(s.totals.cached)} (${s.totals.cachePct}%)`
     el('sOutput').textContent = fmtTokens(s.totals.output)
     el('sAvg').textContent = `${fmtTtft(s.avgTtftMs).replace('TTFT ', '')} · ${fmtTps(s.avgTps)}`
-    el('turnSummary').textContent = `最近 ${s.turns.length} / 共 ${s.turnCount} 轮`
+    el('turnSummary').textContent = I18N.formatTurnSummary(s.turns.length, s.turnCount, activeLang)
 
     const turnList = el('turnList')
     if (!s.turns.length) {
-      turnList.innerHTML = '<div class="empty muted">暂无回合记录</div>'
+      turnList.innerHTML = `<div class="empty muted">${escapeHtml(d.emptyTurns)}</div>`
     } else {
       turnList.innerHTML = s.turns
         .map((t) => {
@@ -747,7 +941,7 @@ function render(state) {
           const cp = calcCachePct(t.input, t.cached, t.cacheWrite)
           return `<div class="turn-row">
             <span class="muted">#${t.turnIndex}</span>
-            <span>${fmtTokens(total)} <span class="muted">· ${cp}% 缓存</span></span>
+            <span>${fmtTokens(total)} <span class="muted">· ${escapeHtml(I18N.formatCacheShort(cp, activeLang))}</span></span>
             <span class="muted">${fmtTtft(t.ttftMs)}</span>
             <span>${fmtTps(t.tps, t.live)}</span>
           </div>`
@@ -761,46 +955,87 @@ function render(state) {
     el('updatedAt').textContent = '--'
     el('sessionTitle').textContent =
       state.followMode === 'workspace-empty'
-        ? `当前会话（${state.focusedWorkspace?.name || '未命名'}）暂无已记录回合`
-        : '暂未检测到近期会话'
+        ? I18N.formatEmptyWorkspaceTitle(state.focusedWorkspace?.name, activeLang)
+        : d.noRecentSession
     el('sessionCwd').textContent = ''
     el('sInput').textContent = '0'
     el('sCached').textContent = '0'
     el('sOutput').textContent = '0'
     el('sAvg').textContent = '--'
     el('turnSummary').textContent = ''
-    el('turnList').innerHTML = '<div class="empty muted">暂无回合记录</div>'
+    el('turnList').innerHTML = `<div class="empty muted">${escapeHtml(d.emptyTurns)}</div>`
   }
 
   const sessions = state.sessions || []
-  el('sessionCount').textContent = `${sessions.length} 个`
+  el('sessionCount').textContent = I18N.formatSessionCount(sessions.length, activeLang)
   const sessList = el('sessList')
   if (!sessions.length) {
-    sessList.innerHTML = '<div class="empty muted">暂无可用会话</div>'
+    sessList.innerHTML = `<div class="empty muted">${escapeHtml(d.emptySessions)}</div>`
   } else {
     sessList.innerHTML = ''
     for (const item of sessions) {
       const meta = getSourceMeta(item.source)
       const btn = document.createElement('button')
       btn.className = `sess-row${item.key === state.selectedKey ? ' active' : ''}`
+      const metaLine = I18N.formatSessionMeta(
+        fmtTokens(item.totals.totalTokens),
+        item.totals.cachePct,
+        item.turnCount,
+        fmtTps(item.latestTurn?.tps ?? item.avgTps, Boolean(item.latestTurn?.live)),
+        activeLang
+      )
       btn.innerHTML = `
         <div class="sess-top">
           <span class="agent-pill ${meta.cls}">${escapeHtml(meta.name)}</span>
-          ${item.inFocusedWorkspace ? '<span class="ws-tag">当前工作区</span>' : ''}
+          ${item.inFocusedWorkspace ? `<span class="ws-tag">${escapeHtml(d.workspaceTag)}</span>` : ''}
           <span class="muted">${escapeHtml(item.model || '')}</span>
           <span class="spacer"></span>
-          <span class="muted">${item.running ? '运行中' : fmtRelTime(item.updatedAt)}</span>
+          <span class="muted">${escapeHtml(item.running ? d.runningLabel : fmtRelTime(item.updatedAt))}</span>
         </div>
         <div class="sess-title"></div>
-        <div class="sess-meta">${fmtTokens(item.totals.totalTokens)} tok • ${item.totals.cachePct}% 缓存 │ ${item.turnCount} 回合 │ ${fmtTps(item.latestTurn?.tps ?? item.avgTps, Boolean(item.latestTurn?.live))}</div>
+        <div class="sess-meta">${escapeHtml(metaLine)}</div>
       `
-      btn.querySelector('.sess-title').textContent = item.title || item.sessionId
+      btn.querySelector('.sess-title').textContent = I18N.translateSessionTitle(
+        item.title,
+        item.sessionId,
+        activeLang
+      )
       btn.addEventListener('click', async () => {
         const next = await bridge.request('pinSession', { key: item.key })
         render(next)
       })
       sessList.appendChild(btn)
     }
+  }
+}
+
+function setupLanguageListeners() {
+  let savedLang = 'auto'
+  if (IS_POPOVER && (URL_LANG === 'auto' || URL_LANG === 'zh' || URL_LANG === 'en')) {
+    savedLang = URL_LANG
+  } else {
+    try {
+      savedLang = I18N.normalizeLanguage(localStorage.getItem('orca-turn-metrics:language'))
+    } catch {
+      /* ignore */
+    }
+  }
+  applyPanelLanguage(savedLang)
+  reportHostLocaleToWorker()
+
+  if (IS_POPOVER) {
+    bridge.on('locale.host', (payload) => {
+      if (payload && typeof payload.locale === 'string' && payload.locale.trim()) {
+        hostLocaleHint = payload.locale.trim()
+        if (activeLangPref === 'auto') {
+          const changed = applyPanelLanguage('auto')
+          if (changed) {
+            if (lastState) render(lastState)
+            if (lastHistory) renderHistory(lastHistory)
+          }
+        }
+      }
+    })
   }
 }
 
@@ -860,6 +1095,7 @@ function setupThemeListeners() {
 }
 
 async function init() {
+  setupLanguageListeners()
   setupThemeListeners()
 
   if (IS_POPOVER) {
@@ -867,6 +1103,7 @@ async function init() {
     el('pinPopoverBtn').style.display = 'inline-flex'
     el('launchPopoverBtn').style.display = 'none'
     syncHeaderTitle()
+    syncPinButton()
 
     el('closePopoverBtn').addEventListener('click', () => {
       bridge.closePopover()
@@ -876,7 +1113,7 @@ async function init() {
       popoverPinned = !popoverPinned
       el('pinPopoverBtn').classList.toggle('toggle-pill', true)
       el('pinPopoverBtn').classList.toggle('on', popoverPinned)
-      el('pinPopoverBtn').textContent = popoverPinned ? '已固定' : '固定'
+      syncPinButton()
     })
 
     window.addEventListener('keydown', (ev) => {
@@ -887,7 +1124,6 @@ async function init() {
 
     window.addEventListener('blur', () => {
       if (!popoverAutoClose || popoverPinned) return
-      // Give the newly launched window a brief grace period before enabling blur-to-close.
       if (Date.now() - pageMountedAt < 1100) return
       bridge.closePopover()
     })
@@ -897,18 +1133,58 @@ async function init() {
       if (!bridge.canRequest()) return
       const res = await bridge.request('togglePopover')
       if (res && res.reason === 'no_browser') {
+        launchNoBrowserActive = true
+        const d = I18N.dict(activeLang)
         const btn = el('launchPopoverBtn')
-        btn.textContent = '未检测到浏览器'
-        btn.title = '未检测到 Chrome / Edge，已保留官方侧边栏视图'
+        btn.textContent = d.noBrowserBtn
+        btn.title = d.noBrowserTitle
         if (launchFeedbackTimer) clearTimeout(launchFeedbackTimer)
         launchFeedbackTimer = setTimeout(() => {
           launchFeedbackTimer = null
-          btn.textContent = '弹出浮窗'
-          btn.title = '立即在状态栏上方弹出悬浮窗'
+          launchNoBrowserActive = false
+          const curDict = I18N.dict(activeLang)
+          btn.textContent = curDict.launchPopover
+          btn.title = curDict.launchPopoverTitle
         }, 2500)
       }
     })
   }
+
+  el('langBtn').addEventListener('click', async () => {
+    const hostLang = I18N.detectLanguageFromLocale(detectHostLocale())
+    const next = I18N.nextLanguagePreference(activeLangPref, hostLang)
+    const seq = ++langReqSeq
+    pendingLangPref = next
+
+    applyPanelLanguage(next)
+    if (lastState) {
+      lastState = {
+        ...lastState,
+        config: { ...(lastState.config || {}), language: next },
+        resolvedLanguage: activeLang
+      }
+      render(lastState)
+    }
+    if (lastHistory) {
+      renderHistory(lastHistory)
+    }
+
+    if (bridge.canRequest()) {
+      try {
+        const updated = await bridge.request('setLanguage', { language: next })
+        if (seq === langReqSeq) {
+          pendingLangPref = null
+          if (updated) render(updated)
+        }
+      } catch {
+        if (seq === langReqSeq) {
+          pendingLangPref = null
+        }
+      }
+    } else if (seq === langReqSeq) {
+      pendingLangPref = null
+    }
+  })
 
   el('themeBtn').addEventListener('click', async () => {
     const idx = THEME_ORDER.indexOf(activeThemeMode)
