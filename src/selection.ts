@@ -46,6 +46,7 @@ export function normalizeAgentHint(agent?: string | null): AgentSource | null {
   if (low === 'opencode' || low === 'opencode2') return 'opencode'
   if (low === 'gemini' || low === 'gemini-cli') return 'gemini'
   if (low === 'pi') return 'pi'
+  if (low === 'hermes' || low === 'hermes-agent') return 'hermes'
   return null
 }
 
@@ -107,11 +108,21 @@ export function matchesSessionId(session: SessionMetrics, candidateId: string): 
   for (const a of sVariants) {
     for (const b of cVariants) {
       if (a === b) return true
-      if (a.length >= 8 && b.length >= 8) {
-        const pfxLen = Math.min(12, a.length, b.length)
-        if (a.slice(0, pfxLen) === b.slice(0, pfxLen)) return true
-      }
+      // Only allow prefix matching when one ID is strictly a truncated prefix of the other
+      if (a.length >= 8 && b.length > a.length && b.startsWith(a)) return true
+      if (b.length >= 8 && a.length > b.length && a.startsWith(b)) return true
     }
+  }
+  return false
+}
+
+export function matchesSessionIdSet(session: SessionMetrics, idSet?: Set<string>): boolean {
+  if (!idSet || idSet.size === 0) return false
+  for (const v of normalizeNativeIdVariants(session.sessionId)) {
+    if (idSet.has(v)) return true
+  }
+  for (const candidate of idSet) {
+    if (matchesSessionId(session, candidate)) return true
   }
   return false
 }
@@ -140,7 +151,7 @@ export function isSessionInFocusedWorkspace(
   if (opts.exactWorkspaceNativeIds?.length) {
     if (opts.exactWorkspaceNativeIds.some((id) => matchesSessionId(session, id))) return true
   }
-  if (opts.workspaceSessionPrefixes.has(session.sessionId.slice(0, 12).toLowerCase())) return true
+  if (matchesSessionIdSet(session, opts.workspaceSessionPrefixes)) return true
   if (opts.strictWorkspaceIsolation) return false
   if (isOwnedByOtherWorkspace(session, opts.otherWorkspaceNativeIds)) return false
   if (opts.focusedPath && session.cwd) {

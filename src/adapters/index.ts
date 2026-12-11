@@ -4,6 +4,7 @@ import { scanClaudeSessions } from './claude.ts'
 import { scanCodexSessions } from './codex.ts'
 import { defaultHomeDir } from './common.ts'
 import { scanGeminiSessions } from './gemini.ts'
+import { scanHermesSessions } from './hermes.ts'
 import { scanOpenCodeSessions } from './opencode.ts'
 import { scanPiSessions } from './pi.ts'
 
@@ -21,7 +22,8 @@ export function collectAllSessions(
     codex: () => scanCodexSessions(homeDir, perSourceLimit, maxAgeMs),
     opencode: () => scanOpenCodeSessions(homeDir, config.opencodeDbPath, perSourceLimit, maxAgeMs),
     gemini: () => scanGeminiSessions(homeDir, perSourceLimit, maxAgeMs),
-    pi: () => scanPiSessions(homeDir, config.piSessionsPath, perSourceLimit, maxAgeMs)
+    pi: () => scanPiSessions(homeDir, config.piSessionsPath, perSourceLimit, maxAgeMs),
+    hermes: () => scanHermesSessions(homeDir, config.hermesStatePath, perSourceLimit, maxAgeMs)
   }
 
   for (const [source, fn] of Object.entries(enabled) as Array<[AgentSource, () => SessionMetrics[]]>) {
