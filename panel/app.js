@@ -51,6 +51,17 @@ function dispatchSseEvent(eventName, rawData) {
   }
 }
 
+function closeSseSource() {
+  if (sseSource) {
+    try {
+      sseSource.close()
+    } catch {
+      /* ignore */
+    }
+    sseSource = null
+  }
+}
+
 function ensurePopoverEvents() {
   if (!IS_POPOVER || sseSource) return
   const src = new EventSource(`/api/events?token=${encodeURIComponent(POPOVER_TOKEN)}`)
@@ -58,6 +69,7 @@ function ensurePopoverEvents() {
   src.addEventListener('metrics.updated', (ev) => dispatchSseEvent('metrics.updated', ev.data))
   src.addEventListener('theme.host', (ev) => dispatchSseEvent('theme.host', ev.data))
   src.addEventListener('popover.close', () => {
+    closeSseSource()
     window.close()
   })
 }
@@ -104,6 +116,7 @@ const bridge = {
   },
   closePopover() {
     if (!IS_POPOVER) return
+    closeSseSource()
     try {
       navigator.sendBeacon(`/api/close?token=${encodeURIComponent(POPOVER_TOKEN)}`)
     } catch {
@@ -879,9 +892,21 @@ async function init() {
       bridge.closePopover()
     })
   } else {
+    let launchFeedbackTimer = null
     el('launchPopoverBtn').addEventListener('click', async () => {
       if (!bridge.canRequest()) return
-      await bridge.request('togglePopover')
+      const res = await bridge.request('togglePopover')
+      if (res && res.reason === 'no_browser') {
+        const btn = el('launchPopoverBtn')
+        btn.textContent = '未检测到浏览器'
+        btn.title = '未检测到 Chrome / Edge，已保留官方侧边栏视图'
+        if (launchFeedbackTimer) clearTimeout(launchFeedbackTimer)
+        launchFeedbackTimer = setTimeout(() => {
+          launchFeedbackTimer = null
+          btn.textContent = '弹出浮窗'
+          btn.title = '立即在状态栏上方弹出悬浮窗'
+        }, 2500)
+      }
     })
   }
 
@@ -966,7 +991,12 @@ async function init() {
 
   if (!IS_POPOVER && window.orca?.plugin?.on) {
     window.orca.plugin.on('panel.ping', (payload) => {
-      if (document.visibilityState === 'visible') {
+      const isVisible =
+        document.visibilityState === 'visible' &&
+        window.innerWidth > 0 &&
+        window.innerHeight > 0 &&
+        getComputedStyle(document.documentElement).visibility !== 'hidden'
+      if (isVisible) {
         void window.orca.plugin.request('panelPong', { id: payload?.id }).catch(() => undefined)
       }
     })

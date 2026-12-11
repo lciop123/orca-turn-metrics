@@ -61,6 +61,54 @@ function clamp(v: number, min: number, max: number): number {
 }
 
 /**
+ * Resolves a user-private cache/data directory for popover profiles, ephemeral
+ * launch scripts, and session-scoped helper assemblies (never shared `os.tmpdir()`).
+ */
+export function resolvePopoverDataDir(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir()
+): string {
+  if (platform === 'win32') {
+    const localApp = env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local')
+    return path.join(localApp, 'orca-turn-metrics', 'popover')
+  }
+  if (platform === 'darwin') {
+    return path.join(homeDir, 'Library', 'Caches', 'orca-turn-metrics', 'popover')
+  }
+  const xdgCache = env.XDG_CACHE_HOME || path.join(homeDir, '.cache')
+  return path.join(xdgCache, 'orca-turn-metrics', 'popover')
+}
+
+function ensurePrivateDir(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  if (process.platform !== 'win32') {
+    try {
+      fs.chmodSync(dir, 0o700)
+    } catch {
+      /* best-effort */
+    }
+  }
+}
+
+function safeUnlink(filePath: string): void {
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath)
+  } catch {
+    /* ignore */
+  }
+}
+
+function computeFileSha256(filePath: string): string | null {
+  try {
+    const buf = fs.readFileSync(filePath)
+    return crypto.createHash('sha256').update(buf).digest('hex').toUpperCase()
+  } catch {
+    return null
+  }
+}
+
+/**
  * Computes floating popover window geometry anchored right above Orca's bottom
  * status bar, while staying inside the current monitor's work area.
  */
@@ -225,26 +273,31 @@ function resolveDwmTheme(snapshot?: PopoverThemeSnapshot): PanelTheme {
 
 /**
  * Builds a Windows PowerShell script (run via `-File`, NOT `-EncodedCommand`) that:
- * 1. Loads a cached Win32 P/Invoke helper assembly (compiled once, ~15ms on subsequent opens).
- * 2. Captures cursor & foreground (Orca) window bounds in physical pixels.
- * 3. Launches Chrome/Edge in isolated `--app` mode with `-WindowStyle Normal`.
+ * 1. Loads a SHA-256-verified session-private Win32 P/Invoke helper assembly (or compiles it
+ *    fresh inside the user-private directory and never loads an unverified DLL).
+ * 2. Reads the live popover URL (containing the session token) from `$env:TURN_METRICS_POPOVER_URL`
+ *    so no token is ever written to disk.
+ * 3. Binds all paths/tags strictly in single-quoted PowerShell literals (zero double-quoted
+ *    interpolation) and spawns Chrome/Edge via `ProcessStartInfo` with proper Win32 argv quoting.
  * 4. Polls for the popover HWND by its unique window title tag, strips the browser title bar,
  *    applies Windows 11 rounded corners + theme-matched DWM mode/border + topmost + toolwindow,
  *    and snaps it right above Orca's bottom status bar.
  */
 export function buildWindowsLaunchScript(params: {
   browserPath: string
-  url: string
   profileDir: string
   windowTag: string
   dllPath: string
+  expectedDllSha256?: string | null
   resolvedTheme?: PanelTheme
 }): string {
   const browser = escapePsSingleQuoted(params.browserPath)
-  const url = escapePsSingleQuoted(params.url)
   const profileDir = escapePsSingleQuoted(params.profileDir)
   const windowTag = escapePsSingleQuoted(params.windowTag)
   const dllPath = escapePsSingleQuoted(params.dllPath)
+  const expectedDllSha256 = escapePsSingleQuoted(
+    (params.expectedDllSha256 || '').trim().toUpperCase()
+  )
   const themeSetting =
     params.resolvedTheme === 'light' || params.resolvedTheme === 'dark'
       ? params.resolvedTheme
@@ -253,7 +306,20 @@ export function buildWindowsLaunchScript(params: {
   return `$ErrorActionPreference = 'Continue'
 Add-Type -AssemblyName System.Windows.Forms
 
-$csCode = @"
+$browserPath = '${browser}'
+$profileDir = '${profileDir}'
+$windowTag = '${windowTag}'
+$dllPath = '${dllPath}'
+$expectedDllSha256 = '${expectedDllSha256}'
+$themeSetting = '${themeSetting}'
+$popoverUrl = $env:TURN_METRICS_POPOVER_URL
+
+if ([string]::IsNullOrEmpty($popoverUrl)) {
+  Write-Output 'POPOVER_MISSING_URL'
+  exit 2
+}
+
+$csCode = @'
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -299,16 +365,51 @@ public static class TurnMetricsWin32 {
     return found;
   }
 }
-"@
+'@
 
-$dllPath = '${dllPath}'
-if (Test-Path $dllPath) {
-  try { Add-Type -Path $dllPath -ErrorAction Stop } catch {}
+function Quote-Win32Arg {
+  param([string]$Arg)
+  if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }
+  if ($Arg -notmatch '[\s"]') { return $Arg }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $bsCount = 0
+  for ($idx = 0; $idx -lt $Arg.Length; $idx++) {
+    $ch = $Arg[$idx]
+    if ($ch -eq '\') {
+      $bsCount++
+    } elseif ($ch -eq '"') {
+      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2) }
+      $bsCount = 0
+      [void]$sb.Append('\"')
+    } else {
+      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount) }
+      $bsCount = 0
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2) }
+  [void]$sb.Append('"')
+  return $sb.ToString()
+}
+
+if (-not [string]::IsNullOrEmpty($expectedDllSha256) -and (Test-Path -LiteralPath $dllPath)) {
+  try {
+    $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $dllPath -ErrorAction Stop).Hash.ToUpperInvariant()
+    if ($actualHash -eq $expectedDllSha256) {
+      Add-Type -Path $dllPath -ErrorAction Stop
+    }
+  } catch {}
 }
 if (-not ('TurnMetricsWin32' -as [type])) {
   try {
+    if (Test-Path -LiteralPath $dllPath) {
+      Remove-Item -LiteralPath $dllPath -Force -ErrorAction SilentlyContinue
+    }
     Add-Type -TypeDefinition $csCode -OutputAssembly $dllPath -ErrorAction Stop
     Add-Type -Path $dllPath -ErrorAction Stop
+    $compiledHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $dllPath -ErrorAction Stop).Hash.ToUpperInvariant()
+    Write-Output ('POPOVER_DLL_SHA256=' + $compiledHash)
   } catch {
     Add-Type -TypeDefinition $csCode -ErrorAction SilentlyContinue
   }
@@ -376,7 +477,6 @@ $dipH = [Math]::Max(340, [int][Math]::Round($h / $scale))
 $dipX = [int][Math]::Round($x / $scale)
 $dipY = [int][Math]::Round($y / $scale)
 
-$themeSetting = '${themeSetting}'
 $isLight = $false
 if ($themeSetting -eq 'light') {
   $isLight = $true
@@ -387,22 +487,29 @@ if ($themeSetting -eq 'light') {
   } catch {}
 }
 
-$argList = @(
-  "--app=${url}",
-  "--user-data-dir=${profileDir}",
-  "--window-size=$dipW,$dipH",
-  "--window-position=$dipX,$dipY",
-  "--no-first-run",
-  "--no-default-browser-check",
-  "--disable-extensions",
-  "--disable-features=msEdgeSidebarV2"
+$rawArgs = @(
+  ('--app=' + $popoverUrl),
+  ('--user-data-dir=' + $profileDir),
+  ('--window-size=' + $dipW + ',' + $dipH),
+  ('--window-position=' + $dipX + ',' + $dipY),
+  '--no-first-run',
+  '--no-default-browser-check',
+  '--disable-extensions',
+  '--disable-features=msEdgeSidebarV2'
 )
-Start-Process -FilePath '${browser}' -ArgumentList $argList -WindowStyle Normal | Out-Null
+$quotedArgs = ($rawArgs | ForEach-Object { Quote-Win32Arg $_ }) -join ' '
+
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = $browserPath
+$psi.Arguments = $quotedArgs
+$psi.UseShellExecute = $false
+$psi.WindowStyle = [System.Diagnostics.ProcessWindowStyle]::Normal
+[void][System.Diagnostics.Process]::Start($psi)
 
 $hwnd = [IntPtr]::Zero
 for ($i = 0; $i -lt 120; $i++) {
   Start-Sleep -Milliseconds 40
-  $hwnd = [TurnMetricsWin32]::FindWindowByTitleContains('${windowTag}')
+  $hwnd = [TurnMetricsWin32]::FindWindowByTitleContains($windowTag)
   if ($hwnd -ne [IntPtr]::Zero) { break }
 }
 
@@ -439,15 +546,16 @@ if ($hwnd -ne [IntPtr]::Zero) {
   [TurnMetricsWin32]::SetWindowPos($hwnd, $HWND_TOPMOST, $x, $y, $w + 1, $h, $SWP_FRAMECHANGED -bor $SWP_SHOWWINDOW) | Out-Null
   [TurnMetricsWin32]::SetWindowPos($hwnd, $HWND_TOPMOST, $x, $y, $w, $h, $SWP_FRAMECHANGED -bor $SWP_SHOWWINDOW) | Out-Null
   [TurnMetricsWin32]::SetForegroundWindow($hwnd) | Out-Null
-  Write-Output "POPOVER_STYLED hwnd=$hwnd x=$x y=$y w=$w h=$h light=$isLight"
+  Write-Output ('POPOVER_STYLED hwnd=' + $hwnd + ' x=' + $x + ' y=' + $y + ' w=' + $w + ' h=' + $h + ' light=' + $isLight)
 } else {
-  Write-Output "POPOVER_HWND_TIMEOUT tag=${windowTag}"
+  Write-Output ('POPOVER_HWND_TIMEOUT tag=' + $windowTag)
 }
 `
 }
 
 export function createPopoverController(options: {
   panelDir: string
+  dataDir?: string
   rpc: PopoverRpcHandler
   getTheme?: () => PopoverThemeSnapshot
   log?: (msg: string) => void
@@ -455,13 +563,22 @@ export function createPopoverController(options: {
   launcher?: (params: { url: string; browser: string; windowTag: string }) => Promise<void> | void
 }): PopoverController {
   const token = crypto.randomBytes(18).toString('hex')
+  const sessionNonce = crypto.randomBytes(6).toString('hex')
+  const dataDir = options.dataDir || resolvePopoverDataDir()
+  const sessionDllPath = path.join(dataDir, `win32-helper-${sessionNonce}.dll`)
   const sseClients = new Set<ServerResponse>()
+  const tempScripts = new Set<string>()
   let server: Server | null = null
+  let serverPromise: Promise<number> | null = null
   let port = 0
   let spawnedProc: ChildProcess | null = null
+  let trustedDllSha256: string | null = null
   let lastOpenedAt = 0
   let lastClosedAt = 0
+  let opening = false
   let closing = false
+  let disposed = false
+  let launchSeq = 0
 
   const broadcast = (event: string, payload: unknown): void => {
     if (sseClients.size === 0) return
@@ -475,123 +592,214 @@ export function createPopoverController(options: {
     }
   }
 
-  const isAuthorized = (req: IncomingMessage, url: URL): boolean => {
+  const isHeaderAuthorized = (req: IncomingMessage): boolean => {
     const headerToken = String(req.headers['x-turn-metrics-token'] || '')
+    return safeTokenEqual(token, headerToken)
+  }
+
+  const isQueryOrHeaderAuthorized = (req: IncomingMessage, url: URL): boolean => {
     const queryToken = url.searchParams.get('token') || ''
-    return safeTokenEqual(token, headerToken) || safeTokenEqual(token, queryToken)
+    return isHeaderAuthorized(req) || safeTokenEqual(token, queryToken)
+  }
+
+  const isValidHost = (req: IncomingMessage): boolean => {
+    if (port <= 0) return false
+    return req.headers.host === `127.0.0.1:${port}`
+  }
+
+  const isValidOrigin = (req: IncomingMessage): boolean => {
+    const origin = req.headers.origin
+    if (origin === undefined) return true
+    return origin === `http://127.0.0.1:${port}`
   }
 
   const handleRequest = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    const url = new URL(req.url || '/', `http://127.0.0.1:${port || 80}`)
-    const pathname = url.pathname
+    try {
+      res.setHeader('Cache-Control', 'no-store')
+      res.setHeader('X-Content-Type-Options', 'nosniff')
 
-    res.setHeader('Cache-Control', 'no-store')
-    res.setHeader('X-Content-Type-Options', 'nosniff')
-
-    if (pathname === '/api/events' && req.method === 'GET') {
-      if (!isAuthorized(req, url)) {
+      if (!isValidHost(req)) {
         res.writeHead(403, { 'Content-Type': 'text/plain' })
         res.end('Forbidden')
         return
       }
-      res.writeHead(200, {
-        'Content-Type': 'text/event-stream; charset=utf-8',
-        Connection: 'keep-alive',
-        'Cache-Control': 'no-store'
-      })
-      res.write(': connected\n\n')
-      sseClients.add(res)
-      req.on('close', () => {
-        sseClients.delete(res)
-        if (sseClients.size === 0) {
-          lastClosedAt = Date.now()
-        }
-      })
-      return
-    }
 
-    if (pathname === '/api/rpc' && req.method === 'POST') {
-      if (!isAuthorized(req, url)) {
-        res.writeHead(403, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: false, error: 'forbidden' }))
+      let url: URL
+      try {
+        url = new URL(req.url || '/', `http://127.0.0.1:${port || 80}`)
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'text/plain' })
+        res.end('Bad Request')
         return
       }
-      try {
-        const body = (await readJsonBody(req)) as { name?: string; input?: unknown }
-        if (!body || typeof body.name !== 'string') {
-          res.writeHead(400, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ ok: false, error: 'invalid_request' }))
+      const pathname = url.pathname
+
+      if (pathname === '/api/events' && req.method === 'GET') {
+        if (!isQueryOrHeaderAuthorized(req, url)) {
+          res.writeHead(403, { 'Content-Type': 'text/plain' })
+          res.end('Forbidden')
           return
         }
-        const output = await options.rpc(body.name, body.input)
-        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
-        res.end(JSON.stringify({ ok: true, output }))
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err)
-        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' })
-        res.end(JSON.stringify({ ok: false, error: msg }))
-      }
-      return
-    }
-
-    if (pathname === '/api/close' && req.method === 'POST') {
-      if (!isAuthorized(req, url)) {
-        res.writeHead(403, { 'Content-Type': 'application/json' })
-        res.end(JSON.stringify({ ok: false }))
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream; charset=utf-8',
+          Connection: 'keep-alive',
+          'Cache-Control': 'no-store'
+        })
+        res.write(': connected\n\n')
+        sseClients.add(res)
+        lastOpenedAt = 0
+        let cleaned = false
+        const cleanupClient = () => {
+          if (cleaned) return
+          cleaned = true
+          sseClients.delete(res)
+          if (sseClients.size === 0) {
+            lastOpenedAt = 0
+            lastClosedAt = Date.now()
+          }
+        }
+        req.on('close', cleanupClient)
+        res.on('close', cleanupClient)
+        res.on('error', cleanupClient)
         return
       }
-      res.writeHead(200, { 'Content-Type': 'application/json' })
-      res.end(JSON.stringify({ ok: true }))
-      void close()
-      return
-    }
 
-    const staticEntry = STATIC_FILES[pathname]
-    if (staticEntry && req.method === 'GET') {
-      if ((pathname === '/' || pathname === '/index.html') && !isAuthorized(req, url)) {
-        res.writeHead(403, { 'Content-Type': 'text/plain' })
-        res.end('Forbidden')
+      if (pathname === '/api/rpc' && req.method === 'POST') {
+        if (!isValidOrigin(req) || !isHeaderAuthorized(req)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false, error: 'forbidden' }))
+          return
+        }
+        try {
+          const body = (await readJsonBody(req)) as { name?: string; input?: unknown }
+          if (!body || typeof body.name !== 'string') {
+            res.writeHead(400, { 'Content-Type': 'application/json' })
+            res.end(JSON.stringify({ ok: false, error: 'invalid_request' }))
+            return
+          }
+          const output = await options.rpc(body.name, body.input)
+          res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ ok: true, output }))
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err)
+          res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' })
+          res.end(JSON.stringify({ ok: false, error: msg }))
+        }
         return
       }
-      const absPath = path.join(options.panelDir, staticEntry.file)
-      try {
-        const buf = fs.readFileSync(absPath)
-        res.writeHead(200, { 'Content-Type': staticEntry.mime })
-        res.end(buf)
-      } catch {
-        res.writeHead(404, { 'Content-Type': 'text/plain' })
-        res.end('Not Found')
-      }
-      return
-    }
 
-    res.writeHead(404, { 'Content-Type': 'text/plain' })
-    res.end('Not Found')
+      if (pathname === '/api/close' && req.method === 'POST') {
+        if (!isValidOrigin(req) || !isQueryOrHeaderAuthorized(req, url)) {
+          res.writeHead(403, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ ok: false }))
+          return
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+        void close()
+        return
+      }
+
+      const staticEntry = STATIC_FILES[pathname]
+      if (staticEntry && req.method === 'GET') {
+        if ((pathname === '/' || pathname === '/index.html') && !isQueryOrHeaderAuthorized(req, url)) {
+          res.writeHead(403, { 'Content-Type': 'text/plain' })
+          res.end('Forbidden')
+          return
+        }
+        const absPath = path.join(options.panelDir, staticEntry.file)
+        try {
+          const buf = fs.readFileSync(absPath)
+          res.writeHead(200, { 'Content-Type': staticEntry.mime })
+          res.end(buf)
+        } catch {
+          res.writeHead(404, { 'Content-Type': 'text/plain' })
+          res.end('Not Found')
+        }
+        return
+      }
+
+      res.writeHead(404, { 'Content-Type': 'text/plain' })
+      res.end('Not Found')
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      options.log?.(`[popover] request error: ${msg}`)
+      if (!res.headersSent) {
+        try {
+          res.writeHead(500, { 'Content-Type': 'text/plain' })
+          res.end('Internal Server Error')
+        } catch {
+          res.destroy()
+        }
+      } else {
+        res.destroy()
+      }
+    }
   }
 
   const ensureServer = async (): Promise<number> => {
+    if (disposed) throw new Error('Popover controller disposed')
     if (server && port > 0) return port
-    const srv = http.createServer((req, res) => {
-      void handleRequest(req, res)
-    })
-    await new Promise<void>((resolve, reject) => {
-      srv.once('error', reject)
-      srv.listen(0, '127.0.0.1', () => {
-        srv.off('error', reject)
-        resolve()
+    if (serverPromise) return serverPromise
+
+    serverPromise = (async () => {
+      const srv = http.createServer((req, res) => {
+        void handleRequest(req, res).catch((err) => {
+          options.log?.(`[popover] unhandled request error: ${String(err)}`)
+          if (!res.headersSent) {
+            try {
+              res.writeHead(500, { 'Content-Type': 'text/plain' })
+              res.end('Internal Server Error')
+            } catch {
+              res.destroy()
+            }
+          } else {
+            res.destroy()
+          }
+        })
       })
-    })
-    const addr = srv.address()
-    if (!addr || typeof addr === 'string') {
-      srv.close()
-      throw new Error('Failed to bind local popover server')
-    }
-    server = srv
-    port = addr.port
-    return port
+
+      try {
+        await new Promise<void>((resolve, reject) => {
+          srv.once('error', reject)
+          srv.listen(0, '127.0.0.1', () => {
+            srv.off('error', reject)
+            resolve()
+          })
+        })
+      } catch (err) {
+        serverPromise = null
+        throw err
+      }
+
+      srv.on('error', (err) => {
+        options.log?.(`[popover] server error: ${err.message}`)
+      })
+
+      const addr = srv.address()
+      if (!addr || typeof addr === 'string') {
+        srv.close()
+        serverPromise = null
+        throw new Error('Failed to bind local popover server')
+      }
+
+      if (disposed) {
+        srv.close()
+        srv.closeAllConnections?.()
+        serverPromise = null
+        throw new Error('Popover controller disposed')
+      }
+
+      server = srv
+      port = addr.port
+      return port
+    })()
+
+    return serverPromise
   }
 
   const spawnDirectBrowser = (browser: string, url: string, profileDir: string): void => {
+    if (disposed) return
     const child = spawn(
       browser,
       [
@@ -625,6 +833,7 @@ export function createPopoverController(options: {
     if (closing) return
     closing = true
     try {
+      launchSeq++
       lastOpenedAt = 0
       lastClosedAt = Date.now()
       broadcast('popover.close', { ts: Date.now() })
@@ -651,106 +860,146 @@ export function createPopoverController(options: {
   }
 
   const open = async (): Promise<{ ok: boolean; reason?: string }> => {
-    const browser = options.launcher ? 'mock-browser' : findChromiumBinary()
-    if (!browser) {
-      options.log?.('[popover] No Chromium/Edge browser found; falling back to sidebar panel')
-      return { ok: false, reason: 'no_browser' }
-    }
+    if (disposed) return { ok: false, reason: 'disposed' }
+    if (opening) return { ok: true }
+    opening = true
+    const seq = ++launchSeq
 
-    const p = await ensureServer()
-    const windowTag = `TM-${crypto.randomBytes(4).toString('hex')}`
-    const themeSnapshot = options.getTheme?.()
-    const params = new URLSearchParams({
-      mode: 'popover',
-      token,
-      wtag: windowTag
-    })
-    if (themeSnapshot?.panelTheme) {
-      params.set('theme', themeSnapshot.panelTheme)
-    }
-    if (themeSnapshot?.hostTheme === 'light' || themeSnapshot?.hostTheme === 'dark') {
-      params.set('hostTheme', themeSnapshot.hostTheme)
-    }
-    const url = `http://127.0.0.1:${p}/?${params.toString()}`
-    lastOpenedAt = Date.now()
-
-    if (options.launcher) {
-      await options.launcher({ url, browser, windowTag })
-      return { ok: true }
-    }
-
-    const profileDir = path.join(os.tmpdir(), 'orca-turn-metrics-popover-profile')
     try {
-      fs.mkdirSync(profileDir, { recursive: true })
-    } catch {
-      /* ignore */
-    }
+      const browser = options.launcher ? 'mock-browser' : findChromiumBinary()
+      if (!browser) {
+        options.log?.('[popover] No Chromium/Edge browser found; falling back to sidebar panel')
+        return { ok: false, reason: 'no_browser' }
+      }
 
-    if (process.platform === 'win32') {
-      const dllPath = path.join(os.tmpdir(), 'orca-turn-metrics-win32-v1.dll')
-      const scriptPath = path.join(os.tmpdir(), 'orca-turn-metrics-popover-launch.ps1')
-      const script = buildWindowsLaunchScript({
-        browserPath: browser,
-        url,
-        profileDir,
-        windowTag,
-        dllPath,
-        resolvedTheme: resolveDwmTheme(themeSnapshot)
+      const p = await ensureServer()
+      if (disposed || seq !== launchSeq) {
+        return { ok: false, reason: 'cancelled' }
+      }
+
+      const windowTag = `TM-${crypto.randomBytes(4).toString('hex')}`
+      const themeSnapshot = options.getTheme?.()
+      const params = new URLSearchParams({
+        mode: 'popover',
+        token,
+        wtag: windowTag
       })
-      try {
-        fs.writeFileSync(scriptPath, '\ufeff' + script, 'utf8')
-      } catch (err) {
-        options.log?.(
-          `[popover] failed writing launch script, falling back to direct spawn: ${String(err)}`
-        )
-        spawnDirectBrowser(browser, url, profileDir)
+      if (themeSnapshot?.panelTheme) {
+        params.set('theme', themeSnapshot.panelTheme)
+      }
+      if (themeSnapshot?.hostTheme === 'light' || themeSnapshot?.hostTheme === 'dark') {
+        params.set('hostTheme', themeSnapshot.hostTheme)
+      }
+      const url = `http://127.0.0.1:${p}/?${params.toString()}`
+      lastOpenedAt = Date.now()
+
+      if (options.launcher) {
+        await options.launcher({ url, browser, windowTag })
         return { ok: true }
       }
 
-      const psBin = windowsPowerShellPath()
-      const child = spawn(
-        psBin,
-        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
-        {
-          stdio: ['ignore', 'pipe', 'pipe'],
-          windowsHide: true
-        }
-      )
-      let stderrBuf = ''
-      child.stdout?.on('data', (d: Buffer) => {
-        const line = d.toString('utf8').trim()
-        if (line) options.log?.(`[popover] ${line}`)
-      })
-      child.stderr?.on('data', (d: Buffer) => {
-        stderrBuf += d.toString('utf8')
-      })
-      child.on('error', (err) => {
-        options.log?.(
-          `[popover] powershell spawn error (${err.message}), falling back to direct spawn`
+      const profileDir = path.join(dataDir, 'profile')
+      try {
+        ensurePrivateDir(dataDir)
+        ensurePrivateDir(profileDir)
+      } catch (err) {
+        options.log?.(`[popover] failed preparing private data dir: ${String(err)}`)
+      }
+
+      if (process.platform === 'win32') {
+        const scriptPath = path.join(
+          dataDir,
+          `launch-${seq}-${crypto.randomBytes(6).toString('hex')}.ps1`
         )
-        spawnDirectBrowser(browser, url, profileDir)
-      })
-      child.on('exit', (code) => {
-        if (stderrBuf.trim()) {
-          options.log?.(`[popover] ps stderr: ${stderrBuf.trim().slice(0, 400)}`)
-        }
-        if (code && code !== 0 && sseClients.size === 0) {
+        const script = buildWindowsLaunchScript({
+          browserPath: browser,
+          profileDir,
+          windowTag,
+          dllPath: sessionDllPath,
+          expectedDllSha256: trustedDllSha256,
+          resolvedTheme: resolveDwmTheme(themeSnapshot)
+        })
+        try {
+          fs.writeFileSync(scriptPath, '\ufeff' + script, { encoding: 'utf8', mode: 0o600 })
+          tempScripts.add(scriptPath)
+        } catch (err) {
           options.log?.(
-            `[popover] powershell exited ${code} without SSE client; falling back to direct spawn`
+            `[popover] failed writing launch script, falling back to direct spawn: ${String(err)}`
           )
           spawnDirectBrowser(browser, url, profileDir)
+          return { ok: true }
         }
-      })
-      child.unref()
-      spawnedProc = child
-      return { ok: true }
-    }
 
-    spawnDirectBrowser(browser, url, profileDir)
-    return { ok: true }
+        const cleanupScript = () => {
+          tempScripts.delete(scriptPath)
+          safeUnlink(scriptPath)
+        }
+
+        const psBin = windowsPowerShellPath()
+        const child = spawn(
+          psBin,
+          ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+          {
+            stdio: ['ignore', 'pipe', 'pipe'],
+            windowsHide: true,
+            env: {
+              ...process.env,
+              TURN_METRICS_POPOVER_URL: url
+            }
+          }
+        )
+        let stderrBuf = ''
+        child.stdout?.on('data', (d: Buffer) => {
+          const lines = d.toString('utf8').split(/\r?\n/)
+          for (const raw of lines) {
+            const line = raw.trim()
+            if (!line) continue
+            if (line.startsWith('POPOVER_DLL_SHA256=')) {
+              const verified = computeFileSha256(sessionDllPath)
+              if (verified) trustedDllSha256 = verified
+              continue
+            }
+            options.log?.(`[popover] ${line}`)
+          }
+        })
+        child.stderr?.on('data', (d: Buffer) => {
+          stderrBuf += d.toString('utf8')
+        })
+        child.on('error', (err) => {
+          cleanupScript()
+          if (disposed || seq !== launchSeq) return
+          options.log?.(
+            `[popover] powershell spawn error (${err.message}), falling back to direct spawn`
+          )
+          spawnDirectBrowser(browser, url, profileDir)
+        })
+        child.on('exit', (code) => {
+          cleanupScript()
+          if (stderrBuf.trim()) {
+            options.log?.(`[popover] ps stderr: ${stderrBuf.trim().slice(0, 400)}`)
+          }
+          if (disposed || seq !== launchSeq) return
+          if (code && code !== 0 && sseClients.size === 0) {
+            options.log?.(
+              `[popover] powershell exited ${code} without SSE client; falling back to direct spawn`
+            )
+            spawnDirectBrowser(browser, url, profileDir)
+          }
+        })
+        child.unref()
+        spawnedProc = child
+        return { ok: true }
+      }
+
+      spawnDirectBrowser(browser, url, profileDir)
+      return { ok: true }
+    } finally {
+      opening = false
+    }
   }
 
   const toggle = async (): Promise<{ action: 'opened' | 'closed' | 'fallback'; reason?: string }> => {
+    if (disposed) return { action: 'closed', reason: 'disposed' }
     if (isOpen()) {
       await close()
       return { action: 'closed' }
@@ -771,16 +1020,25 @@ export function createPopoverController(options: {
   }
 
   const dispose = async (): Promise<void> => {
+    disposed = true
+    launchSeq++
     await close()
-    if (server) {
-      const srv = server
-      server = null
-      port = 0
+    const srv = server
+    server = null
+    serverPromise = null
+    port = 0
+    if (srv) {
       await new Promise<void>((resolve) => {
         srv.close(() => resolve())
         srv.closeAllConnections?.()
       })
     }
+    for (const s of [...tempScripts]) {
+      tempScripts.delete(s)
+      safeUnlink(s)
+    }
+    trustedDllSha256 = null
+    safeUnlink(sessionDllPath)
   }
 
   return {

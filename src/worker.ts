@@ -199,6 +199,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       /* keep current config */
     }
   }
+  const initialSettingsReady = syncSettings()
 
   const resolveHostContext = async (): Promise<{
     focusedWorkspace: MetricsStatePayload['focusedWorkspace']
@@ -438,6 +439,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     refreshing = true
     const run = (async (): Promise<MetricsStatePayload> => {
       try {
+        await initialSettingsReady
         const {
           focusedWorkspace,
           focusedHint,
@@ -730,6 +732,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       await popover.toggle()
     }),
     orca.commands.register('turn-metrics.openPanel', async () => {
+      await initialSettingsReady
       if (config.clickOpenMode === 'popover') {
         await popover.toggle()
         return
@@ -765,7 +768,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
-  void syncSettings().then(() => {
+  void initialSettingsReady.then(() => {
     if (stopped) return
     restartPollTimer()
     void refresh()

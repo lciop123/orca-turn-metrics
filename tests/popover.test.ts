@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict'
+import http from 'node:http'
+import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -6,8 +8,42 @@ import {
   buildWindowsLaunchScript,
   computePopoverBounds,
   createPopoverController,
-  findChromiumBinary
+  findChromiumBinary,
+  resolvePopoverDataDir
 } from '../src/popover.ts'
+
+function rawHttpRequest(opts: {
+  port: number
+  method: string
+  path: string
+  headers?: Record<string, string>
+  body?: string
+}): Promise<{ status: number; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: opts.port,
+        method: opts.method,
+        path: opts.path,
+        headers: opts.headers
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (c: Buffer) => chunks.push(c))
+        res.on('end', () => {
+          resolve({
+            status: res.statusCode || 0,
+            body: Buffer.concat(chunks).toString('utf8')
+          })
+        })
+      }
+    )
+    req.on('error', reject)
+    if (opts.body) req.write(opts.body)
+    req.end()
+  })
+}
 
 test('computePopoverBounds places popover directly above bottom status bar click', () => {
   const workArea = { left: 0, top: 0, right: 1920, bottom: 1040 }
@@ -80,31 +116,88 @@ test('findChromiumBinary discovers Edge or Chrome on win32/darwin/linux', () => 
   assert.equal(none, null)
 })
 
-test('buildWindowsLaunchScript adapts DWM dark/light/auto mode and omits --force-dark-mode', () => {
-  const base = {
-    browserPath: 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-    url: 'http://127.0.0.1:43210/?mode=popover&token=abc&wtag=TM-1',
-    profileDir: 'C:\\Temp\\profile',
-    windowTag: 'TM-1',
-    dllPath: 'C:\\Temp\\win32.dll'
-  }
+test('resolvePopoverDataDir uses user-private locations instead of shared os.tmpdir()', () => {
+  const tmp = os.tmpdir()
 
-  const lightScript = buildWindowsLaunchScript({ ...base, resolvedTheme: 'light' })
-  assert.match(lightScript, /\$themeSetting = 'light'/)
+  const winDir = resolvePopoverDataDir(
+    'win32',
+    { LOCALAPPDATA: 'C:\\Users\\Alice Smith\\AppData\\Local' },
+    'C:\\Users\\Alice Smith'
+  )
+  assert.ok(winDir.includes('AppData') && winDir.includes('orca-turn-metrics'))
+  assert.ok(!winDir.startsWith(tmp))
+
+  const macDir = resolvePopoverDataDir('darwin', {}, '/Users/alice')
+  assert.ok(macDir.includes('Library') && macDir.includes('Caches'))
+
+  const linuxDir = resolvePopoverDataDir('linux', { XDG_CACHE_HOME: '/home/alice/.cache' }, '/home/alice')
+  assert.ok(linuxDir.includes('.cache') && linuxDir.includes('orca-turn-metrics'))
+  assert.ok(!linuxDir.startsWith('/tmp'))
+})
+
+test('buildWindowsLaunchScript safely quotes hostile paths, omits token from script, and verifies DLL SHA-256', () => {
+  const hostileProfile = "C:\\Users\\Alice O'Brien $env:TEMP $(calc) `n\\AppData\\Local\\orca-turn-metrics\\popover\\profile"
+  const hostileBrowser = "C:\\Program Files\\Alice's Browser $1\\chrome.exe"
+  const hostileTag = "TM-a'b$(whoami)"
+  const dllSha = 'ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789'
+
+  const lightScript = buildWindowsLaunchScript({
+    browserPath: hostileBrowser,
+    profileDir: hostileProfile,
+    windowTag: hostileTag,
+    dllPath: "C:\\Users\\Alice O'Brien\\AppData\\Local\\orca-turn-metrics\\popover\\win32-helper.dll",
+    expectedDllSha256: dllSha,
+    resolvedTheme: 'light'
+  })
+
+  // Single-quoted variable bindings with doubled single quotes; zero double-quoted interpolation
+  assert.match(lightScript, /\$browserPath = 'C:\\Program Files\\Alice''s Browser \$1\\chrome\.exe'/)
+  assert.match(
+    lightScript,
+    /\$profileDir = 'C:\\Users\\Alice O''Brien \$env:TEMP \$\(calc\) `n\\AppData\\Local\\orca-turn-metrics\\popover\\profile'/
+  )
+  assert.match(lightScript, /\$windowTag = 'TM-a''b\$\(whoami\)'/)
+  assert.match(lightScript, /\$popoverUrl = \$env:TURN_METRICS_POPOVER_URL/)
+  assert.doesNotMatch(lightScript, /--app="[^"]*"/)
+  assert.doesNotMatch(lightScript, /--user-data-dir="[^"]*"/)
   assert.doesNotMatch(lightScript, /--force-dark-mode/)
+  assert.doesNotMatch(lightScript, /Start-Process/)
+
+  // Uses ProcessStartInfo + Win32 argv quoting helper
+  assert.match(lightScript, /function Quote-Win32Arg/)
+  assert.match(lightScript, /ProcessStartInfo/)
+
+  // Verifies DLL SHA-256 before Add-Type -Path
+  assert.match(lightScript, new RegExp(`\\$expectedDllSha256 = '${dllSha}'`))
+  assert.match(lightScript, /Get-FileHash -Algorithm SHA256 -LiteralPath \$dllPath/)
+  assert.match(lightScript, /if \(\$actualHash -eq \$expectedDllSha256\)/)
+
+  // Theme adaptation
+  assert.match(lightScript, /\$themeSetting = 'light'/)
   assert.match(lightScript, /0x00E6DAD0/)
 
-  const darkScript = buildWindowsLaunchScript({ ...base, resolvedTheme: 'dark' })
+  const darkScript = buildWindowsLaunchScript({
+    browserPath: 'C:\\chrome.exe',
+    profileDir: 'C:\\profile',
+    windowTag: 'TM-2',
+    dllPath: 'C:\\win32.dll',
+    resolvedTheme: 'dark'
+  })
   assert.match(darkScript, /\$themeSetting = 'dark'/)
-  assert.doesNotMatch(darkScript, /--force-dark-mode/)
   assert.match(darkScript, /0x00503324/)
 
-  const autoScript = buildWindowsLaunchScript({ ...base, resolvedTheme: 'auto' })
+  const autoScript = buildWindowsLaunchScript({
+    browserPath: 'C:\\chrome.exe',
+    profileDir: 'C:\\profile',
+    windowTag: 'TM-3',
+    dllPath: 'C:\\win32.dll',
+    resolvedTheme: 'auto'
+  })
   assert.match(autoScript, /\$themeSetting = 'auto'/)
   assert.match(autoScript, /AppsUseLightTheme/)
 })
 
-test('createPopoverController serves authenticated panel assets, theme params, SSE and RPC over loopback', async () => {
+test('createPopoverController enforces Host/Origin, header-only RPC auth, malformed URL 400, and SSE lifecycle', async () => {
   const panelDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'panel')
   let launchedUrl = ''
   const ctrl = createPopoverController({
@@ -122,13 +215,32 @@ test('createPopoverController serves authenticated panel assets, theme params, S
     assert.ok(launchedUrl.startsWith('http://127.0.0.1:'))
 
     const u = new URL(launchedUrl)
+    const port = Number(u.port)
     const token = u.searchParams.get('token') || ''
     assert.ok(token.length >= 16)
     assert.equal(u.searchParams.get('mode'), 'popover')
     assert.equal(u.searchParams.get('theme'), 'light')
     assert.equal(u.searchParams.get('hostTheme'), 'light')
 
-    // Unauthenticated root, events & RPC must be rejected with 403
+    // 1. DNS rebinding protection: bad Host header rejected with 403
+    const badHost = await rawHttpRequest({
+      port,
+      method: 'GET',
+      path: `/?token=${encodeURIComponent(token)}`,
+      headers: { Host: 'evil.example:1234' }
+    })
+    assert.equal(badHost.status, 403)
+
+    // 2. Malformed URL returns 400 Bad Request without crashing server
+    const badUrl = await rawHttpRequest({
+      port,
+      method: 'GET',
+      path: 'http://[::1',
+      headers: { Host: `127.0.0.1:${port}` }
+    })
+    assert.equal(badUrl.status, 400)
+
+    // 3. Unauthenticated root, events & RPC must be rejected with 403
     const badRoot = await fetch(`${u.origin}/`)
     assert.equal(badRoot.status, 403)
     const badEvents = await fetch(`${u.origin}/api/events`)
@@ -140,7 +252,41 @@ test('createPopoverController serves authenticated panel assets, theme params, S
     })
     assert.equal(badRpc.status, 403)
 
-    // Authenticated root & assets succeed with nosniff header and include v1.2 + v1.3 controls
+    // 4. POST /api/rpc must reject query-string-only token (header-only auth)
+    const queryOnlyRpc = await fetch(`${u.origin}/api/rpc?token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'getState' })
+    })
+    assert.equal(queryOnlyRpc.status, 403)
+
+    // 5. Bad Origin header on POST /api/rpc and POST /api/close must be rejected with 403
+    const badOriginRpc = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/rpc',
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: 'https://evil.example',
+        'Content-Type': 'application/json',
+        'x-turn-metrics-token': token
+      },
+      body: JSON.stringify({ name: 'getState' })
+    })
+    assert.equal(badOriginRpc.status, 403)
+
+    const badOriginClose = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: `/api/close?token=${encodeURIComponent(token)}`,
+      headers: {
+        Host: `127.0.0.1:${port}`,
+        Origin: 'https://evil.example'
+      }
+    })
+    assert.equal(badOriginClose.status, 403)
+
+    // 6. Authenticated root & assets succeed with nosniff header and include v1.2 + v1.3 controls
     const okRoot = await fetch(launchedUrl)
     assert.equal(okRoot.status, 200)
     assert.equal(okRoot.headers.get('x-content-type-options'), 'nosniff')
@@ -157,10 +303,11 @@ test('createPopoverController serves authenticated panel assets, theme params, S
     assert.match(css, /--popover-bg:/)
     assert.match(css, /html\[data-panel-theme="light"\]/)
 
-    // Authenticated RPC returns handler output
+    // 7. Authenticated RPC with valid Origin + header succeeds
     const okRpc = await fetch(`${u.origin}/api/rpc`, {
       method: 'POST',
       headers: {
+        Origin: u.origin,
         'Content-Type': 'application/json',
         'x-turn-metrics-token': token
       },
@@ -175,7 +322,7 @@ test('createPopoverController serves authenticated panel assets, theme params, S
     assert.equal(json.output.echo, 'setTheme')
     assert.equal(json.output.input.theme, 'dark')
 
-    // SSE stream delivers metrics.updated and theme.host broadcasts
+    // 8. SSE stream clears lastOpenedAt on connect/disconnect so disconnect immediately reports isOpen() === false
     const ac = new AbortController()
     const sseRes = await fetch(`${u.origin}/api/events?token=${encodeURIComponent(token)}`, {
       signal: ac.signal
@@ -185,6 +332,7 @@ test('createPopoverController serves authenticated panel assets, theme params, S
     const dec = new TextDecoder()
     const firstChunk = await reader.read()
     assert.match(dec.decode(firstChunk.value), /: connected/)
+    assert.equal(ctrl.isOpen(), true)
 
     ctrl.broadcast('theme.host', { colorScheme: 'light' })
     const themeChunk = await reader.read()
@@ -192,10 +340,41 @@ test('createPopoverController serves authenticated panel assets, theme params, S
     assert.match(themeFrame, /event: theme\.host/)
     assert.match(themeFrame, /"colorScheme":"light"/)
 
+    // Aborting SSE client immediately clears open state even within 1.8s of open()
     ac.abort()
-    await ctrl.close()
+    for (let i = 0; i < 20 && ctrl.isOpen(); i++) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
     assert.equal(ctrl.isOpen(), false)
   } finally {
     await ctrl.dispose()
   }
+})
+
+test('createPopoverController deduplicates concurrent open() calls and blocks post-dispose launches', async () => {
+  const panelDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'panel')
+  let launchCount = 0
+  const ctrl = createPopoverController({
+    panelDir,
+    rpc: async () => ({}),
+    launcher: async () => {
+      launchCount++
+      await new Promise((r) => setTimeout(r, 40))
+    }
+  })
+
+  try {
+    const [r1, r2, r3] = await Promise.all([ctrl.open(), ctrl.open(), ctrl.open()])
+    assert.equal(r1.ok, true)
+    assert.equal(r2.ok, true)
+    assert.equal(r3.ok, true)
+    assert.equal(launchCount, 1)
+  } finally {
+    await ctrl.dispose()
+  }
+
+  const afterDispose = await ctrl.open()
+  assert.equal(afterDispose.ok, false)
+  assert.equal(afterDispose.reason, 'disposed')
+  assert.equal(launchCount, 1)
 })
