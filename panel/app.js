@@ -1,3 +1,15 @@
+const urlParams = new URLSearchParams(window.location.search)
+const IS_POPOVER = urlParams.get('mode') === 'popover'
+const POPOVER_TOKEN = urlParams.get('token') || ''
+const WINDOW_TAG = urlParams.get('wtag') || ''
+const URL_THEME = urlParams.get('theme') || ''
+const URL_HOST_THEME = urlParams.get('hostTheme') || ''
+
+if (IS_POPOVER) {
+  document.documentElement.classList.add('popover-mode')
+  document.title = WINDOW_TAG ? `用量历史 · ${WINDOW_TAG}` : '用量历史'
+}
+
 const SOURCE_LABELS = {
   antigravity: { name: 'Antigravity', cls: 'src-antigravity', segCls: 'src-seg-antigravity' },
   claude: { name: 'Claude Code', cls: 'src-claude', segCls: 'src-seg-claude' },
@@ -27,8 +39,104 @@ const THEME_META = {
   }
 }
 
+const sseListeners = new Map()
+let sseSource = null
+
+function dispatchSseEvent(eventName, rawData) {
+  try {
+    const payload = JSON.parse(rawData)
+    for (const fn of sseListeners.get(eventName) || []) fn(payload)
+  } catch {
+    /* ignore malformed SSE event */
+  }
+}
+
+function closeSseSource() {
+  if (sseSource) {
+    try {
+      sseSource.close()
+    } catch {
+      /* ignore */
+    }
+    sseSource = null
+  }
+}
+
+function ensurePopoverEvents() {
+  if (!IS_POPOVER || sseSource) return
+  const src = new EventSource(`/api/events?token=${encodeURIComponent(POPOVER_TOKEN)}`)
+  sseSource = src
+  src.addEventListener('metrics.updated', (ev) => dispatchSseEvent('metrics.updated', ev.data))
+  src.addEventListener('theme.host', (ev) => dispatchSseEvent('theme.host', ev.data))
+  src.addEventListener('popover.close', () => {
+    closeSseSource()
+    window.close()
+  })
+}
+
+const bridge = {
+  canRequest() {
+    return IS_POPOVER || Boolean(window.orca?.plugin?.request)
+  },
+  async request(name, input) {
+    if (!IS_POPOVER && window.orca?.plugin?.request) {
+      return window.orca.plugin.request(name, input)
+    }
+    const res = await fetch('/api/rpc', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-turn-metrics-token': POPOVER_TOKEN
+      },
+      body: JSON.stringify({ name, input })
+    })
+    const json = await res.json()
+    if (!json?.ok) throw new Error(json?.error || 'rpc_failed')
+    return json.output
+  },
+  on(event, handler) {
+    if (!IS_POPOVER && window.orca?.plugin?.on) {
+      return window.orca.plugin.on(event, handler)
+    }
+    if (!IS_POPOVER) {
+      return { dispose() {} }
+    }
+    ensurePopoverEvents()
+    let set = sseListeners.get(event)
+    if (!set) {
+      set = new Set()
+      sseListeners.set(event, set)
+    }
+    set.add(handler)
+    return {
+      dispose() {
+        set.delete(handler)
+      }
+    }
+  },
+  closePopover() {
+    if (!IS_POPOVER) return
+    closeSseSource()
+    try {
+      navigator.sendBeacon(`/api/close?token=${encodeURIComponent(POPOVER_TOKEN)}`)
+    } catch {
+      void fetch(`/api/close?token=${encodeURIComponent(POPOVER_TOKEN)}`, {
+        method: 'POST',
+        keepalive: true
+      }).catch(() => undefined)
+    }
+    window.close()
+  }
+}
+
 function getSourceMeta(source) {
-  return SOURCE_LABELS[source] || { name: String(source || '--'), cls: 'src-default', segCls: 'src-seg-default' }
+  return (
+    SOURCE_LABELS[source] || {
+      name: String(source || '--'),
+      cls: 'src-default',
+      segCls: 'src-seg-default'
+    }
+  )
 }
 
 function escapeHtml(str) {
@@ -114,21 +222,32 @@ const FOLLOW_MODE_TEXT = {
   'global-fallback': '全局最近'
 }
 
-let activeMainTab = 'live'
+let activeMainTab = 'history'
 let activeHistSub = 'overview'
 let activeRange = 'all'
 let activeThemeMode = 'auto'
-let hostThemeHint = null
+let hostThemeHint =
+  URL_HOST_THEME === 'light' || URL_HOST_THEME === 'dark' ? URL_HOST_THEME : null
+let lastReportedHostTheme = null
+let initialTabApplied = false
+let popoverAutoClose = true
+let popoverPinned = false
+let currentClickMode = 'sidebar'
 let lastHistory = null
 let historyReqSeq = 0
 let colorCanvasCtx = null
+const pageMountedAt = Date.now()
 
 function resolveCssColorToRgba(raw) {
   if (!raw || typeof raw !== 'string') return null
   const s = raw.trim()
   if (!s) return null
 
-  if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && !CSS.supports('color', s)) {
+  if (
+    typeof CSS !== 'undefined' &&
+    typeof CSS.supports === 'function' &&
+    !CSS.supports('color', s)
+  ) {
     return null
   }
 
@@ -195,6 +314,14 @@ function detectHostColorScheme() {
   return 'dark'
 }
 
+function reportHostThemeToWorker() {
+  if (IS_POPOVER || !window.orca?.plugin?.request) return
+  const scheme = detectHostColorScheme()
+  if (scheme === lastReportedHostTheme) return
+  lastReportedHostTheme = scheme
+  void window.orca.plugin.request('reportHostTheme', { colorScheme: scheme }).catch(() => undefined)
+}
+
 function normalizeThemeMode(mode) {
   return mode === 'light' || mode === 'dark' || mode === 'auto' ? mode : 'auto'
 }
@@ -230,13 +357,27 @@ function applyPanelTheme(mode) {
   }
 }
 
+function syncHeaderTitle() {
+  if (!IS_POPOVER) return
+  if (activeMainTab === 'history') {
+    el('hdrTitle').textContent = '用量历史'
+    el('hdrSubtitle').textContent = '365 天活动、项目与模型用量'
+    el('hdrSubtitle').style.display = 'block'
+  } else {
+    el('hdrTitle').textContent = '对话速率与用量'
+    el('hdrSubtitle').textContent = '当前会话实时指标与近期回合'
+    el('hdrSubtitle').style.display = 'block'
+  }
+}
+
 function setMainTab(tab) {
-  activeMainTab = tab === 'history' ? 'history' : 'live'
+  activeMainTab = tab === 'live' ? 'live' : 'history'
   el('liveView').style.display = activeMainTab === 'live' ? 'flex' : 'none'
   el('historyView').style.display = activeMainTab === 'history' ? 'flex' : 'none'
   for (const btn of el('mainTabs').querySelectorAll('button')) {
     btn.classList.toggle('on', btn.dataset.tab === activeMainTab)
   }
+  syncHeaderTitle()
   if (activeMainTab === 'history') {
     void loadHistory(false)
   }
@@ -253,10 +394,11 @@ function setHistorySub(sub) {
 }
 
 async function loadHistory(force = false) {
+  if (!bridge.canRequest()) return
   const seq = ++historyReqSeq
   el('historyLoading').style.display = 'inline'
   try {
-    const data = await window.orca.plugin.request('getHistory', {
+    const data = await bridge.request('getHistory', {
       range: activeRange,
       force
     })
@@ -396,7 +538,8 @@ function renderProjects(projects) {
         return `<span class="agent-pill ${meta.cls}">${escapeHtml(meta.name)}</span>`
       })
       .join('')
-    const costPart = p.estimatedCostUsd != null ? `<span>费用 <strong>${fmtCost(p.estimatedCostUsd)}</strong></span>` : ''
+    const costPart =
+      p.estimatedCostUsd != null ? `<span>费用 <strong>${fmtCost(p.estimatedCostUsd)}</strong></span>` : ''
     const speedPart =
       p.avgTps != null || p.avgTtftMs != null
         ? `<span>${fmtTtft(p.avgTtftMs)} · ${fmtTps(p.avgTps, false)}</span>`
@@ -501,7 +644,8 @@ function renderHistory(data) {
           return `<span class="agent-pill ${meta.cls}">${escapeHtml(meta.name)}</span>`
         })
         .join('')
-      const costPart = m.estimatedCostUsd != null ? `<span>费用 <strong>${fmtCost(m.estimatedCostUsd)}</strong></span>` : ''
+      const costPart =
+        m.estimatedCostUsd != null ? `<span>费用 <strong>${fmtCost(m.estimatedCostUsd)}</strong></span>` : ''
       const speedPart =
         m.avgTps != null || m.avgTtftMs != null
           ? `<span>${fmtTtft(m.avgTtftMs)} · ${fmtTps(m.avgTps, false)}</span>`
@@ -528,10 +672,30 @@ function renderHistory(data) {
   }
 }
 
+function syncModeButtons(cfg) {
+  currentClickMode = cfg?.clickOpenMode === 'popover' ? 'popover' : 'sidebar'
+  popoverAutoClose = cfg?.popoverAutoClose !== false
+
+  const modeBtn = el('popoverModeBtn')
+  if (modeBtn) {
+    const isPop = currentClickMode === 'popover'
+    modeBtn.textContent = isPop ? '底栏浮窗: 开' : '底栏浮窗: 关'
+    modeBtn.classList.toggle('on', isPop)
+  }
+}
+
 function render(state) {
   if (!state) return
   if (state.config?.panelTheme && normalizeThemeMode(state.config.panelTheme) !== activeThemeMode) {
     applyPanelTheme(state.config.panelTheme)
+  }
+
+  syncModeButtons(state.config)
+
+  if (!initialTabApplied) {
+    initialTabApplied = true
+    const preferred = state.config?.defaultPanelTab === 'live' ? 'live' : 'history'
+    setMainTab(preferred)
   }
 
   const s = state.active
@@ -541,7 +705,7 @@ function render(state) {
   const modeEl = el('modeBadge')
   const modeText = FOLLOW_MODE_TEXT[state.followMode] || ''
   modeEl.textContent = modeText
-  modeEl.style.display = modeText ? 'inline-block' : 'none'
+  modeEl.style.display = !IS_POPOVER && modeText ? 'inline-block' : 'none'
   el('followBtn').style.display = state.pinnedKey ? 'inline-block' : 'none'
   el('prefixChk').checked = Boolean(state.config?.showAgentPrefix)
 
@@ -632,7 +796,7 @@ function render(state) {
       `
       btn.querySelector('.sess-title').textContent = item.title || item.sessionId
       btn.addEventListener('click', async () => {
-        const next = await window.orca.plugin.request('pinSession', { key: item.key })
+        const next = await bridge.request('pinSession', { key: item.key })
         render(next)
       })
       sessList.appendChild(btn)
@@ -642,25 +806,41 @@ function render(state) {
 
 function setupThemeListeners() {
   let savedTheme = 'auto'
-  try {
-    savedTheme = normalizeThemeMode(localStorage.getItem('orca-turn-metrics:panelTheme'))
-  } catch {
-    /* ignore */
+  if (IS_POPOVER && (URL_THEME === 'auto' || URL_THEME === 'light' || URL_THEME === 'dark')) {
+    savedTheme = URL_THEME
+  } else {
+    try {
+      savedTheme = normalizeThemeMode(localStorage.getItem('orca-turn-metrics:panelTheme'))
+    } catch {
+      /* ignore */
+    }
   }
   applyPanelTheme(savedTheme)
+  reportHostThemeToWorker()
 
-  if (window.orca && typeof window.orca.on === 'function') {
+  if (!IS_POPOVER && window.orca && typeof window.orca.on === 'function') {
     window.orca.on('theme', (payload) => {
       if (payload && (payload.colorScheme === 'light' || payload.colorScheme === 'dark')) {
         hostThemeHint = payload.colorScheme
       }
       if (activeThemeMode === 'auto') applyPanelTheme('auto')
+      reportHostThemeToWorker()
+    })
+  }
+
+  if (IS_POPOVER) {
+    bridge.on('theme.host', (payload) => {
+      if (payload && (payload.colorScheme === 'light' || payload.colorScheme === 'dark')) {
+        hostThemeHint = payload.colorScheme
+        if (activeThemeMode === 'auto') applyPanelTheme('auto')
+      }
     })
   }
 
   if (typeof MutationObserver !== 'undefined') {
     const obs = new MutationObserver(() => {
       if (activeThemeMode === 'auto') applyPanelTheme('auto')
+      reportHostThemeToWorker()
     })
     obs.observe(document.documentElement, {
       attributes: true,
@@ -672,6 +852,7 @@ function setupThemeListeners() {
     const mq = window.matchMedia('(prefers-color-scheme: light)')
     const onMq = () => {
       if (activeThemeMode === 'auto') applyPanelTheme('auto')
+      reportHostThemeToWorker()
     }
     if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onMq)
     else if (typeof mq.addListener === 'function') mq.addListener(onMq)
@@ -681,13 +862,61 @@ function setupThemeListeners() {
 async function init() {
   setupThemeListeners()
 
+  if (IS_POPOVER) {
+    el('closePopoverBtn').style.display = 'inline-flex'
+    el('pinPopoverBtn').style.display = 'inline-flex'
+    el('launchPopoverBtn').style.display = 'none'
+    syncHeaderTitle()
+
+    el('closePopoverBtn').addEventListener('click', () => {
+      bridge.closePopover()
+    })
+
+    el('pinPopoverBtn').addEventListener('click', () => {
+      popoverPinned = !popoverPinned
+      el('pinPopoverBtn').classList.toggle('toggle-pill', true)
+      el('pinPopoverBtn').classList.toggle('on', popoverPinned)
+      el('pinPopoverBtn').textContent = popoverPinned ? '已固定' : '固定'
+    })
+
+    window.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        bridge.closePopover()
+      }
+    })
+
+    window.addEventListener('blur', () => {
+      if (!popoverAutoClose || popoverPinned) return
+      // Give the newly launched window a brief grace period before enabling blur-to-close.
+      if (Date.now() - pageMountedAt < 1100) return
+      bridge.closePopover()
+    })
+  } else {
+    let launchFeedbackTimer = null
+    el('launchPopoverBtn').addEventListener('click', async () => {
+      if (!bridge.canRequest()) return
+      const res = await bridge.request('togglePopover')
+      if (res && res.reason === 'no_browser') {
+        const btn = el('launchPopoverBtn')
+        btn.textContent = '未检测到浏览器'
+        btn.title = '未检测到 Chrome / Edge，已保留官方侧边栏视图'
+        if (launchFeedbackTimer) clearTimeout(launchFeedbackTimer)
+        launchFeedbackTimer = setTimeout(() => {
+          launchFeedbackTimer = null
+          btn.textContent = '弹出浮窗'
+          btn.title = '立即在状态栏上方弹出悬浮窗'
+        }, 2500)
+      }
+    })
+  }
+
   el('themeBtn').addEventListener('click', async () => {
     const idx = THEME_ORDER.indexOf(activeThemeMode)
     const next = THEME_ORDER[(idx + 1) % THEME_ORDER.length]
     applyPanelTheme(next)
-    if (window.orca?.plugin?.request) {
+    if (bridge.canRequest()) {
       try {
-        const updated = await window.orca.plugin.request('setTheme', { theme: next })
+        const updated = await bridge.request('setTheme', { theme: next })
         render(updated)
       } catch {
         /* local override already applied */
@@ -695,57 +924,86 @@ async function init() {
     }
   })
 
+  el('popoverModeBtn').addEventListener('click', async () => {
+    if (!bridge.canRequest()) return
+    const nextMode = currentClickMode === 'popover' ? 'sidebar' : 'popover'
+    const next = await bridge.request('setClickOpenMode', { mode: nextMode })
+    render(next)
+  })
+
   el('refreshBtn').addEventListener('click', async () => {
-    render(await window.orca.plugin.request('refresh'))
+    if (!bridge.canRequest()) return
+    render(await bridge.request('refresh'))
     if (activeMainTab === 'history') {
       await loadHistory(true)
     }
   })
+
   el('followBtn').addEventListener('click', async () => {
-    render(await window.orca.plugin.request('pinSession', { key: null }))
+    if (!bridge.canRequest()) return
+    render(await bridge.request('pinSession', { key: null }))
   })
+
   el('heroBar').addEventListener('click', () => {
     setMainTab(activeMainTab === 'live' ? 'history' : 'live')
   })
+
   el('heroBar').addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter' || ev.key === ' ') {
       ev.preventDefault()
       setMainTab(activeMainTab === 'live' ? 'history' : 'live')
     }
   })
+
   el('mainTabs').addEventListener('click', (ev) => {
     const btn = ev.target.closest('button[data-tab]')
     if (!btn) return
     setMainTab(btn.dataset.tab)
   })
+
   el('historySubTabs').addEventListener('click', (ev) => {
     const btn = ev.target.closest('button[data-sub]')
     if (!btn) return
     setHistorySub(btn.dataset.sub)
   })
+
   el('rangeCtrl').addEventListener('click', (ev) => {
     const btn = ev.target.closest('button[data-range]')
     if (!btn) return
     activeRange = btn.dataset.range
     void loadHistory(false)
   })
+
   el('scopeCtrl').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('button[data-scope]')
-    if (!btn) return
-    render(await window.orca.plugin.request('setScope', { scope: btn.dataset.scope }))
-  })
-  el('prefixChk').addEventListener('change', async (ev) => {
-    render(await window.orca.plugin.request('togglePrefix', { show: ev.target.checked }))
+    if (!btn || !bridge.canRequest()) return
+    render(await bridge.request('setScope', { scope: btn.dataset.scope }))
   })
 
-  if (window.orca?.plugin?.on) {
-    window.orca.plugin.on('metrics.updated', (payload) => {
-      render(payload)
+  el('prefixChk').addEventListener('change', async (ev) => {
+    if (!bridge.canRequest()) return
+    render(await bridge.request('togglePrefix', { show: ev.target.checked }))
+  })
+
+  bridge.on('metrics.updated', (payload) => {
+    render(payload)
+  })
+
+  if (!IS_POPOVER && window.orca?.plugin?.on) {
+    window.orca.plugin.on('panel.ping', (payload) => {
+      const isVisible =
+        document.visibilityState === 'visible' &&
+        window.innerWidth > 0 &&
+        window.innerHeight > 0 &&
+        getComputedStyle(document.documentElement).visibility !== 'hidden'
+      if (isVisible) {
+        void window.orca.plugin.request('panelPong', { id: payload?.id }).catch(() => undefined)
+      }
     })
   }
 
-  if (window.orca?.plugin?.request) {
-    render(await window.orca.plugin.request('getState'))
+  if (bridge.canRequest()) {
+    render(await bridge.request('getState'))
   }
 }
 

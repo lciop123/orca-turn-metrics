@@ -62,6 +62,24 @@
   --proj-3: #fbbf24;
   --proj-4: #ff8b6b;
   --proj-5: #22d3ee;
+
+  --pill-on-border: rgba(77, 166, 255, 0.65);
+  --pill-on-bg: rgba(77, 166, 255, 0.16);
+  --pill-on-text: #cfe6ff;
+  --close-hover-bg: rgba(255, 255, 255, 0.08);
+  --close-hover-border: rgba(255, 255, 255, 0.14);
+
+  --popover-html-bg: #0d1526;
+  --popover-bg: radial-gradient(circle at top left, #15223c 0%, #0d1526 58%);
+  --popover-border: #243350;
+  --popover-tabs-bg: rgba(15, 25, 45, 0.75);
+  --popover-card-bg: rgba(17, 27, 48, 0.72);
+  --popover-card-border: rgba(56, 82, 128, 0.38);
+  --popover-kpi-bg: rgba(12, 20, 38, 0.78);
+  --popover-kpi-border: rgba(71, 99, 148, 0.22);
+  --popover-scroll-track: rgba(10, 16, 30, 0.65);
+  --popover-scroll-thumb: rgba(139, 155, 180, 0.45);
+  --popover-scroll-thumb-hover: rgba(139, 155, 180, 0.7);
 }
 
 /* Light host surfaces when following Orca's light theme (auto mode) */
@@ -138,6 +156,24 @@ html[data-panel-theme="light"] {
   --proj-3: #d97706;
   --proj-4: #dc2626;
   --proj-5: #0891b2;
+
+  --pill-on-border: rgba(5, 80, 174, 0.48);
+  --pill-on-bg: rgba(5, 80, 174, 0.12);
+  --pill-on-text: #0550ae;
+  --close-hover-bg: rgba(15, 23, 42, 0.07);
+  --close-hover-border: rgba(15, 23, 42, 0.14);
+
+  --popover-html-bg: #f4f7fb;
+  --popover-bg: radial-gradient(circle at top left, #ffffff 0%, #f4f7fb 62%);
+  --popover-border: #cbd5e1;
+  --popover-tabs-bg: rgba(15, 23, 42, 0.055);
+  --popover-card-bg: rgba(255, 255, 255, 0.94);
+  --popover-card-border: #d8e1ec;
+  --popover-kpi-bg: #f8fafc;
+  --popover-kpi-border: #e2e8f0;
+  --popover-scroll-track: rgba(15, 23, 42, 0.06);
+  --popover-scroll-thumb: rgba(71, 85, 105, 0.32);
+  --popover-scroll-thumb-hover: rgba(71, 85, 105, 0.55);
 }
 
 /* Explicit user override: forced Light (ignores dark --orca-* host tokens) */
@@ -196,10 +232,25 @@ body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
 }
 
 .hdr-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.hdr-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.hdr-title-row {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -212,10 +263,16 @@ body {
   white-space: nowrap;
 }
 
+.hdr-subtitle {
+  font-size: 11px;
+  line-height: 1.25;
+}
+
 .hdr-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 5px;
   flex-shrink: 0;
 }
 
@@ -265,6 +322,35 @@ body {
 
 .btn-icon:hover {
   border-color: var(--accent);
+}
+
+.btn-icon.toggle-pill.on {
+  border-color: var(--pill-on-border);
+  background: var(--pill-on-bg);
+  color: var(--pill-on-text);
+  font-weight: 600;
+}
+
+.btn-close {
+  background: transparent;
+  color: var(--muted);
+  border: 1px solid transparent;
+  border-radius: 6px;
+  width: 26px;
+  height: 26px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.btn-close:hover {
+  color: var(--text);
+  background: var(--close-hover-bg);
+  border-color: var(--close-hover-border);
 }
 
 .theme-btn {
@@ -615,26 +701,15 @@ body {
 
 .history-top {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
 }
 
-.history-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  line-height: 1.3;
-}
-
-.history-sub {
-  font-size: 10.5px;
-}
-
-.history-subtabs-row {
+.history-top-left {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
 }
 
@@ -916,3 +991,115 @@ body {
 .src-seg-pi { --seg-color: var(--src-pi); }
 .src-seg-hermes { --seg-color: var(--src-hermes); }
 .src-seg-default { --seg-color: var(--src-default); }
+
+/* ========== 独立浮窗模式（浅色 / 深色 / 自动主题自适应） ========== */
+html.popover-mode {
+  height: 100%;
+  background: var(--popover-html-bg);
+}
+
+html.popover-mode body {
+  min-height: 100%;
+  padding: 16px 18px 14px;
+  background: var(--popover-bg);
+  border: 1px solid var(--popover-border);
+  border-radius: 12px;
+  overflow-y: auto;
+}
+
+html.popover-mode .shell {
+  gap: 12px;
+}
+
+html.popover-mode .hdr {
+  padding-bottom: 2px;
+}
+
+html.popover-mode .hdr-title {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+html.popover-mode .hero-bar {
+  display: none;
+}
+
+html.popover-mode .main-tabs {
+  display: inline-grid;
+  grid-template-columns: repeat(2, auto);
+  align-self: flex-start;
+  padding: 2px;
+  background: var(--popover-tabs-bg);
+}
+
+html.popover-mode .main-tabs button {
+  padding: 4px 12px;
+  font-size: 11.5px;
+}
+
+html.popover-mode .history-card {
+  background: var(--popover-card-bg);
+  border: 1px solid var(--popover-card-border);
+  border-radius: 12px;
+  padding: 16px 18px 14px;
+  gap: 14px;
+}
+
+html.popover-mode .kpi-grid {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 720px) {
+  html.popover-mode .kpi-grid {
+    grid-template-columns: repeat(auto-fill, minmax(126px, 1fr));
+  }
+}
+
+html.popover-mode .kpi {
+  background: var(--popover-kpi-bg);
+  border: 1px solid var(--popover-kpi-border);
+  border-radius: 9px;
+  padding: 10px 12px;
+  gap: 4px;
+}
+
+html.popover-mode .kpi .k {
+  font-size: 11px;
+}
+
+html.popover-mode .kpi .v {
+  font-size: 15.5px;
+}
+
+html.popover-mode .heatmap-scroll::-webkit-scrollbar {
+  height: 7px;
+}
+
+html.popover-mode .heatmap-scroll::-webkit-scrollbar-track {
+  background: var(--popover-scroll-track);
+  border-radius: 999px;
+}
+
+html.popover-mode .heatmap-scroll::-webkit-scrollbar-thumb {
+  background: var(--popover-scroll-thumb);
+  border-radius: 999px;
+}
+
+html.popover-mode .heatmap-scroll::-webkit-scrollbar-thumb:hover {
+  background: var(--popover-scroll-thumb-hover);
+}
+
+html.popover-mode .grid-4 {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+html.popover-mode .turn-list,
+html.popover-mode .sess-list {
+  max-height: 170px;
+}
+
+html.popover-mode .model-list {
+  max-height: 310px;
+}

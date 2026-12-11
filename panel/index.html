@@ -8,11 +8,17 @@
 </head>
 <body>
   <main class="shell">
+    <!-- 顶部栏（侧栏模式 / 浮窗模式自适应） -->
     <header class="hdr">
       <div class="hdr-left">
-        <span class="hdr-title">对话速率与用量</span>
-        <span class="badge live" id="liveBadge" style="display:none">生成中</span>
-        <span class="badge mode" id="modeBadge" style="display:none"></span>
+        <div class="hdr-title-group">
+          <div class="hdr-title-row">
+            <span class="hdr-title" id="hdrTitle">对话速率与用量</span>
+            <span class="badge live" id="liveBadge" style="display:none">生成中</span>
+            <span class="badge mode" id="modeBadge" style="display:none"></span>
+          </div>
+          <span class="hdr-subtitle muted" id="hdrSubtitle" style="display:none">365 天活动、项目与模型用量</span>
+        </div>
       </div>
       <div class="hdr-actions">
         <button class="btn-icon" id="followBtn" title="自动跟随当前工作区" style="display:none">跟随工作区</button>
@@ -20,11 +26,15 @@
           <span class="theme-icon" id="themeIcon" aria-hidden="true"></span>
           <span id="themeLabel">自动</span>
         </button>
+        <button class="btn-icon toggle-pill" id="popoverModeBtn" title="点击底栏时默认使用状态栏上方浮窗（可选开关）">底栏浮窗: 关</button>
+        <button class="btn-icon" id="launchPopoverBtn" title="立即在状态栏上方弹出悬浮窗">弹出浮窗</button>
+        <button class="btn-icon" id="pinPopoverBtn" title="固定浮窗（点击外部不自动关闭）" style="display:none">固定</button>
         <button class="btn-icon" id="refreshBtn" title="立即刷新">刷新</button>
+        <button class="btn-close" id="closePopoverBtn" title="关闭 (Esc)" aria-label="关闭" style="display:none">✕</button>
       </div>
     </header>
 
-    <!-- 实时状态栏预览条（点击可一键切换详情/用量历史） -->
+    <!-- 实时状态栏预览条（点击可一键切换当前会话 / 用量历史） -->
     <section class="hero-bar clickable" id="heroBar" role="button" tabindex="0" title="点击切换「当前会话 / 用量历史」" aria-label="实时状态栏预览">
       <div class="hero-icon" aria-hidden="true">
         <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
@@ -48,88 +58,23 @@
       <div class="seg-val" id="mTps">-- tok/s</div>
     </section>
 
-    <!-- 顶层视图切换：当前会话 / 用量历史 -->
+    <!-- 顶层视图切换：用量历史 / 当前会话 -->
     <nav class="main-tabs" id="mainTabs" aria-label="主视图切换">
-      <button data-tab="live" class="on">当前会话</button>
-      <button data-tab="history">用量历史 · 365天</button>
+      <button data-tab="history" class="on">用量历史 · 365天</button>
+      <button data-tab="live">当前会话</button>
     </nav>
 
-    <!-- ========== 视图 1：当前会话 ========== -->
-    <div id="liveView" class="view-pane">
-      <!-- 口径切换与状态栏前缀 -->
-      <section class="controls">
-        <div class="seg-ctrl" id="scopeCtrl">
-          <button data-scope="session" class="on">会话累计</button>
-          <button data-scope="turn">最近回合</button>
-          <button data-scope="context">当前上下文</button>
-        </div>
-        <label class="chk">
-          <input type="checkbox" id="prefixChk">
-          <span>状态栏加 Agent 前缀</span>
-        </label>
-      </section>
-
-      <!-- 当前会话摘要 -->
-      <section class="card" id="activeCard">
-        <div class="session-head">
-          <span class="agent-pill" id="agentPill">--</span>
-          <span class="model-name" id="modelName">--</span>
-          <span class="spacer"></span>
-          <span class="muted" id="updatedAt">--</span>
-        </div>
-        <div class="session-title" id="sessionTitle">等待会话数据…</div>
-        <div class="session-cwd muted" id="sessionCwd"></div>
-
-        <div class="grid-4">
-          <div class="stat">
-            <span class="k">输入 / 未命中</span>
-            <span class="v" id="sInput">0</span>
-          </div>
-          <div class="stat">
-            <span class="k">缓存命中</span>
-            <span class="v accent" id="sCached">0</span>
-          </div>
-          <div class="stat">
-            <span class="k">输出（含思考）</span>
-            <span class="v" id="sOutput">0</span>
-          </div>
-          <div class="stat">
-            <span class="k">会话均值</span>
-            <span class="v" id="sAvg">--</span>
-          </div>
-        </div>
-      </section>
-
-      <!-- 回合明细 -->
-      <section class="card">
-        <div class="sec-hd">
-          <span>回合明细</span>
-          <span class="muted" id="turnSummary"></span>
-        </div>
-        <div class="turn-list" id="turnList">
-          <div class="empty muted">暂无回合记录</div>
-        </div>
-      </section>
-
-      <!-- 全 Agent 近期会话列表 -->
-      <section class="card">
-        <div class="sec-hd">
-          <span>全部 Agent 近期会话</span>
-          <span class="muted" id="sessionCount">0 个</span>
-        </div>
-        <div class="sess-list" id="sessList">
-          <div class="empty muted">暂无可用会话</div>
-        </div>
-      </section>
-    </div>
-
-    <!-- ========== 视图 2：用量历史（365 天活动与模型用量） ========== -->
-    <div id="historyView" class="view-pane" style="display:none">
+    <!-- ========== 视图 1：用量历史（365 天活动、项目与模型用量） ========== -->
+    <div id="historyView" class="view-pane">
       <section class="card history-card">
         <div class="history-top">
-          <div>
-            <div class="history-title">用量历史</div>
-            <div class="history-sub muted">365 天活动、项目与模型用量</div>
+          <div class="history-top-left">
+            <div class="seg-ctrl" id="historySubTabs">
+              <button data-sub="overview" class="on">概览</button>
+              <button data-sub="projects">项目</button>
+              <button data-sub="models">模型</button>
+            </div>
+            <span class="muted history-loading" id="historyLoading" style="display:none">统计中…</span>
           </div>
           <div class="seg-ctrl" id="rangeCtrl">
             <button data-range="all" class="on">全部</button>
@@ -137,15 +82,6 @@
             <button data-range="30d">30天</button>
             <button data-range="7d">7天</button>
           </div>
-        </div>
-
-        <div class="history-subtabs-row">
-          <div class="seg-ctrl" id="historySubTabs">
-            <button data-sub="overview" class="on">概览</button>
-            <button data-sub="projects">项目</button>
-            <button data-sub="models">模型</button>
-          </div>
-          <span class="muted history-loading" id="historyLoading" style="display:none">统计中…</span>
         </div>
 
         <!-- 概览子页 -->
@@ -238,6 +174,75 @@
           <div class="model-list" id="modelList">
             <div class="empty muted">暂无模型用量数据</div>
           </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ========== 视图 2：当前会话 ========== -->
+    <div id="liveView" class="view-pane" style="display:none">
+      <!-- 口径切换与状态栏前缀 -->
+      <section class="controls">
+        <div class="seg-ctrl" id="scopeCtrl">
+          <button data-scope="session" class="on">会话累计</button>
+          <button data-scope="turn">最近回合</button>
+          <button data-scope="context">当前上下文</button>
+        </div>
+        <label class="chk">
+          <input type="checkbox" id="prefixChk">
+          <span>状态栏加 Agent 前缀</span>
+        </label>
+      </section>
+
+      <!-- 当前会话摘要 -->
+      <section class="card" id="activeCard">
+        <div class="session-head">
+          <span class="agent-pill" id="agentPill">--</span>
+          <span class="model-name" id="modelName">--</span>
+          <span class="spacer"></span>
+          <span class="muted" id="updatedAt">--</span>
+        </div>
+        <div class="session-title" id="sessionTitle">等待会话数据…</div>
+        <div class="session-cwd muted" id="sessionCwd"></div>
+
+        <div class="grid-4">
+          <div class="stat">
+            <span class="k">输入 / 未命中</span>
+            <span class="v" id="sInput">0</span>
+          </div>
+          <div class="stat">
+            <span class="k">缓存命中</span>
+            <span class="v accent" id="sCached">0</span>
+          </div>
+          <div class="stat">
+            <span class="k">输出（含思考）</span>
+            <span class="v" id="sOutput">0</span>
+          </div>
+          <div class="stat">
+            <span class="k">会话均值</span>
+            <span class="v" id="sAvg">--</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 回合明细 -->
+      <section class="card">
+        <div class="sec-hd">
+          <span>回合明细</span>
+          <span class="muted" id="turnSummary"></span>
+        </div>
+        <div class="turn-list" id="turnList">
+          <div class="empty muted">暂无回合记录</div>
+        </div>
+      </section>
+
+      <!-- 全 Agent 近期会话列表 -->
+      <section class="card">
+        <div class="sec-hd">
+          <span>全部 Agent 近期会话</span>
+          <span class="muted" id="sessionCount">0 个</span>
+        </div>
+        <div class="sess-list" id="sessList">
+          <div class="empty muted">暂无可用会话</div>
         </div>
       </section>
     </div>

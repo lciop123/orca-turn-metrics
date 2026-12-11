@@ -227,6 +227,9 @@ test('parses Gemini CLI and pi session files', () => {
 test('collectAllSessions handles empty or real home directory without throwing', () => {
   withTempDir((emptyHome) => {
     const cfg: PluginConfig = {
+      clickOpenMode: 'sidebar',
+      defaultPanelTab: 'history',
+      popoverAutoClose: true,
       tokenScope: 'session',
       panelTheme: 'auto',
       showAgentPrefix: false,
