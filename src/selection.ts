@@ -46,6 +46,7 @@ export function normalizeAgentHint(agent?: string | null): AgentSource | null {
   if (low === 'opencode' || low === 'opencode2') return 'opencode'
   if (low === 'gemini' || low === 'gemini-cli') return 'gemini'
   if (low === 'pi') return 'pi'
+  if (low === 'hermes' || low === 'hermes-agent') return 'hermes'
   return null
 }
 

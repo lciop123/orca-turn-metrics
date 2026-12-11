@@ -4,7 +4,13 @@ import path from 'node:path'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { collectAllSessions } from './adapters/index.ts'
 import { defaultHomeDir, normFsPath } from './adapters/common.ts'
-import { buildUsageHistory, normalizeHistoryRange } from './history.ts'
+import {
+  buildUsageHistory,
+  normalizeHistoryRange,
+  type KnownProjectInfo,
+  type KnownWorkspaceInfo,
+  type ProjectCatalog
+} from './history.ts'
 import { loadOrcaDomainIndex, resolveWorkspaceDomainMatch } from './orca-domain.ts'
 import {
   extractFocusedSessionHint,
@@ -20,6 +26,7 @@ import {
   type FollowMode,
   type HistoryRange,
   type MetricsStatePayload,
+  type PanelTheme,
   type PluginConfig,
   type SessionMetrics,
   type TokenScope,
@@ -32,17 +39,20 @@ const PANEL_ID = 'turn-metrics'
 function defaultConfig(): PluginConfig {
   return {
     tokenScope: 'session',
+    panelTheme: 'auto',
     showAgentPrefix: false,
     pollIntervalSec: 3,
     opencodeDbPath: '',
     piSessionsPath: '',
+    hermesStatePath: '',
     enabledSources: {
       antigravity: true,
       claude: true,
       codex: true,
       opencode: true,
       gemini: true,
-      pi: true
+      pi: true,
+      hermes: true
     }
   }
 }
@@ -54,6 +64,11 @@ function cleanJson<T>(val: T): T {
 function normalizeScope(v: unknown): TokenScope {
   if (v === 'turn' || v === 'context' || v === 'session') return v
   return 'session'
+}
+
+function normalizeTheme(v: unknown): PanelTheme {
+  if (v === 'light' || v === 'dark' || v === 'auto') return v
+  return 'auto'
 }
 
 function normalizePollSec(v: unknown): number {
@@ -133,17 +148,20 @@ export default function activate(orca: OrcaWorkerApi): void {
       const s = await orca.settings.get()
       config = {
         tokenScope: normalizeScope(s.tokenScope),
+        panelTheme: normalizeTheme(s.panelTheme),
         showAgentPrefix: Boolean(s.showAgentPrefix),
         pollIntervalSec: normalizePollSec(s.pollIntervalSec),
         opencodeDbPath: typeof s.opencodeDbPath === 'string' ? s.opencodeDbPath : '',
         piSessionsPath: typeof s.piSessionsPath === 'string' ? s.piSessionsPath : '',
+        hermesStatePath: typeof s.hermesStatePath === 'string' ? s.hermesStatePath : '',
         enabledSources: {
           antigravity: s.enableAntigravity !== false,
           claude: s.enableClaude !== false,
           codex: s.enableCodex !== false,
           opencode: s.enableOpenCode !== false,
           gemini: s.enableGemini !== false,
-          pi: s.enablePi !== false
+          pi: s.enablePi !== false,
+          hermes: s.enableHermes !== false
         }
       }
     } catch {
@@ -362,7 +380,47 @@ export default function activate(orca: OrcaWorkerApi): void {
     pollTimer.unref?.()
   }
 
-  const getHistoryPayload = (range: HistoryRange, force = false): UsageHistoryPayload => {
+  const loadProjectCatalog = async (): Promise<ProjectCatalog> => {
+    const projects: KnownProjectInfo[] = []
+    const workspaces: KnownWorkspaceInfo[] = []
+    try {
+      if (orca.host.has('project.list')) {
+        const res = await orca.host.call('project.list').catch(() => null)
+        for (const p of res?.projects || []) {
+          if (p?.id && p?.name) {
+            projects.push({ id: p.id, name: p.name, path: p.path || undefined })
+          }
+        }
+      }
+      if (orca.host.has('workspace.list')) {
+        const res = await orca.host.call('workspace.list', { includeStatus: false }).catch(() => null)
+        for (const w of res?.workspaces || []) {
+          if (w?.id) {
+            workspaces.push({
+              id: w.id,
+              name: w.name || undefined,
+              path: w.path || undefined,
+              projectId: w.projectId ?? null,
+              projectName: w.project ?? null
+            })
+          }
+        }
+      }
+    } catch {
+      /* best-effort host catalog */
+    }
+    const domainIndex = loadOrcaDomainIndex(homeDir)
+    return {
+      projects,
+      workspaces,
+      workspaceIdByNativeId: domainIndex.workspaceKeyByNativeId
+    }
+  }
+
+  const getHistoryPayload = async (
+    range: HistoryRange,
+    force = false
+  ): Promise<UsageHistoryPayload> => {
     const now = Date.now()
     if (force || !historyCache || now - historyCache.fetchedAt > 60_000) {
       const scanned = collectAllSessions(config, homeDir, 400, [], 366 * 86_400_000)
@@ -371,7 +429,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     const merged = lastState?.sessions?.length
       ? [...historyCache.sessions, ...lastState.sessions]
       : historyCache.sessions
-    return buildUsageHistory(merged, range, now)
+    const catalog = await loadProjectCatalog()
+    return buildUsageHistory(merged, range, now, catalog)
   }
 
   subs.push(
@@ -388,7 +447,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         force?: boolean
       }
       const range = normalizeHistoryRange(rec.range)
-      return cleanJson(getHistoryPayload(range, Boolean(rec.force))) as any
+      return cleanJson(await getHistoryPayload(range, Boolean(rec.force))) as any
     }),
     orca.panels.handle('pinSession', async (input) => {
       const rec = (input && typeof input === 'object' ? input : {}) as { key?: string | null }
@@ -400,6 +459,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       const next = normalizeScope(rec.scope)
       await orca.settings.set('tokenScope', next).catch(() => undefined)
       config = { ...config, tokenScope: next }
+      return cleanJson(await refresh()) as any
+    }),
+    orca.panels.handle('setTheme', async (input) => {
+      const rec = (input && typeof input === 'object' ? input : {}) as { theme?: string }
+      const next = normalizeTheme(rec.theme)
+      await orca.settings.set('panelTheme', next).catch(() => undefined)
+      config = { ...config, panelTheme: next }
       return cleanJson(await refresh()) as any
     }),
     orca.panels.handle('togglePrefix', async (input) => {

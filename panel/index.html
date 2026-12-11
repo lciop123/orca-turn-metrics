@@ -16,6 +16,10 @@
       </div>
       <div class="hdr-actions">
         <button class="btn-icon" id="followBtn" title="自动跟随当前工作区" style="display:none">跟随工作区</button>
+        <button class="btn-icon theme-btn" id="themeBtn" title="切换面板主题（自动 / 浅色 / 深色）" aria-label="切换面板主题">
+          <span class="theme-icon" id="themeIcon" aria-hidden="true"></span>
+          <span id="themeLabel">自动</span>
+        </button>
         <button class="btn-icon" id="refreshBtn" title="立即刷新">刷新</button>
       </div>
     </header>
@@ -125,7 +129,7 @@
         <div class="history-top">
           <div>
             <div class="history-title">用量历史</div>
-            <div class="history-sub muted">365 天活动与模型用量</div>
+            <div class="history-sub muted">365 天活动、项目与模型用量</div>
           </div>
           <div class="seg-ctrl" id="rangeCtrl">
             <button data-range="all" class="on">全部</button>
@@ -138,6 +142,7 @@
         <div class="history-subtabs-row">
           <div class="seg-ctrl" id="historySubTabs">
             <button data-sub="overview" class="on">概览</button>
+            <button data-sub="projects">项目</button>
             <button data-sub="models">模型</button>
           </div>
           <span class="muted history-loading" id="historyLoading" style="display:none">统计中…</span>
@@ -216,6 +221,14 @@
             </div>
             <div class="heatmap-tip muted" id="heatmapTip">悬停或点击任意日期查看当日明细</div>
             <div class="heatmap-foot muted" id="heatmapSummary">最近共使用 0 Token，活跃 0 天。</div>
+          </div>
+        </div>
+
+        <!-- 项目子页 -->
+        <div id="histProjectsPane" class="hist-pane" style="display:none">
+          <div class="agent-dist" id="projectDist"></div>
+          <div class="model-list" id="projectList">
+            <div class="empty muted">暂无项目用量数据</div>
           </div>
         </div>
 

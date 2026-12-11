@@ -1,6 +1,15 @@
-export type AgentSource = 'antigravity' | 'claude' | 'codex' | 'opencode' | 'gemini' | 'pi'
+export type AgentSource =
+  | 'antigravity'
+  | 'claude'
+  | 'codex'
+  | 'opencode'
+  | 'gemini'
+  | 'pi'
+  | 'hermes'
 
 export type TokenScope = 'session' | 'turn' | 'context'
+
+export type PanelTheme = 'auto' | 'light' | 'dark'
 
 export type HistoryRange = 'all' | '90d' | '30d' | '7d'
 
@@ -18,7 +27,8 @@ export const ALL_SOURCES: AgentSource[] = [
   'codex',
   'opencode',
   'gemini',
-  'pi'
+  'pi',
+  'hermes'
 ]
 
 export const SOURCE_LABELS: Record<AgentSource, { name: string; tag: string; color: string }> = {
@@ -27,7 +37,8 @@ export const SOURCE_LABELS: Record<AgentSource, { name: string; tag: string; col
   codex: { name: 'Codex', tag: 'CDX', color: '#34d399' },
   opencode: { name: 'OpenCode', tag: 'OC', color: '#60a5fa' },
   gemini: { name: 'Gemini CLI', tag: 'GEM', color: '#c084fc' },
-  pi: { name: 'pi', tag: 'pi', color: '#fbbf24' }
+  pi: { name: 'pi', tag: 'pi', color: '#fbbf24' },
+  hermes: { name: 'Hermes', tag: 'HRM', color: '#f472b6' }
 }
 
 export interface TurnMetric {
@@ -88,10 +99,12 @@ export interface SessionMetrics {
 
 export interface PluginConfig {
   tokenScope: TokenScope
+  panelTheme: PanelTheme
   showAgentPrefix: boolean
   pollIntervalSec: number
   opencodeDbPath: string
   piSessionsPath: string
+  hermesStatePath: string
   enabledSources: Record<AgentSource, boolean>
 }
 
@@ -150,6 +163,27 @@ export interface AgentUsageSummary {
   sharePct: number
 }
 
+export interface ProjectUsageSummary {
+  projectKey: string
+  projectName: string
+  projectPath?: string
+  sources: AgentSource[]
+  models: string[]
+  sessionCount: number
+  turnCount: number
+  input: number
+  cached: number
+  cacheWrite: number
+  output: number
+  reasoning: number
+  totalTokens: number
+  cachePct: number
+  avgTtftMs: number | null
+  avgTps: number | null
+  estimatedCostUsd: number | null
+  sharePct: number
+}
+
 export interface UsageHistoryPayload {
   generatedAt: number
   range: HistoryRange
@@ -170,6 +204,7 @@ export interface UsageHistoryPayload {
   heatmapDays: DailyHeatmapCell[]
   models: ModelUsageSummary[]
   agents: AgentUsageSummary[]
+  projects: ProjectUsageSummary[]
 }
 
 export function calcCachePct(input: number, cached: number, cacheWrite = 0): number {

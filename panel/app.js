@@ -1,10 +1,43 @@
 const SOURCE_LABELS = {
-  antigravity: { name: 'Antigravity', color: '#38bdf8' },
-  claude: { name: 'Claude Code', color: '#ff8b6b' },
-  codex: { name: 'Codex', color: '#34d399' },
-  opencode: { name: 'OpenCode', color: '#60a5fa' },
-  gemini: { name: 'Gemini CLI', color: '#c084fc' },
-  pi: { name: 'pi', color: '#fbbf24' }
+  antigravity: { name: 'Antigravity', cls: 'src-antigravity', segCls: 'src-seg-antigravity' },
+  claude: { name: 'Claude Code', cls: 'src-claude', segCls: 'src-seg-claude' },
+  codex: { name: 'Codex', cls: 'src-codex', segCls: 'src-seg-codex' },
+  opencode: { name: 'OpenCode', cls: 'src-opencode', segCls: 'src-seg-opencode' },
+  gemini: { name: 'Gemini CLI', cls: 'src-gemini', segCls: 'src-seg-gemini' },
+  pi: { name: 'pi', cls: 'src-pi', segCls: 'src-seg-pi' },
+  hermes: { name: 'Hermes', cls: 'src-hermes', segCls: 'src-seg-hermes' }
+}
+
+const THEME_ORDER = ['auto', 'light', 'dark']
+const THEME_META = {
+  auto: {
+    label: '自动',
+    title: '当前主题：自动跟随 Orca（点击切换浅色）',
+    svg: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11a5.5 5.5 0 0 0 0-11z" fill="currentColor" stroke="none"/></svg>'
+  },
+  light: {
+    label: '浅色',
+    title: '当前主题：浅色模式（点击切换深色）',
+    svg: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>'
+  },
+  dark: {
+    label: '深色',
+    title: '当前主题：深色模式（点击恢复自动跟随）',
+    svg: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M13 9.8A5.5 5.5 0 0 1 6.2 3a5.5 5.5 0 1 0 6.8 6.8z"/></svg>'
+  }
+}
+
+function getSourceMeta(source) {
+  return SOURCE_LABELS[source] || { name: String(source || '--'), cls: 'src-default', segCls: 'src-seg-default' }
+}
+
+function escapeHtml(str) {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
 }
 
 function fmtTokens(n) {
@@ -84,7 +117,88 @@ const FOLLOW_MODE_TEXT = {
 let activeMainTab = 'live'
 let activeHistSub = 'overview'
 let activeRange = 'all'
+let activeThemeMode = 'auto'
+let hostThemeHint = null
 let lastHistory = null
+
+function parseCssColorLuminance(raw) {
+  if (!raw || typeof raw !== 'string') return null
+  const s = raw.trim()
+  if (!s) return null
+  let r, g, b
+  const hex = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)
+  if (hex) {
+    const h = hex[1]
+    if (h.length === 3) {
+      r = parseInt(h[0] + h[0], 16)
+      g = parseInt(h[1] + h[1], 16)
+      b = parseInt(h[2] + h[2], 16)
+    } else {
+      r = parseInt(h.slice(0, 2), 16)
+      g = parseInt(h.slice(2, 4), 16)
+      b = parseInt(h.slice(4, 6), 16)
+    }
+  } else {
+    const rgb = s.match(/^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i)
+    if (!rgb) return null
+    r = Number(rgb[1])
+    g = Number(rgb[2])
+    b = Number(rgb[3])
+  }
+  if (![r, g, b].every(Number.isFinite)) return null
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
+}
+
+function detectHostColorScheme() {
+  const root = document.documentElement
+  if (root.classList.contains('light') || root.dataset.theme === 'light') return 'light'
+  if (root.classList.contains('dark') || root.dataset.theme === 'dark') return 'dark'
+  if (hostThemeHint === 'light' || hostThemeHint === 'dark') return hostThemeHint
+
+  const orcaBg = getComputedStyle(root).getPropertyValue('--orca-background').trim()
+  const lum = parseCssColorLuminance(orcaBg)
+  if (lum !== null) return lum >= 0.55 ? 'light' : 'dark'
+
+  if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
+    return 'light'
+  }
+  return 'dark'
+}
+
+function normalizeThemeMode(mode) {
+  return mode === 'light' || mode === 'dark' || mode === 'auto' ? mode : 'auto'
+}
+
+function applyPanelTheme(mode) {
+  const next = normalizeThemeMode(mode)
+  activeThemeMode = next
+  const root = document.documentElement
+  const resolved = next === 'auto' ? detectHostColorScheme() : next
+
+  if (next === 'auto') {
+    root.removeAttribute('data-panel-theme')
+  } else {
+    root.dataset.panelTheme = next
+  }
+  root.dataset.resolvedTheme = resolved
+
+  try {
+    localStorage.setItem('orca-turn-metrics:panelTheme', next)
+  } catch {
+    /* ignore storage failures in sandboxed frames */
+  }
+
+  const meta = THEME_META[next]
+  const btn = el('themeBtn')
+  const iconEl = el('themeIcon')
+  const labelEl = el('themeLabel')
+  if (iconEl) iconEl.innerHTML = meta.svg
+  if (labelEl) labelEl.textContent = meta.label
+  if (btn) {
+    btn.title = meta.title
+    btn.setAttribute('aria-label', meta.title)
+  }
+}
 
 function setMainTab(tab) {
   activeMainTab = tab === 'history' ? 'history' : 'live'
@@ -99,8 +213,9 @@ function setMainTab(tab) {
 }
 
 function setHistorySub(sub) {
-  activeHistSub = sub === 'models' ? 'models' : 'overview'
+  activeHistSub = sub === 'models' || sub === 'projects' ? sub : 'overview'
   el('histOverviewPane').style.display = activeHistSub === 'overview' ? 'flex' : 'none'
+  el('histProjectsPane').style.display = activeHistSub === 'projects' ? 'flex' : 'none'
   el('histModelsPane').style.display = activeHistSub === 'models' ? 'flex' : 'none'
   for (const btn of el('historySubTabs').querySelectorAll('button')) {
     btn.classList.toggle('on', btn.dataset.sub === activeHistSub)
@@ -189,6 +304,99 @@ function renderHeatmap(days) {
   })
 }
 
+function renderProjects(projects) {
+  const distEl = el('projectDist')
+  const listEl = el('projectList')
+  const items = Array.isArray(projects) ? projects : []
+
+  if (!items.length) {
+    distEl.innerHTML = ''
+    listEl.innerHTML = '<div class="empty muted">当前时间范围内暂无项目用量</div>'
+    return
+  }
+
+  // Top 5 projects + optional "其他" bucket for the stacked bar
+  const top = items.slice(0, 5)
+  const rest = items.slice(5)
+  const chartEntries = top.map((p, idx) => ({
+    name: p.projectName,
+    totalTokens: p.totalTokens,
+    sharePct: p.sharePct,
+    colorCls: `proj-dot-${idx % 6}`
+  }))
+  if (rest.length) {
+    const restTokens = rest.reduce((s, p) => s + p.totalTokens, 0)
+    const restShare = Math.round(rest.reduce((s, p) => s + p.sharePct, 0) * 10) / 10
+    chartEntries.push({
+      name: `其他 (${rest.length})`,
+      totalTokens: restTokens,
+      sharePct: restShare,
+      colorCls: 'proj-dot-5'
+    })
+  }
+
+  const barSegs = chartEntries
+    .map(
+      (e) =>
+        `<span class="dist-seg ${e.colorCls}" style="width:${Math.max(2, e.sharePct)}%" title="${escapeHtml(e.name)}: ${fmtTokens(e.totalTokens)} (${e.sharePct}%)"></span>`
+    )
+    .join('')
+  const legItems = chartEntries
+    .map(
+      (e) =>
+        `<span class="dist-item"><span class="dist-dot ${e.colorCls}"></span>${escapeHtml(e.name)} ${e.sharePct}%</span>`
+    )
+    .join('')
+  distEl.innerHTML = `<div class="dist-bar">${barSegs}</div><div class="dist-legend">${legItems}</div>`
+
+  listEl.innerHTML = ''
+  for (const p of items) {
+    const card = document.createElement('div')
+    card.className = 'model-card project-card'
+    const pills = (p.sources || [])
+      .map((src) => {
+        const meta = getSourceMeta(src)
+        return `<span class="agent-pill ${meta.cls}">${escapeHtml(meta.name)}</span>`
+      })
+      .join('')
+    const costPart = p.estimatedCostUsd != null ? `<span>费用 <strong>${fmtCost(p.estimatedCostUsd)}</strong></span>` : ''
+    const speedPart =
+      p.avgTps != null || p.avgTtftMs != null
+        ? `<span>${fmtTtft(p.avgTtftMs)} · ${fmtTps(p.avgTps, false)}</span>`
+        : ''
+    const topModelPart =
+      p.models && p.models.length
+        ? `<span>主力 <strong>${escapeHtml(p.models[0])}</strong>${p.models.length > 1 ? ` +${p.models.length - 1}` : ''}</span>`
+        : ''
+    card.innerHTML = `
+      <div class="model-head">
+        <span class="model-title"></span>
+        <span class="spacer"></span>
+        <span class="model-share">${p.sharePct}%</span>
+      </div>
+      ${p.projectPath ? '<div class="project-path"></div>' : ''}
+      <div class="model-bar"><div class="model-bar-fill" style="width:${Math.min(100, Math.max(2, p.sharePct))}%"></div></div>
+      <div class="model-meta">
+        ${pills}
+        <span>总计 <strong>${fmtTokens(p.totalTokens)}</strong></span>
+        <span>输出 <strong>${fmtTokens(p.output)}</strong></span>
+        <span>缓存 <strong>${p.cachePct}%</strong></span>
+        <span>${p.sessionCount} 会话 · ${p.turnCount} 回合</span>
+        ${costPart}
+        ${topModelPart}
+        ${speedPart}
+      </div>
+    `
+    card.querySelector('.model-title').textContent = p.projectName
+    const pathEl = card.querySelector('.project-path')
+    if (pathEl && p.projectPath) {
+      pathEl.textContent = p.projectPath
+      pathEl.title = p.projectPath
+    }
+    listEl.appendChild(card)
+  }
+}
+
 function renderHistory(data) {
   if (!data) return
   for (const btn of el('rangeCtrl').querySelectorAll('button')) {
@@ -217,6 +425,7 @@ function renderHistory(data) {
   el('heatmapSummary').textContent = `${rangeLabel}共使用 ${fmtTokens(data.totalTokens || 0)} Token，活跃 ${data.activeDays || 0} 天。`
 
   renderHeatmap(data.heatmapDays || [])
+  renderProjects(data.projects || [])
 
   // Render Agent distribution
   const distEl = el('agentDist')
@@ -226,14 +435,14 @@ function renderHistory(data) {
   } else {
     const barSegs = agents
       .map((a) => {
-        const meta = SOURCE_LABELS[a.source] || { name: a.source, color: '#4da6ff' }
-        return `<span class="dist-seg" style="width:${Math.max(2, a.sharePct)}%;background:${meta.color}" title="${meta.name}: ${fmtTokens(a.totalTokens)} (${a.sharePct}%)"></span>`
+        const meta = getSourceMeta(a.source)
+        return `<span class="dist-seg ${meta.segCls}" style="width:${Math.max(2, a.sharePct)}%" title="${escapeHtml(meta.name)}: ${fmtTokens(a.totalTokens)} (${a.sharePct}%)"></span>`
       })
       .join('')
     const legItems = agents
       .map((a) => {
-        const meta = SOURCE_LABELS[a.source] || { name: a.source, color: '#4da6ff' }
-        return `<span class="dist-item"><span class="dist-dot" style="background:${meta.color}"></span>${meta.name} ${a.sharePct}%</span>`
+        const meta = getSourceMeta(a.source)
+        return `<span class="dist-item"><span class="dist-dot ${meta.segCls}"></span>${escapeHtml(meta.name)} ${a.sharePct}%</span>`
       })
       .join('')
     distEl.innerHTML = `<div class="dist-bar">${barSegs}</div><div class="dist-legend">${legItems}</div>`
@@ -251,8 +460,8 @@ function renderHistory(data) {
       card.className = 'model-card'
       const pills = (m.sources || [])
         .map((src) => {
-          const meta = SOURCE_LABELS[src] || { name: src, color: '#4da6ff' }
-          return `<span class="agent-pill" style="color:${meta.color};background:${meta.color}22">${meta.name}</span>`
+          const meta = getSourceMeta(src)
+          return `<span class="agent-pill ${meta.cls}">${escapeHtml(meta.name)}</span>`
         })
         .join('')
       const costPart = m.estimatedCostUsd != null ? `<span>费用 <strong>${fmtCost(m.estimatedCostUsd)}</strong></span>` : ''
@@ -284,6 +493,10 @@ function renderHistory(data) {
 
 function render(state) {
   if (!state) return
+  if (state.config?.panelTheme) {
+    applyPanelTheme(state.config.panelTheme)
+  }
+
   const s = state.active
   const scope = state.config?.tokenScope || 'session'
 
@@ -306,12 +519,11 @@ function render(state) {
   el('mTtft').textContent = fmtTtft(s?.latestTurn?.ttftMs ?? s?.avgTtftMs)
   el('mTps').textContent = fmtTps(s?.latestTurn?.tps ?? s?.avgTps, Boolean(s?.latestTurn?.live))
 
+  const pill = el('agentPill')
   if (s) {
-    const meta = SOURCE_LABELS[s.source] || { name: s.source, color: '#4da6ff' }
-    const pill = el('agentPill')
+    const meta = getSourceMeta(s.source)
     pill.textContent = meta.name
-    pill.style.color = meta.color
-    pill.style.background = `${meta.color}22`
+    pill.className = `agent-pill ${meta.cls}`
 
     el('modelName').textContent = s.model || '默认模型'
     el('updatedAt').textContent = fmtRelTime(s.updatedAt)
@@ -342,7 +554,8 @@ function render(state) {
         .join('')
     }
   } else {
-    el('agentPill').textContent = '--'
+    pill.textContent = '--'
+    pill.className = 'agent-pill src-default'
     el('modelName').textContent = '--'
     el('updatedAt').textContent = '--'
     el('sessionTitle').textContent =
@@ -366,14 +579,14 @@ function render(state) {
   } else {
     sessList.innerHTML = ''
     for (const item of sessions) {
-      const meta = SOURCE_LABELS[item.source] || { name: item.source, color: '#4da6ff' }
+      const meta = getSourceMeta(item.source)
       const btn = document.createElement('button')
       btn.className = `sess-row${item.key === state.selectedKey ? ' active' : ''}`
       btn.innerHTML = `
         <div class="sess-top">
-          <span class="agent-pill" style="color:${meta.color};background:${meta.color}22">${meta.name}</span>
+          <span class="agent-pill ${meta.cls}">${escapeHtml(meta.name)}</span>
           ${item.inFocusedWorkspace ? '<span class="ws-tag">当前工作区</span>' : ''}
-          <span class="muted">${item.model || ''}</span>
+          <span class="muted">${escapeHtml(item.model || '')}</span>
           <span class="spacer"></span>
           <span class="muted">${item.running ? '运行中' : fmtRelTime(item.updatedAt)}</span>
         </div>
@@ -390,7 +603,61 @@ function render(state) {
   }
 }
 
+function setupThemeListeners() {
+  let savedTheme = 'auto'
+  try {
+    savedTheme = normalizeThemeMode(localStorage.getItem('orca-turn-metrics:panelTheme'))
+  } catch {
+    /* ignore */
+  }
+  applyPanelTheme(savedTheme)
+
+  if (window.orca && typeof window.orca.on === 'function') {
+    window.orca.on('theme', (payload) => {
+      if (payload && (payload.colorScheme === 'light' || payload.colorScheme === 'dark')) {
+        hostThemeHint = payload.colorScheme
+      }
+      if (activeThemeMode === 'auto') applyPanelTheme('auto')
+    })
+  }
+
+  if (typeof MutationObserver !== 'undefined') {
+    const obs = new MutationObserver(() => {
+      if (activeThemeMode === 'auto') applyPanelTheme('auto')
+    })
+    obs.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['class', 'style', 'data-theme']
+    })
+  }
+
+  if (window.matchMedia) {
+    const mq = window.matchMedia('(prefers-color-scheme: light)')
+    const onMq = () => {
+      if (activeThemeMode === 'auto') applyPanelTheme('auto')
+    }
+    if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onMq)
+    else if (typeof mq.addListener === 'function') mq.addListener(onMq)
+  }
+}
+
 async function init() {
+  setupThemeListeners()
+
+  el('themeBtn').addEventListener('click', async () => {
+    const idx = THEME_ORDER.indexOf(activeThemeMode)
+    const next = THEME_ORDER[(idx + 1) % THEME_ORDER.length]
+    applyPanelTheme(next)
+    if (window.orca?.plugin?.request) {
+      try {
+        const updated = await window.orca.plugin.request('setTheme', { theme: next })
+        render(updated)
+      } catch {
+        /* local override already applied */
+      }
+    }
+  })
+
   el('refreshBtn').addEventListener('click', async () => {
     render(await window.orca.plugin.request('refresh'))
     if (activeMainTab === 'history') {
@@ -434,11 +701,15 @@ async function init() {
     render(await window.orca.plugin.request('togglePrefix', { show: ev.target.checked }))
   })
 
-  window.orca.plugin.on('metrics.updated', (payload) => {
-    render(payload)
-  })
+  if (window.orca?.plugin?.on) {
+    window.orca.plugin.on('metrics.updated', (payload) => {
+      render(payload)
+    })
+  }
 
-  render(await window.orca.plugin.request('getState'))
+  if (window.orca?.plugin?.request) {
+    render(await window.orca.plugin.request('getState'))
+  }
 }
 
 void init()

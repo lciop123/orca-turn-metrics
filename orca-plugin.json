@@ -4,7 +4,7 @@
   "name": "对话速率与用量",
   "version": "1.1.0",
   "execution": "trusted-worker",
-  "description": "在底部状态栏实时显示当前对话的 Token 用量、缓存命中率、回合数、TTFT 首字延迟与生成速率（tok/s），点击可展开详细面板（含 365 天用量历史热力图与模型分布）；支持 Antigravity、Claude Code、Codex、OpenCode、Gemini CLI 与 pi。",
+  "description": "在底部状态栏实时显示当前对话的 Token 用量、缓存命中率、回合数、TTFT 首字延迟与生成速率（tok/s），点击可展开详细面板（含 365 天用量历史热力图、项目聚合与模型分布，支持浅色/深色/自动主题）；支持 Antigravity、Claude Code、Codex、OpenCode、Gemini CLI、pi 与 Hermes Agent。",
   "cover": {
     "path": "assets/cover.png",
     "alt": "对话速率与用量插件在 Orca 底部状态栏与右侧详情面板的实时展示效果，包含 Token 用量、缓存命中率、TTFT、tok/s 以及 365 天活动热力图与模型统计。"
@@ -59,9 +59,21 @@
         "default": "session"
       },
       {
+        "key": "panelTheme",
+        "title": "面板配色主题",
+        "description": "选择详情面板配色主题：自动跟随 Orca 主题（默认）、浅色模式或深色模式。",
+        "type": "string",
+        "enum": [
+          "auto",
+          "light",
+          "dark"
+        ],
+        "default": "auto"
+      },
+      {
         "key": "showAgentPrefix",
         "title": "状态栏显示 Agent 前缀",
-        "description": "开启后在状态栏指标前显示简短 Agent 标签（如 AGY、CC、CDX、OC、GEM、pi），关闭则保持与极简风格一致。",
+        "description": "开启后在状态栏指标前显示简短 Agent 标签（如 AGY、CC、CDX、OC、GEM、pi、HRM），关闭则保持与极简风格一致。",
         "type": "boolean",
         "default": false
       },
@@ -83,6 +95,13 @@
         "key": "piSessionsPath",
         "title": "pi 会话目录（可选）",
         "description": "留空默认读取 ~/.pi/agent/sessions。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "hermesStatePath",
+        "title": "Hermes Agent 数据路径（可选）",
+        "description": "留空默认自动扫描 HERMES_HOME、~/.hermes/state.db（含 profiles 子目录）及历史会话目录。",
         "type": "string",
         "default": ""
       },
@@ -119,6 +138,12 @@
       {
         "key": "enablePi",
         "title": "启用 pi",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "enableHermes",
+        "title": "启用 Hermes Agent",
         "type": "boolean",
         "default": true
       }

@@ -1,3 +1,5 @@
+import { isPathInside, normFsPath } from './adapters/common.ts'
+import { normalizeNativeIdVariants, workspaceLookupKeys } from './orca-domain.ts'
 import {
   calcCachePct,
   type AgentSource,
@@ -5,9 +7,201 @@ import {
   type DailyHeatmapCell,
   type HistoryRange,
   type ModelUsageSummary,
+  type ProjectUsageSummary,
   type SessionMetrics,
   type UsageHistoryPayload
 } from './protocol.ts'
+
+export interface KnownProjectInfo {
+  id: string
+  name: string
+  path?: string
+}
+
+export interface KnownWorkspaceInfo {
+  id: string
+  name?: string
+  path?: string
+  projectId?: string | null
+  projectName?: string | null
+}
+
+export interface ProjectCatalog {
+  projects?: KnownProjectInfo[]
+  workspaces?: KnownWorkspaceInfo[]
+  workspaceIdByNativeId?: Map<string, string>
+}
+
+export interface ResolvedProject {
+  projectKey: string
+  projectName: string
+  projectPath?: string
+}
+
+const ORCA_WORKTREE_PATH_RE = /^(.*?)[/\\]orca[/\\]workspaces[/\\]([^/\\]+)(?:[/\\].*)?$/i
+
+function pathBasename(rawPath: string): string {
+  const cleaned = rawPath.replace(/[/\\]+$/, '')
+  if (!cleaned) return rawPath
+  const parts = cleaned.split(/[/\\]/).filter(Boolean)
+  return parts[parts.length - 1] || cleaned
+}
+
+function createProjectResolver(catalog?: ProjectCatalog): (session: SessionMetrics) => ResolvedProject {
+  const projectById = new Map<string, ResolvedProject>()
+  const projectByLowerName = new Map<string, ResolvedProject>()
+  const projectNameCounts = new Map<string, number>()
+  const projectsByPath: Array<{ normPath: string; resolved: ResolvedProject }> = []
+
+  for (const p of catalog?.projects || []) {
+    if (!p?.id || !p?.name) continue
+    const resolved: ResolvedProject = {
+      projectKey: `orca-project:${p.id.toLowerCase()}`,
+      projectName: p.name.trim(),
+      projectPath: p.path || undefined
+    }
+    projectById.set(p.id.toLowerCase(), resolved)
+    const lowName = resolved.projectName.toLowerCase()
+    projectNameCounts.set(lowName, (projectNameCounts.get(lowName) || 0) + 1)
+    projectByLowerName.set(lowName, resolved)
+    if (p.path) {
+      const norm = normFsPath(p.path)
+      if (norm) projectsByPath.push({ normPath: norm, resolved })
+    }
+  }
+  projectsByPath.sort((a, b) => b.normPath.length - a.normPath.length)
+
+  const workspaceByKey = new Map<string, KnownWorkspaceInfo>()
+  const workspacesByPath: Array<{ normPath: string; ws: KnownWorkspaceInfo }> = []
+  for (const ws of catalog?.workspaces || []) {
+    if (!ws?.id) continue
+    for (const k of workspaceLookupKeys(ws.id)) {
+      workspaceByKey.set(k, ws)
+    }
+    if (ws.path) {
+      const norm = normFsPath(ws.path)
+      if (norm) workspacesByPath.push({ normPath: norm, ws })
+    }
+  }
+  workspacesByPath.sort((a, b) => b.normPath.length - a.normPath.length)
+
+  const resolveWorkspace = (ws: KnownWorkspaceInfo): ResolvedProject => {
+    if (ws.projectId) {
+      const known = projectById.get(ws.projectId.toLowerCase())
+      if (known) return known
+    }
+    if (ws.projectName && ws.projectName.trim()) {
+      const trimmed = ws.projectName.trim()
+      const byName =
+        projectNameCounts.get(trimmed.toLowerCase()) === 1
+          ? projectByLowerName.get(trimmed.toLowerCase())
+          : undefined
+      if (byName) return byName
+      return {
+        projectKey: `project-name:${trimmed.toLowerCase()}`,
+        projectName: trimmed,
+        projectPath: ws.path || undefined
+      }
+    }
+    if (ws.path) {
+      const wtMatch = ws.path.match(ORCA_WORKTREE_PATH_RE)
+      if (wtMatch?.[2]) {
+        const name = wtMatch[2].trim()
+        const byName =
+          projectNameCounts.get(name.toLowerCase()) === 1
+            ? projectByLowerName.get(name.toLowerCase())
+            : undefined
+        if (byName) return byName
+        const root = `${wtMatch[1]}/orca/workspaces/${name}`.replace(/\\/g, '/')
+        return {
+          projectKey: `orca-wt:${name.toLowerCase()}`,
+          projectName: name,
+          projectPath: root
+        }
+      }
+      const norm = normFsPath(ws.path)
+      return {
+        projectKey: `path:${norm}`,
+        projectName: ws.name?.trim() || pathBasename(ws.path),
+        projectPath: ws.path
+      }
+    }
+    return {
+      projectKey: `ws:${ws.id.toLowerCase()}`,
+      projectName: ws.name?.trim() || ws.id
+    }
+  }
+
+  return (session: SessionMetrics): ResolvedProject => {
+    // 1. Exact Orca domain session -> workspace -> project mapping
+    if (catalog?.workspaceIdByNativeId && catalog.workspaceIdByNativeId.size > 0) {
+      for (const variant of normalizeNativeIdVariants(session.sessionId)) {
+        const wsId = catalog.workspaceIdByNativeId.get(variant)
+        if (!wsId) continue
+        for (const k of workspaceLookupKeys(wsId)) {
+          const ws = workspaceByKey.get(k)
+          if (ws) return resolveWorkspace(ws)
+        }
+      }
+    }
+
+    // 2. CWD inside a known Orca workspace (most specific path first)
+    if (session.cwd) {
+      for (const entry of workspacesByPath) {
+        if (isPathInside(session.cwd, entry.normPath)) {
+          return resolveWorkspace(entry.ws)
+        }
+      }
+
+      // 3. CWD inside a known Orca project (most specific path first)
+      for (const entry of projectsByPath) {
+        if (isPathInside(session.cwd, entry.normPath)) {
+          return entry.resolved
+        }
+      }
+
+      // 4. Orca worktree path convention (.../orca/workspaces/<project>/<worktree>)
+      const wtMatch = session.cwd.match(ORCA_WORKTREE_PATH_RE)
+      if (wtMatch?.[2]) {
+        const name = wtMatch[2].trim()
+        const byName =
+          projectNameCounts.get(name.toLowerCase()) === 1
+            ? projectByLowerName.get(name.toLowerCase())
+            : undefined
+        if (byName) return byName
+        const root = `${wtMatch[1]}/orca/workspaces/${name}`.replace(/\\/g, '/')
+        return {
+          projectKey: `orca-wt:${name.toLowerCase()}`,
+          projectName: name,
+          projectPath: root
+        }
+      }
+
+      // 5. Generic CWD fallback
+      const norm = normFsPath(session.cwd)
+      if (norm && norm !== '/' && !/^[a-z]:$/.test(norm)) {
+        const base = pathBasename(session.cwd)
+        return {
+          projectKey: `path:${norm}`,
+          projectName: base,
+          projectPath: session.cwd
+        }
+      }
+    }
+
+    return {
+      projectKey: '__unassigned__',
+      projectName: '未归属项目'
+    }
+  }
+}
+
+export function resolveSessionProject(
+  session: SessionMetrics,
+  catalog?: ProjectCatalog
+): ResolvedProject {
+  return createProjectResolver(catalog)(session)
+}
 
 const DAY_MS = 86_400_000
 const HEATMAP_DAYS = 365
@@ -133,10 +327,12 @@ function computeHeatmapLevel(tokens: number, maxTokens: number, p25: number, p50
 export function buildUsageHistory(
   sessions: SessionMetrics[],
   range: HistoryRange = 'all',
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  projectCatalog?: ProjectCatalog
 ): UsageHistoryPayload {
   const cutoff = rangeCutoffMs(range, nowMs)
   const heatmapCutoff = rangeCutoffMs('all', nowMs)
+  const resolveProject = createProjectResolver(projectCatalog)
 
   // Deduplicate sessions by key, keeping the freshest copy
   const uniqueMap = new Map<string, SessionMetrics>()
@@ -215,6 +411,28 @@ export function buildUsageHistory(
     output: number
   }
   const agentAccMap = new Map<AgentSource, AgentAcc>()
+
+  interface ProjectAcc {
+    projectKey: string
+    projectName: string
+    projectPath?: string
+    sources: Set<AgentSource>
+    modelTokens: Map<string, number>
+    sessionKeys: Set<string>
+    turnCount: number
+    input: number
+    cached: number
+    cacheWrite: number
+    output: number
+    reasoning: number
+    ttftSum: number
+    ttftCount: number
+    timedOut: number
+    timedGenMs: number
+    costUsd: number
+    hasCost: boolean
+  }
+  const projectAccMap = new Map<string, ProjectAcc>()
 
   for (const s of uniqueSessions) {
     const sessTs = s.updatedAt || 0
@@ -319,6 +537,63 @@ export function buildUsageHistory(
     aAcc.cached += s.totals.cached
     aAcc.cacheWrite += s.totals.cacheWrite
     aAcc.output += s.totals.output
+
+    const proj = resolveProject(s)
+    let pAcc = projectAccMap.get(proj.projectKey)
+    if (!pAcc) {
+      pAcc = {
+        projectKey: proj.projectKey,
+        projectName: proj.projectName,
+        projectPath: proj.projectPath,
+        sources: new Set(),
+        modelTokens: new Map(),
+        sessionKeys: new Set(),
+        turnCount: 0,
+        input: 0,
+        cached: 0,
+        cacheWrite: 0,
+        output: 0,
+        reasoning: 0,
+        ttftSum: 0,
+        ttftCount: 0,
+        timedOut: 0,
+        timedGenMs: 0,
+        costUsd: 0,
+        hasCost: false
+      }
+      projectAccMap.set(proj.projectKey, pAcc)
+    }
+    if (!pAcc.projectPath && proj.projectPath) pAcc.projectPath = proj.projectPath
+    pAcc.sources.add(s.source)
+    pAcc.sessionKeys.add(s.key)
+    pAcc.turnCount += s.turnCount
+    pAcc.input += s.totals.input
+    pAcc.cached += s.totals.cached
+    pAcc.cacheWrite += s.totals.cacheWrite
+    pAcc.output += s.totals.output
+    pAcc.reasoning += s.totals.reasoning
+    pAcc.modelTokens.set(modelName, (pAcc.modelTokens.get(modelName) || 0) + s.totals.totalTokens)
+    const sessCost = estimateCostUsd(
+      modelName,
+      s.totals.input,
+      s.totals.cached,
+      s.totals.cacheWrite,
+      s.totals.output
+    )
+    if (sessCost != null) {
+      pAcc.costUsd += sessCost
+      pAcc.hasCost = true
+    }
+    for (const t of s.turns) {
+      if (t.ttftMs != null && Number.isFinite(t.ttftMs) && t.ttftMs >= 0) {
+        pAcc.ttftSum += t.ttftMs
+        pAcc.ttftCount += 1
+      }
+      if (t.genMs != null && t.genMs > 0 && t.output > 0) {
+        pAcc.timedOut += t.output
+        pAcc.timedGenMs += t.genMs
+      }
+    }
   }
 
   const totalTokens = inputTokens + cachedTokens + cacheWriteTokens + outputTokens
@@ -405,6 +680,35 @@ export function buildUsageHistory(
     })
     .sort((a, b) => b.totalTokens - a.totalTokens)
 
+  const projects: ProjectUsageSummary[] = [...projectAccMap.values()]
+    .map((p) => {
+      const pTotal = p.input + p.cached + p.cacheWrite + p.output
+      const topModels = [...p.modelTokens.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .map(([name]) => name)
+      return {
+        projectKey: p.projectKey,
+        projectName: p.projectName,
+        projectPath: p.projectPath,
+        sources: [...p.sources],
+        models: topModels,
+        sessionCount: p.sessionKeys.size,
+        turnCount: p.turnCount,
+        input: p.input,
+        cached: p.cached,
+        cacheWrite: p.cacheWrite,
+        output: p.output,
+        reasoning: p.reasoning,
+        totalTokens: pTotal,
+        cachePct: calcCachePct(p.input, p.cached, p.cacheWrite),
+        avgTtftMs: p.ttftCount > 0 ? p.ttftSum / p.ttftCount : null,
+        avgTps: p.timedOut > 0 && p.timedGenMs > 0 ? p.timedOut / (p.timedGenMs / 1000) : null,
+        estimatedCostUsd: p.hasCost ? p.costUsd : null,
+        sharePct: totalTokens > 0 ? Math.round((pTotal / totalTokens) * 1000) / 10 : 0
+      }
+    })
+    .sort((a, b) => b.totalTokens - a.totalTokens)
+
   return {
     generatedAt: nowMs,
     range,
@@ -424,6 +728,7 @@ export function buildUsageHistory(
     estimatedCostUsd: hasAnyPricedCost ? totalCostUsd : null,
     heatmapDays,
     models,
-    agents
+    agents,
+    projects
   }
 }

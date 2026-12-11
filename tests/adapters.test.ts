@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { parseClaudeFile } from '../src/adapters/claude.ts'
 import { parseCodexFile } from '../src/adapters/codex.ts'
 import { parseGeminiFile } from '../src/adapters/gemini.ts'
+import { parseHermesFile, scanHermesDb, scanHermesSessions } from '../src/adapters/hermes.ts'
 import { collectAllSessions } from '../src/adapters/index.ts'
 import { parsePiFile } from '../src/adapters/pi.ts'
 import {
@@ -17,9 +19,12 @@ import {
 import { formatStatusBarText, type PluginConfig, type SessionMetrics } from '../src/protocol.ts'
 import {
   extractFocusedSessionHint,
+  normalizeAgentHint,
   orderSessionsForDisplay,
   pickActiveSession
 } from '../src/selection.ts'
+
+const req = createRequire(import.meta.url)
 
 function withTempDir(fn: (dir: string) => void): void {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-turn-metrics-test-'))
@@ -216,21 +221,208 @@ test('collectAllSessions handles empty or real home directory without throwing',
   withTempDir((emptyHome) => {
     const cfg: PluginConfig = {
       tokenScope: 'session',
+      panelTheme: 'auto',
       showAgentPrefix: false,
       pollIntervalSec: 3,
       opencodeDbPath: '',
       piSessionsPath: '',
+      hermesStatePath: '',
       enabledSources: {
         antigravity: true,
         claude: true,
         codex: true,
         opencode: true,
         gemini: true,
-        pi: true
+        pi: true,
+        hermes: true
       }
     }
     const sessions = collectAllSessions(cfg, emptyHome, 3)
     assert.ok(Array.isArray(sessions))
+  })
+})
+
+test('parses Hermes Agent state.db (session totals, per-message usage, profiles) and JSONL files', () => {
+  withTempDir((home) => {
+    const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string) => any }
+    const hermesRoot = path.join(home, '.hermes')
+    const profileRoot = path.join(hermesRoot, 'profiles', 'worker-a')
+    const legacyDir = path.join(hermesRoot, 'sessions')
+    fs.mkdirSync(profileRoot, { recursive: true })
+    fs.mkdirSync(legacyDir, { recursive: true })
+
+    // 1. Primary state.db with CanonicalUsage session-level totals + messages table
+    const mainDbPath = path.join(hermesRoot, 'state.db')
+    const db = new DatabaseSync(mainDbPath)
+    const nowSec = Math.floor(Date.now() / 1000)
+    db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        source TEXT NOT NULL,
+        title TEXT,
+        model TEXT,
+        cwd TEXT,
+        started_at REAL NOT NULL,
+        ended_at REAL,
+        message_count INTEGER DEFAULT 0,
+        input_tokens INTEGER DEFAULT 0,
+        output_tokens INTEGER DEFAULT 0,
+        cache_read_tokens INTEGER DEFAULT 0,
+        cache_write_tokens INTEGER DEFAULT 0,
+        reasoning_tokens INTEGER DEFAULT 0
+      );
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT,
+        timestamp REAL NOT NULL,
+        token_count INTEGER,
+        usage TEXT,
+        ttft_ms REAL,
+        duration_ms REAL
+      );
+    `)
+    db.prepare(
+      `INSERT INTO sessions (id, source, title, model, cwd, started_at, ended_at, message_count, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      'hermes-sess-1',
+      'cli',
+      'Audit billing pipeline',
+      'anthropic/claude-sonnet-4-5',
+      'E:/projects/billing',
+      nowSec - 30,
+      nowSec - 10,
+      2,
+      2000,
+      400,
+      8000,
+      0,
+      100
+    )
+    db.prepare(
+      `INSERT INTO messages (session_id, role, content, timestamp, token_count, usage, ttft_ms, duration_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run('hermes-sess-1', 'user', 'Audit billing pipeline', nowSec - 20, null, null, null, null)
+    db.prepare(
+      `INSERT INTO messages (session_id, role, content, timestamp, token_count, usage, ttft_ms, duration_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run('hermes-sess-1', 'assistant', 'Done auditing.', nowSec - 16, 400, null, 1000, 3000)
+
+    // 2. Session with per-message usage JSON
+    db.prepare(
+      `INSERT INTO sessions (id, source, title, model, cwd, started_at, ended_at, message_count, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      'hermes-sess-2',
+      'tui',
+      '',
+      'openai/gpt-5',
+      'E:/projects/billing',
+      nowSec - 60,
+      nowSec - 40,
+      4,
+      1500,
+      300,
+      4500,
+      0,
+      50
+    )
+    db.prepare(
+      `INSERT INTO messages (session_id, role, content, timestamp, usage, ttft_ms, duration_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run('hermes-sess-2', 'user', 'Fix flaky test', nowSec - 55, null, null, null)
+    db.prepare(
+      `INSERT INTO messages (session_id, role, content, timestamp, usage, ttft_ms, duration_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      'hermes-sess-2',
+      'assistant',
+      'Patched.',
+      nowSec - 50,
+      JSON.stringify({ input_tokens: 1500, cache_read_tokens: 4500, output_tokens: 300, reasoning_tokens: 50 }),
+      500,
+      2500
+    )
+    db.close()
+
+    // 3. Profile state.db with minimal schema (no cwd, no cache_write_tokens, no messages table)
+    const profileDbPath = path.join(profileRoot, 'state.db')
+    const pdb = new DatabaseSync(profileDbPath)
+    pdb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        model TEXT,
+        started_at REAL NOT NULL,
+        ended_at REAL,
+        message_count INTEGER DEFAULT 0,
+        input_tokens INTEGER DEFAULT 0,
+        output_tokens INTEGER DEFAULT 0,
+        cache_read_tokens INTEGER DEFAULT 0
+      );
+    `)
+    pdb.prepare(
+      `INSERT INTO sessions (id, model, started_at, ended_at, message_count, input_tokens, output_tokens, cache_read_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run('hermes-prof-1', 'deepseek-r1', nowSec - 100, nowSec - 90, 4, 1000, 250, 3000)
+    pdb.close()
+
+    // 4. Legacy JSONL file
+    const legacyFile = path.join(legacyDir, 'hermes-legacy-1.jsonl')
+    fs.writeFileSync(
+      legacyFile,
+      [
+        JSON.stringify({ type: 'session_meta', session_id: 'hermes-legacy-1', cwd: 'E:/projects/legacy', model: 'gpt-4o' }),
+        JSON.stringify({ role: 'user', content: 'Summarize logs', timestamp: new Date((nowSec - 200) * 1000).toISOString() }),
+        JSON.stringify({
+          role: 'assistant',
+          content: 'Summary ready',
+          timestamp: new Date((nowSec - 196) * 1000).toISOString(),
+          usage: { prompt_tokens: 4000, prompt_tokens_details: { cached_tokens: 3000 }, completion_tokens: 200 }
+        })
+      ].join('\n'),
+      'utf8'
+    )
+
+    const dbSessions = scanHermesDb(mainDbPath, 10)
+    assert.equal(dbSessions.length, 2)
+    const s1 = dbSessions.find((s) => s.sessionId === 'hermes-sess-1')!
+    assert.ok(s1)
+    assert.equal(s1.source, 'hermes')
+    assert.equal(s1.model, 'claude-sonnet-4-5')
+    assert.equal(s1.cwd, 'E:/projects/billing')
+    assert.equal(s1.turnCount, 1)
+    assert.equal(s1.totals.input, 2000)
+    assert.equal(s1.totals.cached, 8000)
+    assert.equal(s1.totals.output, 400)
+    assert.equal(s1.totals.totalTokens, 10400)
+    assert.equal(s1.totals.cachePct, 80)
+    assert.equal(s1.latestTurn?.ttftMs, 1000)
+    // effectiveGenMs = durMs(3000) - ttftMs(1000) = 2000ms => 400 / 2s = 200 tok/s
+    assert.equal(Math.round(s1.latestTurn?.tps || 0), 200)
+    assert.match(formatStatusBarText(s1, 'session', true), /^\[HRM\] 10\.4k tokens • 80% 缓存/)
+
+    const s2 = dbSessions.find((s) => s.sessionId === 'hermes-sess-2')!
+    assert.ok(s2)
+    assert.equal(s2.title, 'Fix flaky test')
+    assert.equal(s2.totals.cachePct, 75)
+    assert.equal(s2.latestTurn?.ttftMs, 500)
+    assert.equal(Math.round(s2.latestTurn?.tps || 0), 150)
+
+    const legacy = parseHermesFile(legacyFile, Date.now())
+    assert.ok(legacy)
+    assert.equal(legacy.totals.input, 1000)
+    assert.equal(legacy.totals.cached, 3000)
+    assert.equal(legacy.totals.output, 200)
+    assert.equal(legacy.totals.cachePct, 75)
+
+    // Full scan discovers main db, profile db, and legacy JSONL
+    const all = scanHermesSessions(home, undefined, 20)
+    assert.equal(all.length, 4)
+    assert.ok(all.some((s) => s.sessionId === 'hermes-prof-1' && s.totals.cachePct === 75))
+    assert.equal(normalizeAgentHint('hermes'), 'hermes')
+    assert.equal(normalizeAgentHint('hermes-agent'), 'hermes')
   })
 })
 
