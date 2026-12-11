@@ -203,6 +203,7 @@ test('createPopoverController enforces Host/Origin, header-only RPC auth, malfor
   const ctrl = createPopoverController({
     panelDir,
     getTheme: () => ({ panelTheme: 'light', hostTheme: 'light' }),
+    getLocale: () => ({ language: 'en', hostLocale: 'en-US' }),
     rpc: async (name, input) => ({ echo: name, input }),
     launcher: ({ url }) => {
       launchedUrl = url
@@ -221,6 +222,8 @@ test('createPopoverController enforces Host/Origin, header-only RPC auth, malfor
     assert.equal(u.searchParams.get('mode'), 'popover')
     assert.equal(u.searchParams.get('theme'), 'light')
     assert.equal(u.searchParams.get('hostTheme'), 'light')
+    assert.equal(u.searchParams.get('lang'), 'en')
+    assert.equal(u.searchParams.get('hostLocale'), 'en-US')
 
     // 1. DNS rebinding protection: bad Host header rejected with 403
     const badHost = await rawHttpRequest({
@@ -292,10 +295,16 @@ test('createPopoverController enforces Host/Origin, header-only RPC auth, malfor
     assert.equal(okRoot.headers.get('x-content-type-options'), 'nosniff')
     const html = await okRoot.text()
     assert.match(html, /heatmapGrid/)
+    assert.match(html, /langBtn/)
     assert.match(html, /themeBtn/)
     assert.match(html, /histProjectsPane/)
     assert.match(html, /popoverModeBtn/)
     assert.match(html, /closePopoverBtn/)
+
+    const okI18n = await fetch(`${u.origin}/i18n.js`)
+    assert.equal(okI18n.status, 200)
+    const i18nJs = await okI18n.text()
+    assert.match(i18nJs, /TurnMetricsI18n/)
 
     const okCss = await fetch(`${u.origin}/style.css`)
     assert.equal(okCss.status, 200)
@@ -339,6 +348,12 @@ test('createPopoverController enforces Host/Origin, header-only RPC auth, malfor
     const themeFrame = dec.decode(themeChunk.value)
     assert.match(themeFrame, /event: theme\.host/)
     assert.match(themeFrame, /"colorScheme":"light"/)
+
+    ctrl.broadcast('locale.host', { locale: 'en-US' })
+    const localeChunk = await reader.read()
+    const localeFrame = dec.decode(localeChunk.value)
+    assert.match(localeFrame, /event: locale\.host/)
+    assert.match(localeFrame, /"locale":"en-US"/)
 
     // Aborting SSE client immediately clears open state even within 1.8s of open()
     ac.abort()

@@ -11,6 +11,10 @@ export type TokenScope = 'session' | 'turn' | 'context'
 
 export type PanelTheme = 'auto' | 'light' | 'dark'
 
+export type LanguagePreference = 'auto' | 'zh' | 'en'
+
+export type ResolvedLanguage = 'zh' | 'en'
+
 export type HistoryRange = 'all' | '90d' | '30d' | '7d'
 
 export type ClickOpenMode = 'sidebar' | 'popover'
@@ -107,6 +111,7 @@ export interface PluginConfig {
   popoverAutoClose: boolean
   tokenScope: TokenScope
   panelTheme: PanelTheme
+  language: LanguagePreference
   showAgentPrefix: boolean
   pollIntervalSec: number
   opencodeDbPath: string
@@ -124,6 +129,7 @@ export interface MetricsStatePayload {
     branch?: string
   } | null
   config: PluginConfig
+  resolvedLanguage: ResolvedLanguage
   selectedKey: string | null
   pinnedKey: string | null
   followMode: FollowMode
@@ -264,16 +270,22 @@ export function pickScopeNumbers(
 export function formatStatusBarText(
   session: SessionMetrics | null,
   scope: TokenScope,
-  showAgentPrefix: boolean
+  showAgentPrefix: boolean,
+  lang: ResolvedLanguage = 'zh'
 ): string {
   if (!session) {
-    return '0 tokens • 0% 缓存 │ 0 回合 │ TTFT -- │ -- tok/s'
+    return lang === 'en'
+      ? '0 tokens • 0% cache │ 0 turns │ TTFT -- │ -- tok/s'
+      : '0 tokens • 0% 缓存 │ 0 回合 │ TTFT -- │ -- tok/s'
   }
   const { tokens, cachePct } = pickScopeNumbers(session, scope)
   const latest = session.latestTurn
   const ttftStr = fmtTtft(latest?.ttftMs ?? session.avgTtftMs)
   const tpsStr = fmtTps(latest?.tps ?? session.avgTps, Boolean(latest?.live))
-  const core = `${fmtTokens(tokens)} tokens • ${cachePct}% 缓存 │ ${session.turnCount} 回合 │ ${ttftStr} │ ${tpsStr}`
+  const core =
+    lang === 'en'
+      ? `${fmtTokens(tokens)} tokens • ${cachePct}% cache │ ${session.turnCount} ${session.turnCount === 1 ? 'turn' : 'turns'} │ ${ttftStr} │ ${tpsStr}`
+      : `${fmtTokens(tokens)} tokens • ${cachePct}% 缓存 │ ${session.turnCount} 回合 │ ${ttftStr} │ ${tpsStr}`
   if (!showAgentPrefix) return core
   return `[${SOURCE_LABELS[session.source].tag}] ${core}`
 }

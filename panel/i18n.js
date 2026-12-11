@@ -1,0 +1,450 @@
+;(function (root) {
+  function normalizeLanguage(v) {
+    return v === 'zh' || v === 'en' || v === 'auto' ? v : 'auto'
+  }
+
+  function detectLanguageFromLocale(locale) {
+    const raw = typeof locale === 'string' ? locale.trim().toLowerCase() : ''
+    if (!raw) return 'en'
+    if (raw === 'zh' || raw.startsWith('zh-') || raw.startsWith('zh_')) {
+      return 'zh'
+    }
+    return 'en'
+  }
+
+  function resolveLanguage(pref, hostLocale, fallbackLocale) {
+    if (pref === 'zh') return 'zh'
+    if (pref === 'en') return 'en'
+    const host = typeof hostLocale === 'string' ? hostLocale.trim() : ''
+    if (host) return detectLanguageFromLocale(host)
+    const fb = typeof fallbackLocale === 'string' ? fallbackLocale.trim() : ''
+    if (fb) return detectLanguageFromLocale(fb)
+    return 'en'
+  }
+
+  function nextLanguagePreference(currentPref, hostLang) {
+    if (currentPref === 'auto') return hostLang === 'zh' ? 'en' : 'zh'
+    if (currentPref === 'en') return hostLang === 'zh' ? 'zh' : 'auto'
+    return hostLang === 'zh' ? 'auto' : 'en'
+  }
+
+  function plural(n, singular, pluralForm) {
+    return n === 1 ? singular : pluralForm
+  }
+
+  const DICT = {
+    zh: {
+      htmlLang: 'zh-CN',
+      appTitle: '对话速率与用量',
+      popoverHistoryTitle: '用量历史',
+      popoverHistorySubtitle: '365 天活动、项目与模型用量',
+      popoverLiveTitle: '对话速率与用量',
+      popoverLiveSubtitle: '当前会话实时指标与近期回合',
+      liveBadge: '生成中',
+      followMode: {
+        pinned: '已固定会话',
+        'focused-session': '独立会话计数',
+        'workspace-active': '当前会话运行中',
+        'workspace-recent': '当前会话',
+        'workspace-empty': '新会话（0 回合）',
+        'global-fallback': '全局最近'
+      },
+      followBtn: '跟随工作区',
+      followBtnTitle: '自动跟随当前工作区',
+      themeLabels: {
+        auto: '自动',
+        light: '浅色',
+        dark: '深色'
+      },
+      themeTitles: {
+        auto: '当前主题：自动跟随 Orca（点击切换浅色）',
+        light: '当前主题：浅色模式（点击切换深色）',
+        dark: '当前主题：深色模式（点击恢复自动跟随）'
+      },
+      langAutoLabel: '自动',
+      langZhLabel: '中文',
+      langEnLabel: 'EN',
+      popoverModeOn: '底栏浮窗: 开',
+      popoverModeOff: '底栏浮窗: 关',
+      popoverModeTitle: '点击底栏时默认使用状态栏上方浮窗（可选开关）',
+      launchPopover: '弹出浮窗',
+      launchPopoverTitle: '立即在状态栏上方弹出悬浮窗',
+      noBrowserBtn: '未检测到浏览器',
+      noBrowserTitle: '未检测到 Chrome / Edge，已保留官方侧边栏视图',
+      pinPopover: '固定',
+      pinPopoverTitle: '固定浮窗（点击外部不自动关闭）',
+      pinnedPopover: '已固定',
+      pinnedPopoverTitle: '取消固定（点击外部自动关闭）',
+      refreshBtn: '刷新',
+      refreshBtnTitle: '立即刷新',
+      closeBtnTitle: '关闭 (Esc)',
+      closeBtnAria: '关闭',
+      heroBarTitle: '点击切换「当前会话 / 用量历史」',
+      heroBarAria: '实时状态栏预览',
+      mainTabsAria: '主视图切换',
+      tabHistory: '用量历史 · 365天',
+      tabLive: '当前会话',
+      subOverview: '概览',
+      subProjects: '项目',
+      subModels: '模型',
+      historyLoading: '统计中…',
+      rangeAll: '全部',
+      range90d: '90天',
+      range30d: '30天',
+      range7d: '7天',
+      kpiSessions: '会话',
+      kpiTurns: '消息',
+      kpiTotalTokens: '总 Token',
+      kpiActiveDays: '活跃天数',
+      kpiCurrentStreak: '当前连续',
+      kpiLongestStreak: '最长连续',
+      kpiCost: '估算费用',
+      kpiCacheSaved: '缓存命中节省',
+      kpiOutput: '输出 Token',
+      kpiCachePct: '缓存',
+      heatmapMonths: ['1月', '2月', '3月', '4月', '5月', '6月', '7月', '8月', '9月', '10月', '11月', '12月'],
+      heatmapWeekdays: ['', '一', '', '三', '', '五', ''],
+      heatmapLess: '少',
+      heatmapMore: '多',
+      heatmapTipDefault: '悬停或点击任意日期查看当日明细',
+      emptyProjects: '当前时间范围内暂无项目用量',
+      emptyModels: '当前时间范围内暂无模型用量',
+      unassignedProject: '未归属项目',
+      unknownModel: '未知模型',
+      defaultModel: '默认模型',
+      untitledSession: '未命名会话',
+      userMessage: '用户消息',
+      untitledWorkspace: '未命名',
+      cardTotal: '总计',
+      cardOutput: '输出',
+      cardCache: '缓存',
+      cardCost: '费用',
+      cardTopModel: '主力',
+      scopeSession: '会话累计',
+      scopeTurn: '最近回合',
+      scopeContext: '当前上下文',
+      prefixLabel: '状态栏加 Agent 前缀',
+      waitingSession: '等待会话数据…',
+      noRecentSession: '暂未检测到近期会话',
+      statInput: '输入 / 未命中',
+      statCached: '缓存命中',
+      statOutput: '输出（含思考）',
+      statAvg: '会话均值',
+      turnBreakdownTitle: '回合明细',
+      emptyTurns: '暂无回合记录',
+      recentSessionsTitle: '全部 Agent 近期会话',
+      emptySessions: '暂无可用会话',
+      workspaceTag: '当前工作区',
+      runningLabel: '运行中'
+    },
+    en: {
+      htmlLang: 'en',
+      appTitle: 'Turn Metrics',
+      popoverHistoryTitle: 'Usage History',
+      popoverHistorySubtitle: '365-day activity, projects & models',
+      popoverLiveTitle: 'Turn Metrics',
+      popoverLiveSubtitle: 'Live session metrics & recent turns',
+      liveBadge: 'Live',
+      followMode: {
+        pinned: 'Pinned',
+        'focused-session': 'Active tab',
+        'workspace-active': 'Running',
+        'workspace-recent': 'Workspace',
+        'workspace-empty': 'New (0 turns)',
+        'global-fallback': 'Recent'
+      },
+      followBtn: 'Follow',
+      followBtnTitle: 'Auto-follow active workspace',
+      themeLabels: {
+        auto: 'Auto',
+        light: 'Light',
+        dark: 'Dark'
+      },
+      themeTitles: {
+        auto: 'Theme: Auto (follow Orca) — click for Light',
+        light: 'Theme: Light — click for Dark',
+        dark: 'Theme: Dark — click for Auto'
+      },
+      langAutoLabel: 'Auto',
+      langZhLabel: 'ZH',
+      langEnLabel: 'EN',
+      popoverModeOn: 'Popover: On',
+      popoverModeOff: 'Popover: Off',
+      popoverModeTitle: 'Open floating popover above status bar on click',
+      launchPopover: 'Popover',
+      launchPopoverTitle: 'Open floating popover above status bar',
+      noBrowserBtn: 'No browser',
+      noBrowserTitle: 'Chrome / Edge not found; staying in sidebar',
+      pinPopover: 'Pin',
+      pinPopoverTitle: 'Pin popover (stay open on blur)',
+      pinnedPopover: 'Pinned',
+      pinnedPopoverTitle: 'Unpin popover (close on blur)',
+      refreshBtn: 'Refresh',
+      refreshBtnTitle: 'Refresh now',
+      closeBtnTitle: 'Close (Esc)',
+      closeBtnAria: 'Close',
+      heroBarTitle: 'Click to switch Live Session / Usage History',
+      heroBarAria: 'Live status bar preview',
+      mainTabsAria: 'Main views',
+      tabHistory: 'Usage History · 365d',
+      tabLive: 'Live Session',
+      subOverview: 'Overview',
+      subProjects: 'Projects',
+      subModels: 'Models',
+      historyLoading: 'Loading…',
+      rangeAll: 'All',
+      range90d: '90d',
+      range30d: '30d',
+      range7d: '7d',
+      kpiSessions: 'Sessions',
+      kpiTurns: 'Turns',
+      kpiTotalTokens: 'Total Tokens',
+      kpiActiveDays: 'Active Days',
+      kpiCurrentStreak: 'Current Streak',
+      kpiLongestStreak: 'Longest Streak',
+      kpiCost: 'Est. Cost',
+      kpiCacheSaved: 'Cache Saved',
+      kpiOutput: 'Output Tokens',
+      kpiCachePct: 'Cache Hit',
+      heatmapMonths: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+      heatmapWeekdays: ['', 'Mon', '', 'Wed', '', 'Fri', ''],
+      heatmapLess: 'Less',
+      heatmapMore: 'More',
+      heatmapTipDefault: 'Hover or click any day for details',
+      emptyProjects: 'No project usage in this range',
+      emptyModels: 'No model usage in this range',
+      unassignedProject: 'Unassigned',
+      unknownModel: 'Unknown model',
+      defaultModel: 'Default model',
+      untitledSession: 'Untitled Session',
+      userMessage: 'User message',
+      untitledWorkspace: 'Untitled',
+      cardTotal: 'Total',
+      cardOutput: 'Output',
+      cardCache: 'Cache',
+      cardCost: 'Cost',
+      cardTopModel: 'Top',
+      scopeSession: 'Session',
+      scopeTurn: 'Last Turn',
+      scopeContext: 'Context',
+      prefixLabel: 'Agent prefix in status bar',
+      waitingSession: 'Waiting for session data…',
+      noRecentSession: 'No recent session detected',
+      statInput: 'Input (uncached)',
+      statCached: 'Cache Hit',
+      statOutput: 'Output (incl. thinking)',
+      statAvg: 'Session Avg',
+      turnBreakdownTitle: 'Turn Breakdown',
+      emptyTurns: 'No turns recorded',
+      recentSessionsTitle: 'Recent Sessions (All Agents)',
+      emptySessions: 'No sessions available',
+      workspaceTag: 'Workspace',
+      runningLabel: 'Running'
+    }
+  }
+
+  function dict(lang) {
+    return lang === 'en' ? DICT.en : DICT.zh
+  }
+
+  function formatRelativeTime(ts, lang, nowMs) {
+    if (!ts || !Number.isFinite(ts)) return '--'
+    const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now()
+    const diff = Math.max(0, now - ts)
+    if (lang === 'en') {
+      if (diff < 10_000) return 'just now'
+      if (diff < 60_000) return `${Math.floor(diff / 1000)}s ago`
+      if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`
+      if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`
+      return `${Math.floor(diff / 86_400_000)}d ago`
+    }
+    if (diff < 10_000) return '刚刚'
+    if (diff < 60_000) return `${Math.floor(diff / 1000)}秒前`
+    if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}分钟前`
+    if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}小时前`
+    return `${Math.floor(diff / 86_400_000)}天前`
+  }
+
+  function formatCacheShort(pct, lang) {
+    return lang === 'en' ? `${pct}% cache` : `${pct}% 缓存`
+  }
+
+  function formatTurnsShort(count, lang) {
+    const n = count || 0
+    return lang === 'en' ? `${n} ${plural(n, 'turn', 'turns')}` : `${n} 回合`
+  }
+
+  function formatSessionsTurns(sessions, turns, lang) {
+    const s = sessions || 0
+    const t = turns || 0
+    if (lang === 'en') {
+      return `${s} ${plural(s, 'session', 'sessions')} · ${t} ${plural(t, 'turn', 'turns')}`
+    }
+    return `${s} 会话 · ${t} 回合`
+  }
+
+  function formatStreakDays(days, lang) {
+    const d = days || 0
+    return lang === 'en' ? `${d}d` : `${d}天`
+  }
+
+  function formatHeatmapSummary(range, tokensStr, activeDays, lang) {
+    const d = activeDays || 0
+    if (lang === 'en') {
+      const rangePhrase =
+        range === '7d'
+          ? 'in the last 7 days'
+          : range === '30d'
+            ? 'in the last 30 days'
+            : range === '90d'
+              ? 'in the last 90 days'
+              : 'in the last 365 days'
+      return `${tokensStr} tokens used ${rangePhrase}, active ${d} ${plural(d, 'day', 'days')}.`
+    }
+    const rangeLabel =
+      range === '7d'
+        ? '近 7 天'
+        : range === '30d'
+          ? '近 30 天'
+          : range === '90d'
+            ? '近 90 天'
+            : '最近'
+    return `${rangeLabel}共使用 ${tokensStr} Token，活跃 ${d} 天。`
+  }
+
+  function formatHeatmapDayTip(day, tokensStr, lang) {
+    if (day.totalTokens > 0) {
+      if (lang === 'en') {
+        return `${day.date} · ${tokensStr} tokens · ${day.sessions} ${plural(day.sessions, 'session', 'sessions')} · ${day.turns} ${plural(day.turns, 'turn', 'turns')}`
+      }
+      return `${day.date} · ${tokensStr} tokens · ${day.sessions} 会话 · ${day.turns} 回合`
+    }
+    return lang === 'en' ? `${day.date} · No activity` : `${day.date} · 无活动记录`
+  }
+
+  function formatHeatmapDayTitle(day, tokensStr, lang) {
+    if (day.totalTokens > 0) {
+      if (lang === 'en') {
+        return `${day.date}: ${tokensStr} tokens (${day.sessions} ${plural(day.sessions, 'session', 'sessions')} / ${day.turns} ${plural(day.turns, 'turn', 'turns')})`
+      }
+      return `${day.date}: ${tokensStr} tokens (${day.sessions} 会话 / ${day.turns} 回合)`
+    }
+    return `${day.date}: 0 tokens`
+  }
+
+  function formatOtherBucket(count, lang) {
+    return lang === 'en' ? `Other (${count})` : `其他 (${count})`
+  }
+
+  function formatTurnSummary(shown, total, lang) {
+    return lang === 'en' ? `Last ${shown} of ${total}` : `最近 ${shown} / 共 ${total} 轮`
+  }
+
+  function formatSessionCount(count, lang) {
+    const n = count || 0
+    return lang === 'en' ? `${n} ${plural(n, 'session', 'sessions')}` : `${n} 个`
+  }
+
+  function formatEmptyWorkspaceTitle(name, lang) {
+    const d = dict(lang)
+    const wsName = name || d.untitledWorkspace
+    return lang === 'en'
+      ? `No turns recorded yet (${wsName})`
+      : `当前会话（${wsName}）暂无已记录回合`
+  }
+
+  function formatSessionMeta(tokensStr, cachePct, turns, tpsStr, lang) {
+    if (lang === 'en') {
+      return `${tokensStr} tok • ${cachePct}% cache │ ${turns} ${plural(turns, 'turn', 'turns')} │ ${tpsStr}`
+    }
+    return `${tokensStr} tok • ${cachePct}% 缓存 │ ${turns} 回合 │ ${tpsStr}`
+  }
+
+  function formatLangButton(pref, resolvedLang, hostLang) {
+    const d = dict(resolvedLang)
+    const nextPref = nextLanguagePreference(pref, hostLang)
+    let label = d.langAutoLabel
+    if (pref === 'zh') label = d.langZhLabel
+    else if (pref === 'en') label = d.langEnLabel
+
+    let title
+    if (resolvedLang === 'en') {
+      const curDesc =
+        pref === 'auto'
+          ? 'Auto (English)'
+          : pref === 'en'
+            ? 'English'
+            : 'Chinese'
+      const nextDesc =
+        nextPref === 'auto'
+          ? 'Auto'
+          : nextPref === 'en'
+            ? 'English'
+            : 'Chinese'
+      title = `Language: ${curDesc} — click to switch to ${nextDesc}`
+    } else {
+      const curDesc =
+        pref === 'auto'
+          ? '自动跟随（中文）'
+          : pref === 'zh'
+            ? '简体中文'
+            : '英文'
+      const nextDesc =
+        nextPref === 'auto'
+          ? '自动跟随'
+          : nextPref === 'zh'
+            ? '简体中文'
+            : '英文'
+      title = `当前语言：${curDesc}（点击切换为${nextDesc}）`
+    }
+    return { label, title }
+  }
+
+  function translateProjectName(projectKey, projectName, lang) {
+    if (projectKey === '__unassigned__' || projectName === '未归属项目') {
+      return dict(lang).unassignedProject
+    }
+    return projectName
+  }
+
+  function translateModelName(modelName, lang) {
+    if (!modelName || modelName === '未知模型' || modelName === '__unknown__') {
+      return dict(lang).unknownModel
+    }
+    return modelName
+  }
+
+  function translateSessionTitle(title, sessionId, lang) {
+    const d = dict(lang)
+    if (!title) return sessionId || d.untitledSession
+    if (title === '未命名会话') return d.untitledSession
+    if (title === '用户消息') return d.userMessage
+    return title
+  }
+
+  root.TurnMetricsI18n = {
+    DICT,
+    normalizeLanguage,
+    detectLanguageFromLocale,
+    resolveLanguage,
+    nextLanguagePreference,
+    dict,
+    formatRelativeTime,
+    formatCacheShort,
+    formatTurnsShort,
+    formatSessionsTurns,
+    formatStreakDays,
+    formatHeatmapSummary,
+    formatHeatmapDayTip,
+    formatHeatmapDayTitle,
+    formatOtherBucket,
+    formatTurnSummary,
+    formatSessionCount,
+    formatEmptyWorkspaceTitle,
+    formatSessionMeta,
+    formatLangButton,
+    translateProjectName,
+    translateModelName,
+    translateSessionTitle
+  }
+})(typeof globalThis !== 'undefined' ? globalThis : window)

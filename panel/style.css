@@ -80,6 +80,13 @@
   --popover-scroll-track: rgba(10, 16, 30, 0.65);
   --popover-scroll-thumb: rgba(139, 155, 180, 0.45);
   --popover-scroll-thumb-hover: rgba(139, 155, 180, 0.7);
+  --hm-wd-width: 15px;
+  --hm-months-pad: 20px;
+}
+
+html[data-lang="en"] {
+  --hm-wd-width: 24px;
+  --hm-months-pad: 29px;
 }
 
 /* Light host surfaces when following Orca's light theme (auto mode) */
@@ -353,11 +360,13 @@ body {
   border-color: var(--close-hover-border);
 }
 
-.theme-btn {
+.theme-btn,
+.lang-btn {
   white-space: nowrap;
 }
 
-.theme-icon {
+.theme-icon,
+.lang-icon {
   display: inline-flex;
   align-items: center;
   color: var(--muted);
@@ -763,7 +772,7 @@ body {
   grid-auto-flow: column;
   grid-auto-columns: 11px;
   gap: 3px;
-  padding-left: 20px;
+  padding-left: var(--hm-months-pad);
   margin-bottom: 4px;
   font-size: 9.5px;
   color: var(--muted);
@@ -784,7 +793,7 @@ body {
   display: grid;
   grid-template-rows: repeat(7, 11px);
   gap: 3px;
-  width: 15px;
+  width: var(--hm-wd-width);
   flex-shrink: 0;
   font-size: 9.5px;
   line-height: 11px;

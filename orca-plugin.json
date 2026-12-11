@@ -1,13 +1,13 @@
 {
   "manifestVersion": 2,
   "id": "turn-metrics",
-  "name": "对话速率与用量",
-  "version": "1.3.0",
+  "name": "Turn Metrics · 对话速率与用量",
+  "version": "1.4.0",
   "execution": "trusted-worker",
-  "description": "在底部状态栏实时显示当前对话的 Token 用量、缓存命中率、回合数、TTFT 首字延迟与生成速率（tok/s），点击可一键展开/收起详细面板（默认官方右侧边栏，可选开启底部上方独立悬浮窗，内置 365 天用量历史热力图、项目聚合与模型分布，全面支持浅色/深色/自动主题）；支持 Antigravity、Claude Code、Codex、OpenCode、Gemini CLI、pi 与 Hermes Agent。",
+  "description": "Live status bar & companion panel for per-session tokens, cache hit rate, turns, TTFT & tok/s, with a 365-day heatmap, project & model analytics, optional floating popover, Light/Dark/Auto themes & EN/中文 UI across 7 agents (Antigravity, Claude Code, Codex, OpenCode, Gemini CLI, pi, Hermes). 底部状态栏与详情面板实时展示 Token、缓存命中率、回合数、TTFT 与 tok/s，内置 365 天热力图、项目/模型聚合、浅色/深色主题与中英双语。",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "对话速率与用量插件在 Orca 底部状态栏与右侧详情面板的实时展示效果，包含 Token 用量、缓存命中率、TTFT、tok/s 以及 365 天活动热力图与模型统计。"
+    "alt": "Turn Metrics preview: live status bar (tokens, cache %, turns, TTFT, tok/s) and panel with 365-day heatmap, project & model analytics. 对话速率与用量插件预览。"
   },
   "license": "MIT",
   "repository": "https://github.com/lciop123/orca-turn-metrics",
@@ -20,17 +20,17 @@
     "statusBarItems": [
       {
         "id": "metrics",
-        "text": "0 tokens • 0% 缓存 │ 0 回合 │ TTFT -- │ -- tok/s",
+        "text": "0 tokens • 0% cache │ 0 turns │ TTFT -- │ -- tok/s",
         "icon": "bar-chart-3",
         "tone": "neutral",
-        "tooltip": "对话实时速率与用量（点击查看详情）",
+        "tooltip": "Turn Metrics — Live token usage & speed (click for details)",
         "command": "turn-metrics.openPanel"
       }
     ],
     "panels": [
       {
         "id": "turn-metrics",
-        "title": "对话速率与用量",
+        "title": "Turn Metrics",
         "icon": "bar-chart-3",
         "entry": "panel/index.html"
       }
@@ -38,63 +38,34 @@
     "commands": [
       {
         "id": "turn-metrics.openPanel",
-        "title": "打开对话速率与用量面板"
+        "title": "Turn Metrics: Open Panel / 打开对话速率与用量面板"
       },
       {
         "id": "turn-metrics.togglePopover",
-        "title": "打开/关闭底部上方悬浮详情窗"
+        "title": "Turn Metrics: Toggle Floating Popover / 打开或关闭悬浮详情窗"
       },
       {
         "id": "turn-metrics.refresh",
-        "title": "立即刷新对话速率与用量"
+        "title": "Turn Metrics: Refresh Now / 立即刷新对话速率与用量"
       }
     ],
     "settings": [
       {
-        "key": "clickOpenMode",
-        "title": "点击底部状态栏展开方式",
-        "description": "sidebar：在 Orca 官方右侧边栏展开/收起（默认、跨平台标准模式）；popover：在底部状态栏上方弹出独立置顶悬浮窗（可选实验模式，需本机已安装 Edge 或 Chrome）。",
+        "key": "language",
+        "title": "Language / 界面语言",
+        "description": "UI and status bar language: auto (follow Orca/OS locale), en (English), or zh (简体中文). / 界面与状态栏语言：自动跟随 Orca/系统语言、英文或简体中文。",
         "type": "string",
         "enum": [
-          "sidebar",
-          "popover"
+          "auto",
+          "zh",
+          "en"
         ],
-        "default": "sidebar"
-      },
-      {
-        "key": "defaultPanelTab",
-        "title": "展开后默认显示的视图",
-        "description": "history：默认打开「用量历史 · 365天」概览与热力图；live：默认打开「当前会话」实时回合明细。",
-        "type": "string",
-        "enum": [
-          "history",
-          "live"
-        ],
-        "default": "history"
-      },
-      {
-        "key": "popoverAutoClose",
-        "title": "浮窗点击外部自动关闭",
-        "description": "仅在展开方式为 popover 时生效：点击回 Orca 主窗口或切走焦点时自动关闭悬浮窗（也可在浮窗右上角临时固定）。",
-        "type": "boolean",
-        "default": true
-      },
-      {
-        "key": "tokenScope",
-        "title": "状态栏 Tokens 口径",
-        "description": "选择状态栏左侧显示的 Token 与缓存率口径：会话累计（与回合数对齐）、最近一回合，或最新上下文窗口大小。",
-        "type": "string",
-        "enum": [
-          "session",
-          "turn",
-          "context"
-        ],
-        "default": "session"
+        "default": "auto"
       },
       {
         "key": "panelTheme",
-        "title": "面板配色主题",
-        "description": "选择详情面板配色主题：自动跟随 Orca 主题（默认）、浅色模式或深色模式。",
+        "title": "Panel Theme / 面板配色主题",
+        "description": "Color theme for the panel and popover: auto (follow Orca, default), light, or dark. / 详情面板与浮窗配色：自动跟随 Orca、浅色或深色。",
         "type": "string",
         "enum": [
           "auto",
@@ -104,79 +75,120 @@
         "default": "auto"
       },
       {
+        "key": "clickOpenMode",
+        "title": "Status Bar Click Behavior / 点击底部状态栏展开方式",
+        "description": "sidebar: toggle Orca's right sidebar panel (default, cross-platform); popover: open a floating window above the status bar (requires Chrome or Edge). / sidebar 为官方右侧边栏（默认），popover 为底栏上方独立悬浮窗。",
+        "type": "string",
+        "enum": [
+          "sidebar",
+          "popover"
+        ],
+        "default": "sidebar"
+      },
+      {
+        "key": "defaultPanelTab",
+        "title": "Default View / 展开后默认显示的视图",
+        "description": "history: open 365-day Usage History overview & heatmap; live: open Live Session turn breakdown. / history 默认显示用量历史与热力图，live 默认显示当前会话明细。",
+        "type": "string",
+        "enum": [
+          "history",
+          "live"
+        ],
+        "default": "history"
+      },
+      {
+        "key": "popoverAutoClose",
+        "title": "Auto-Close Popover on Blur / 浮窗点击外部自动关闭",
+        "description": "Applies when clickOpenMode is popover: automatically close the popover when focus returns to Orca (can be temporarily pinned). / 仅在浮窗模式生效：切走焦点时自动关闭。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "tokenScope",
+        "title": "Status Bar Token Scope / 状态栏 Tokens 口径",
+        "description": "Choose which tokens & cache rate appear on the status bar: session (cumulative), turn (latest turn), or context (latest context window). / 选择状态栏口径：会话累计、最近回合或当前上下文。",
+        "type": "string",
+        "enum": [
+          "session",
+          "turn",
+          "context"
+        ],
+        "default": "session"
+      },
+      {
         "key": "showAgentPrefix",
-        "title": "状态栏显示 Agent 前缀",
-        "description": "开启后在状态栏指标前显示简短 Agent 标签（如 AGY、CC、CDX、OC、GEM、pi、HRM），关闭则保持与极简风格一致。",
+        "title": "Show Agent Prefix in Status Bar / 状态栏显示 Agent 前缀",
+        "description": "Prefix status bar metrics with a short agent tag (AGY, CC, CDX, OC, GEM, pi, HRM). / 开启后在状态栏前显示简短 Agent 标签。",
         "type": "boolean",
         "default": false
       },
       {
         "key": "pollIntervalSec",
-        "title": "后台刷新间隔（秒）",
-        "description": "定时扫描活跃会话的时间间隔（单位秒，最小 2 秒，默认 3 秒；配合文件监听实时更新）。",
+        "title": "Refresh Interval (Seconds) / 后台刷新间隔（秒）",
+        "description": "Polling interval in seconds for scanning active sessions (min 2s, default 3s; paired with live events). / 定时扫描间隔（最小 2 秒，默认 3 秒）。",
         "type": "number",
         "default": 3
       },
       {
         "key": "opencodeDbPath",
-        "title": "OpenCode 数据库路径（可选）",
-        "description": "留空默认读取 ~/.local/share/opencode/opencode.db。",
+        "title": "OpenCode Database Path (Optional) / OpenCode 数据库路径（可选）",
+        "description": "Leave empty to read ~/.local/share/opencode/opencode.db by default. / 留空默认读取 ~/.local/share/opencode/opencode.db。",
         "type": "string",
         "default": ""
       },
       {
         "key": "piSessionsPath",
-        "title": "pi 会话目录（可选）",
-        "description": "留空默认读取 ~/.pi/agent/sessions。",
+        "title": "pi Sessions Directory (Optional) / pi 会话目录（可选）",
+        "description": "Leave empty to read ~/.pi/agent/sessions by default. / 留空默认读取 ~/.pi/agent/sessions。",
         "type": "string",
         "default": ""
       },
       {
         "key": "hermesStatePath",
-        "title": "Hermes Agent 数据路径（可选）",
-        "description": "留空默认自动扫描 HERMES_HOME、~/.hermes/state.db（含 profiles 子目录）及历史会话目录。",
+        "title": "Hermes Agent Data Path (Optional) / Hermes Agent 数据路径（可选）",
+        "description": "Leave empty to auto-scan HERMES_HOME, ~/.hermes/state.db (including profiles), and legacy sessions/. / 留空默认自动扫描 HERMES_HOME、~/.hermes/state.db 及历史会话目录。",
         "type": "string",
         "default": ""
       },
       {
         "key": "enableAntigravity",
-        "title": "启用 Antigravity",
+        "title": "Enable Antigravity / 启用 Antigravity",
         "type": "boolean",
         "default": true
       },
       {
         "key": "enableClaude",
-        "title": "启用 Claude Code",
+        "title": "Enable Claude Code / 启用 Claude Code",
         "type": "boolean",
         "default": true
       },
       {
         "key": "enableCodex",
-        "title": "启用 Codex",
+        "title": "Enable Codex / 启用 Codex",
         "type": "boolean",
         "default": true
       },
       {
         "key": "enableOpenCode",
-        "title": "启用 OpenCode",
+        "title": "Enable OpenCode / 启用 OpenCode",
         "type": "boolean",
         "default": true
       },
       {
         "key": "enableGemini",
-        "title": "启用 Gemini CLI",
+        "title": "Enable Gemini CLI / 启用 Gemini CLI",
         "type": "boolean",
         "default": true
       },
       {
         "key": "enablePi",
-        "title": "启用 pi",
+        "title": "Enable pi / 启用 pi",
         "type": "boolean",
         "default": true
       },
       {
         "key": "enableHermes",
-        "title": "启用 Hermes Agent",
+        "title": "Enable Hermes Agent / 启用 Hermes Agent",
         "type": "boolean",
         "default": true
       }

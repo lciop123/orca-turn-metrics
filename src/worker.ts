@@ -17,6 +17,12 @@ import {
   normalizeNativeIdVariants,
   resolveWorkspaceDomainMatch
 } from './orca-domain.ts'
+import {
+  buildStatusBarTooltip,
+  normalizeLanguage,
+  resolveEffectiveHostLocale,
+  resolveLanguage
+} from './i18n.ts'
 import { createPopoverController } from './popover.ts'
 import {
   extractFocusedSessionHint,
@@ -26,17 +32,14 @@ import {
   type FocusedSessionHint
 } from './selection.ts'
 import {
-  SOURCE_LABELS,
-  fmtTokens,
-  fmtTps,
   formatStatusBarText,
   type ClickOpenMode,
-  type FollowMode,
   type HistoryRange,
   type MetricsStatePayload,
   type PanelTab,
   type PanelTheme,
   type PluginConfig,
+  type ResolvedLanguage,
   type SessionMetrics,
   type TokenScope,
   type UsageHistoryPayload
@@ -53,6 +56,7 @@ function defaultConfig(): PluginConfig {
     popoverAutoClose: true,
     tokenScope: 'session',
     panelTheme: 'auto',
+    language: 'auto',
     showAgentPrefix: false,
     pollIntervalSec: 3,
     opencodeDbPath: '',
@@ -98,28 +102,6 @@ function normalizePollSec(v: unknown): number {
   return Math.min(60, Math.max(2, Math.round(n)))
 }
 
-function buildTooltip(
-  session: SessionMetrics | null,
-  _scope: TokenScope,
-  followMode: FollowMode,
-  clickOpenMode: ClickOpenMode,
-  focusedName?: string
-): string {
-  const actionHint =
-    clickOpenMode === 'popover' ? '点击展开/收起上方浮窗' : '点击展开/收起详情面板'
-  if (!session) {
-    if (followMode === 'workspace-empty') {
-      return `当前会话${focusedName ? `（${focusedName}）` : ''}暂无记录 · ${actionHint}`
-    }
-    return `暂未检测到近期会话 · ${actionHint}`
-  }
-  const meta = SOURCE_LABELS[session.source]
-  const head = `${meta.name}${session.model ? ` · ${session.model}` : ''}`
-  const breakdown = `入 ${fmtTokens(session.totals.input)} / 缓 ${fmtTokens(session.totals.cached)} / 出 ${fmtTokens(session.totals.output)}`
-  const avg = session.avgTps ? ` · 均速 ${fmtTps(session.avgTps)}` : ''
-  return `${head} ｜ ${breakdown}${avg} · ${actionHint}`
-}
-
 function computeTone(session: SessionMetrics | null): MetricsStatePayload['statusBarTone'] {
   if (!session) return 'neutral'
   if (session.running || session.latestTurn?.live) return 'success'
@@ -162,6 +144,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const pendingPings = new Map<string, () => void>()
   let pingSeq = 0
   let lastHostTheme: 'light' | 'dark' | null = null
+  let lastHostLocale: string | null = null
   let stopped = false
   let refreshing = false
   let pendingRefresh = false
@@ -170,6 +153,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
 
   const subs: Disposable[] = []
+
+  const getResolvedLanguage = (): ResolvedLanguage =>
+    resolveLanguage(config.language, lastHostLocale)
 
   const syncSettings = async (): Promise<void> => {
     try {
@@ -180,6 +166,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         popoverAutoClose: s.popoverAutoClose !== false,
         tokenScope: normalizeScope(s.tokenScope),
         panelTheme: normalizeTheme(s.panelTheme),
+        language: normalizeLanguage(s.language),
         showAgentPrefix: Boolean(s.showAgentPrefix),
         pollIntervalSec: normalizePollSec(s.pollIntervalSec),
         opencodeDbPath: typeof s.opencodeDbPath === 'string' ? s.opencodeDbPath : '',
@@ -380,12 +367,13 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const pushStatusBar = (state: MetricsStatePayload): void => {
     if (!orca.host.has('statusBar.update')) return
-    const tooltip = buildTooltip(
+    const tooltip = buildStatusBarTooltip(
       state.active,
       state.config.tokenScope,
       state.followMode,
       state.config.clickOpenMode,
-      state.focusedWorkspace?.name
+      state.focusedWorkspace?.name,
+      state.resolvedLanguage
     )
     const sig = `${state.statusBarText}\n${state.statusBarTone}\n${tooltip}`
     if (sig !== lastBarSig) {
@@ -412,15 +400,18 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const applyConfigToLastState = (): MetricsStatePayload | null => {
     if (!lastState) return null
+    const resolvedLanguage = getResolvedLanguage()
     const statusBarText = formatStatusBarText(
       lastState.active,
       config.tokenScope,
-      config.showAgentPrefix
+      config.showAgentPrefix,
+      resolvedLanguage
     )
     const nextState: MetricsStatePayload = {
       ...lastState,
       updatedAt: Date.now(),
       config: { ...config, enabledSources: { ...config.enabledSources } },
+      resolvedLanguage,
       pinnedKey,
       statusBarText
     }
@@ -486,10 +477,12 @@ export default function activate(orca: OrcaWorkerApi): void {
           ...config,
           enabledSources: { ...config.enabledSources }
         }
+        const resolvedLanguage = getResolvedLanguage()
         const statusBarText = formatStatusBarText(
           active,
           liveConfig.tokenScope,
-          liveConfig.showAgentPrefix
+          liveConfig.showAgentPrefix,
+          resolvedLanguage
         )
         const statusBarTone = computeTone(active)
 
@@ -497,6 +490,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           updatedAt: Date.now(),
           focusedWorkspace,
           config: liveConfig,
+          resolvedLanguage,
           selectedKey: active?.key || null,
           pinnedKey,
           followMode,
@@ -612,14 +606,17 @@ export default function activate(orca: OrcaWorkerApi): void {
             ? lastState.sessions.find((s) => s.key === pinnedKey) || null
             : null
           if (pinned) {
+            const resolvedLanguage = getResolvedLanguage()
             const statusBarText = formatStatusBarText(
               pinned,
               config.tokenScope,
-              config.showAgentPrefix
+              config.showAgentPrefix,
+              resolvedLanguage
             )
             lastState = {
               ...lastState,
               updatedAt: Date.now(),
+              resolvedLanguage,
               pinnedKey,
               selectedKey: pinned.key,
               followMode: 'pinned',
@@ -647,6 +644,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         config = { ...config, panelTheme: next }
         const immediate = applyConfigToLastState()
         await orca.settings.set('panelTheme', next).catch(() => undefined)
+        return cleanJson(immediate || (await refresh()))
+      }
+      case 'setLanguage': {
+        const next = normalizeLanguage(rec.language)
+        config = { ...config, language: next }
+        const immediate = applyConfigToLastState()
+        await orca.settings.set('language', next).catch(() => undefined)
         return cleanJson(immediate || (await refresh()))
       }
       case 'togglePrefix': {
@@ -681,6 +685,18 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         return { ok: true }
       }
+      case 'reportHostLocale': {
+        const locale = typeof rec.locale === 'string' ? rec.locale.trim() : ''
+        if (locale && locale !== lastHostLocale) {
+          const prevLang = getResolvedLanguage()
+          lastHostLocale = locale
+          popover.broadcast('locale.host', { locale })
+          if (config.language === 'auto' && getResolvedLanguage() !== prevLang) {
+            applyConfigToLastState()
+          }
+        }
+        return { ok: true, resolvedLanguage: getResolvedLanguage() }
+      }
       default:
         throw new Error(`Unknown RPC method: ${name}`)
     }
@@ -692,6 +708,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     getTheme: () => ({
       panelTheme: config.panelTheme,
       hostTheme: lastHostTheme
+    }),
+    getLocale: () => ({
+      language: config.language,
+      hostLocale: resolveEffectiveHostLocale(lastHostLocale)
     }),
     log: (msg) => orca.log(msg),
     onFallbackToSidebar: openSidebarPanel
@@ -710,11 +730,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     'pinSession',
     'setScope',
     'setTheme',
+    'setLanguage',
     'togglePrefix',
     'setClickOpenMode',
     'togglePopover',
     'panelPong',
-    'reportHostTheme'
+    'reportHostTheme',
+    'reportHostLocale'
   ]
   for (const name of rpcNames) {
     subs.push(
