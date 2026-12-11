@@ -427,7 +427,7 @@ function reconcileKeyedChildren(parent, items, getKey, createEl, updateEl) {
 
   for (const child of existingChildren) {
     const k = child?.dataset?.key
-    if (k !== undefined && k !== '') {
+    if (k !== undefined && k !== '' && !existingByKey.has(String(k))) {
       existingByKey.set(String(k), child)
     } else {
       nonKeyed.push(child)
@@ -438,13 +438,23 @@ function reconcileKeyedChildren(parent, items, getKey, createEl, updateEl) {
     if (typeof extra.remove === 'function') extra.remove()
   }
 
+  const seenKeyCounts = new Map()
   const nextKeys = new Set()
   const ordered = []
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i]
-    const key = String(getKey(item, i))
+    const rawKey = getKey(item, i)
+    const baseKey = rawKey == null || String(rawKey) === '' ? '__empty__' : String(rawKey)
+    let count = seenKeyCounts.get(baseKey) || 0
+    let key = count === 0 ? baseKey : `${baseKey}#${count}`
+    while (nextKeys.has(key)) {
+      count++
+      key = `${baseKey}#${count}`
+    }
+    seenKeyCounts.set(baseKey, count + 1)
     nextKeys.add(key)
+
     let node = existingByKey.get(key)
     const isNew = !node
     if (isNew) {
@@ -584,6 +594,14 @@ function triggerPaneEnter(node) {
 
 function scheduleBarWidth(fillEl, targetPct, isNew, immediate) {
   if (!fillEl || !fillEl.style) return
+  if (fillEl._widthRafId != null && typeof cancelAnimationFrame === 'function') {
+    try {
+      cancelAnimationFrame(fillEl._widthRafId)
+    } catch {
+      /* ignore */
+    }
+    fillEl._widthRafId = null
+  }
   const pctStr = `${targetPct}%`
   if (
     isNew &&
@@ -594,7 +612,8 @@ function scheduleBarWidth(fillEl, targetPct, isNew, immediate) {
     !document.hidden
   ) {
     fillEl.style.width = '0%'
-    requestAnimationFrame(() => {
+    fillEl._widthRafId = requestAnimationFrame(() => {
+      fillEl._widthRafId = null
       fillEl.style.width = pctStr
     })
   } else {
@@ -965,12 +984,28 @@ function setHistoryLoadingState(loading) {
       for (let i = 0; i < 16 * 7; i++) {
         const cell = document.createElement('span')
         cell.className = 'hm-cell skeleton'
+        if (cell.dataset) cell.dataset.skeleton = '1'
         frag.appendChild(cell)
       }
       if (frag !== grid) grid.appendChild(frag)
     }
     setSkeletonCards(el('projectList'), 3)
     setSkeletonCards(el('modelList'), 3)
+  } else if (!loading && !lastHistory) {
+    const d = I18N.dict(activeLang)
+    const grid = el('heatmapGrid')
+    if (grid && grid.children && grid.children.length > 0 && grid.children[0]?.dataset?.skeleton === '1') {
+      grid.innerHTML = ''
+      if (Array.isArray(grid.children)) grid.children.length = 0
+    }
+    const projList = el('projectList')
+    if (projList && projList.children && projList.children.length > 0 && projList.children[0]?.dataset?.skeleton === '1') {
+      setEmptyState(projList, d.emptyProjects)
+    }
+    const modList = el('modelList')
+    if (modList && modList.children && modList.children.length > 0 && modList.children[0]?.dataset?.skeleton === '1') {
+      setEmptyState(modList, d.emptyModels)
+    }
   }
 }
 
@@ -1094,6 +1129,41 @@ function showHeatmapTip(day, cellEl) {
   }
 }
 
+function normalizeWheelDelta(delta, deltaMode, pageSize) {
+  if (!delta) return 0
+  if (deltaMode === 1) return delta * 16
+  if (deltaMode === 2) return delta * (pageSize || 300)
+  return delta
+}
+
+function canOuterScrollVertically(node, deltaY) {
+  if (!deltaY) return false
+  let cur = node ? node.parentElement : null
+  while (cur && cur !== document.documentElement) {
+    if (typeof getComputedStyle === 'function') {
+      const oy = getComputedStyle(cur).overflowY
+      if (
+        (oy === 'auto' || oy === 'scroll' || oy === 'overlay') &&
+        (cur.scrollHeight || 0) > (cur.clientHeight || 0) + 1
+      ) {
+        if (deltaY > 0 && cur.scrollTop + cur.clientHeight < cur.scrollHeight - 1) return true
+        if (deltaY < 0 && cur.scrollTop > 1) return true
+      }
+    }
+    cur = cur.parentElement
+  }
+  const rootScroller = document.scrollingElement || document.documentElement
+  if (rootScroller && (rootScroller.scrollHeight || 0) > (rootScroller.clientHeight || 0) + 1) {
+    if (deltaY > 0 && rootScroller.scrollTop + rootScroller.clientHeight < rootScroller.scrollHeight - 1) {
+      return true
+    }
+    if (deltaY < 0 && rootScroller.scrollTop > 1) {
+      return true
+    }
+  }
+  return false
+}
+
 function setupHeatmapInteractions() {
   const grid = el('heatmapGrid')
   const sc = el('heatmapScroll')
@@ -1105,6 +1175,7 @@ function setupHeatmapInteractions() {
       return cell && cell._dayData ? cell : null
     }
     grid.addEventListener('mouseover', (ev) => {
+      if (heatmapDidDrag) return
       const cell = resolveCell(ev.target)
       if (cell) showHeatmapTip(cell._dayData, cell)
     })
@@ -1120,18 +1191,22 @@ function setupHeatmapInteractions() {
       updateHeatmapScrollFades()
     })
 
-    // Translate vertical mouse-wheel over heatmap to smooth horizontal scroll when overflowing
+    // Translate vertical mouse-wheel over heatmap to horizontal scroll only when Shift is held
+    // or when the outer panel/viewport cannot scroll vertically in that direction.
     sc.addEventListener(
       'wheel',
       (ev) => {
+        if (ev.ctrlKey) return
         if ((sc.scrollWidth || 0) <= (sc.clientWidth || 0) + 1) return
-        if (Math.abs(ev.deltaY) > Math.abs(ev.deltaX) && ev.deltaY !== 0) {
-          const prev = sc.scrollLeft
-          sc.scrollLeft += ev.deltaY
-          if (sc.scrollLeft !== prev) {
-            ev.preventDefault()
-            updateHeatmapScrollFades()
-          }
+        const dx = normalizeWheelDelta(ev.deltaX || 0, ev.deltaMode, sc.clientWidth)
+        const dy = normalizeWheelDelta(ev.deltaY || 0, ev.deltaMode, sc.clientWidth)
+        if (Math.abs(dy) <= Math.abs(dx) || dy === 0) return
+        if (!ev.shiftKey && canOuterScrollVertically(sc, dy)) return
+        const prev = sc.scrollLeft
+        sc.scrollLeft += dy
+        if (sc.scrollLeft !== prev) {
+          ev.preventDefault()
+          updateHeatmapScrollFades()
         }
       },
       { passive: false }
@@ -1143,9 +1218,40 @@ function setupHeatmapInteractions() {
     let startScrollLeft = 0
     let activePointerId = null
 
+    const endDrag = (ev) => {
+      if (!pointerDown) return
+      if (ev && ev.pointerId !== undefined && activePointerId !== null && ev.pointerId !== activePointerId) {
+        return
+      }
+      pointerDown = false
+      sc.classList.remove('is-dragging')
+      if (typeof sc.releasePointerCapture === 'function' && activePointerId != null) {
+        try {
+          sc.releasePointerCapture(activePointerId)
+        } catch {
+          /* ignore */
+        }
+      }
+      activePointerId = null
+      if (heatmapDidDrag) {
+        setTimeout(() => {
+          heatmapDidDrag = false
+        }, 0)
+      }
+    }
+
     sc.addEventListener('pointerdown', (ev) => {
       if (ev.button !== 0) return
       if ((sc.scrollWidth || 0) <= (sc.clientWidth || 0) + 1) return
+      // Ignore clicks on the horizontal scrollbar track/thumb
+      if (
+        typeof sc.getBoundingClientRect === 'function' &&
+        typeof sc.clientHeight === 'number' &&
+        sc.clientHeight > 0
+      ) {
+        const rect = sc.getBoundingClientRect()
+        if (ev.clientY - rect.top > sc.clientHeight) return
+      }
       pointerDown = true
       heatmapDidDrag = false
       startX = ev.clientX
@@ -1154,7 +1260,11 @@ function setupHeatmapInteractions() {
     })
 
     sc.addEventListener('pointermove', (ev) => {
-      if (!pointerDown) return
+      if (!pointerDown || ev.pointerId !== activePointerId) return
+      if (ev.pointerType === 'mouse' && (ev.buttons & 1) === 0) {
+        endDrag()
+        return
+      }
       const dx = ev.clientX - startX
       if (!heatmapDidDrag && Math.abs(dx) >= 4) {
         heatmapDidDrag = true
@@ -1173,29 +1283,20 @@ function setupHeatmapInteractions() {
       }
     })
 
-    const endDrag = () => {
-      if (!pointerDown) return
-      pointerDown = false
-      sc.classList.remove('is-dragging')
-      if (typeof sc.releasePointerCapture === 'function' && activePointerId != null) {
-        try {
-          sc.releasePointerCapture(activePointerId)
-        } catch {
-          /* ignore */
-        }
-      }
-      activePointerId = null
-      if (heatmapDidDrag) {
-        setTimeout(() => {
-          heatmapDidDrag = false
-        }, 0)
-      }
-    }
+    const onWinPointerUp = (ev) => endDrag(ev)
+    const onWinBlur = () => endDrag()
 
     sc.addEventListener('pointerup', endDrag)
     sc.addEventListener('pointercancel', endDrag)
+    sc.addEventListener('lostpointercapture', () => endDrag())
     sc.addEventListener('pointerleave', (ev) => {
       if (!heatmapDidDrag) endDrag(ev)
+    })
+    window.addEventListener('pointerup', onWinPointerUp)
+    window.addEventListener('blur', onWinBlur)
+    cleanupCallbacks.push(() => {
+      window.removeEventListener?.('pointerup', onWinPointerUp)
+      window.removeEventListener?.('blur', onWinBlur)
     })
   }
 }
@@ -1372,18 +1473,19 @@ function patchDistContainer(container, entries, immediate = false) {
   if (!entries || !entries.length) {
     container.innerHTML = ''
     if (Array.isArray(container.children)) container.children.length = 0
+    container._barEl = null
+    container._legendEl = null
     return
   }
 
   let barEl = container._barEl
   let legendEl = container._legendEl
-  if (
-    !barEl ||
-    !legendEl ||
-    (container.children &&
-      container.children.length > 0 &&
-      container.children[0] !== barEl)
-  ) {
+  const isAttached = (child) => {
+    if (!child) return false
+    if ('parentNode' in child) return child.parentNode === container
+    return Array.isArray(container.children) && container.children.includes(child)
+  }
+  if (!barEl || !legendEl || !isAttached(barEl) || !isAttached(legendEl)) {
     container.innerHTML = ''
     if (Array.isArray(container.children)) container.children.length = 0
     barEl = document.createElement('div')
@@ -1557,7 +1659,7 @@ function renderProjects(projects, opts = {}) {
 
       const costPart =
         p.estimatedCostUsd != null
-          ? `<span>${escapeHtml(d.cardCost)} <strong>${fmtCost(p.estimatedCostUsd)}</strong></span>`
+          ? `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(p.estimatedCostUsd))}</strong></span>`
           : ''
       const speedPart =
         p.avgTps != null || p.avgTtftMs != null
@@ -1633,7 +1735,7 @@ function renderModels(models, agents, opts = {}) {
 
       const costPart =
         m.estimatedCostUsd != null
-          ? `<span>${escapeHtml(d.cardCost)} <strong>${fmtCost(m.estimatedCostUsd)}</strong></span>`
+          ? `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(m.estimatedCostUsd))}</strong></span>`
           : ''
       const speedPart =
         m.avgTps != null || m.avgTtftMs != null
@@ -1674,15 +1776,19 @@ function renderHistory(data, opts = {}) {
   }
 
   if (animateReveal && !reducedMotion) {
-    const kpis = document.querySelectorAll('#histOverviewPane .kpi')
+    const kpis = Array.from(document.querySelectorAll('#histOverviewPane .kpi'))
     for (let i = 0; i < kpis.length; i++) {
       const kpi = kpis[i]
       kpi.classList.remove('reveal-item')
       if (kpi.style && typeof kpi.style.setProperty === 'function') {
         kpi.style.setProperty('--stagger', String(Math.min(i, 5)))
       }
-      if (typeof kpi.offsetWidth === 'number') void kpi.offsetWidth
-      kpi.classList.add('reveal-item')
+    }
+    if (kpis.length > 0 && typeof kpis[0].offsetWidth === 'number') {
+      void kpis[0].offsetWidth
+    }
+    for (let i = 0; i < kpis.length; i++) {
+      kpis[i].classList.add('reveal-item')
     }
   }
 
@@ -2251,6 +2357,8 @@ window.TurnMetricsUI = {
   easeOutCubic,
   createMetricTweener,
   reconcileKeyedChildren,
+  patchDistContainer,
+  scheduleBarWidth,
   render,
   renderHistory,
   setMainTab,
@@ -2482,8 +2590,13 @@ async function init() {
 
   if (bridge.canRequest()) {
     setLiveSkeletonState(true)
-    await hostLocaleReady
-    render(await bridge.request('getState'))
+    try {
+      await hostLocaleReady
+      render(await bridge.request('getState'))
+    } catch (err) {
+      setLiveSkeletonState(false)
+      console.error('Failed to load initial state:', err)
+    }
   }
 }
 

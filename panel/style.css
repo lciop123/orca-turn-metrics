@@ -1095,11 +1095,15 @@ body {
   overflow-x: auto;
   overflow-y: hidden;
   padding: 2px 2px 8px;
+}
+
+.heatmap-scroll-shell.can-scroll-left .heatmap-scroll,
+.heatmap-scroll-shell.can-scroll-right .heatmap-scroll {
   cursor: grab;
 }
 
 .heatmap-scroll.is-dragging {
-  cursor: grabbing;
+  cursor: grabbing !important;
   user-select: none;
 }
 

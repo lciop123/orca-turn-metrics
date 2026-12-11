@@ -7,7 +7,14 @@ import vm from 'node:vm'
 import type { SessionMetrics } from '../src/protocol.ts'
 import activate, { computePollDelayMs, deactivate } from '../src/worker.ts'
 
-function loadPanelUI(opts: { reducedMotion?: boolean; hidden?: boolean } = {}) {
+function loadPanelUI(
+  opts: {
+    reducedMotion?: boolean
+    hidden?: boolean
+    requestAnimationFrame?: (cb: (ts: number) => void) => number
+    cancelAnimationFrame?: (id: number) => void
+  } = {}
+) {
   const repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
   const i18nCode = fs.readFileSync(path.join(repoDir, 'panel', 'i18n.js'), 'utf8')
   const appCode = fs.readFileSync(path.join(repoDir, 'panel', 'app.js'), 'utf8')
@@ -15,10 +22,11 @@ function loadPanelUI(opts: { reducedMotion?: boolean; hidden?: boolean } = {}) {
   const makeNode = (id = '') => {
     const classes = new Set<string>()
     const attrs = new Map<string, string>()
+    const listeners = new Map<string, Array<(ev: any) => void>>()
+    let rawHtml = ''
     const node: any = {
       id,
       textContent: '',
-      innerHTML: '',
       title: '',
       checked: false,
       style: { setProperty: () => undefined },
@@ -26,6 +34,24 @@ function loadPanelUI(opts: { reducedMotion?: boolean; hidden?: boolean } = {}) {
       children: [] as any[],
       className: '',
       parentNode: null as any,
+      parentElement: null as any,
+      scrollLeft: 0,
+      scrollTop: 0,
+      scrollWidth: 0,
+      clientWidth: 0,
+      scrollHeight: 0,
+      clientHeight: 0,
+      get innerHTML() {
+        return rawHtml
+      },
+      set innerHTML(val: string) {
+        rawHtml = String(val)
+        for (const c of node.children) {
+          c.parentNode = null
+          c.parentElement = null
+        }
+        node.children.length = 0
+      },
       classList: {
         add: (...c: string[]) => c.forEach((x) => classes.add(x)),
         remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
@@ -40,8 +66,19 @@ function loadPanelUI(opts: { reducedMotion?: boolean; hidden?: boolean } = {}) {
       setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
       getAttribute: (k: string) => attrs.get(k) ?? null,
       removeAttribute: (k: string) => attrs.delete(k),
-      addEventListener: () => undefined,
-      removeEventListener: () => undefined,
+      addEventListener: (ev: string, fn: (e: any) => void) => {
+        const list = listeners.get(ev) || []
+        list.push(fn)
+        listeners.set(ev, list)
+      },
+      removeEventListener: (ev: string, fn: (e: any) => void) => {
+        const list = listeners.get(ev) || []
+        const idx = list.indexOf(fn)
+        if (idx >= 0) list.splice(idx, 1)
+      },
+      dispatch: (ev: string, payload: any = {}) => {
+        for (const fn of [...(listeners.get(ev) || [])]) fn(payload)
+      },
       querySelectorAll: () => [],
       querySelector: () => null,
       appendChild: (c: any) => {
@@ -50,6 +87,7 @@ function loadPanelUI(opts: { reducedMotion?: boolean; hidden?: boolean } = {}) {
           if (prevIdx >= 0) c.parentNode.children.splice(prevIdx, 1)
         }
         c.parentNode = node
+        c.parentElement = node
         node.children.push(c)
         return c
       },
@@ -59,6 +97,7 @@ function loadPanelUI(opts: { reducedMotion?: boolean; hidden?: boolean } = {}) {
           if (prevIdx >= 0) c.parentNode.children.splice(prevIdx, 1)
         }
         c.parentNode = node
+        c.parentElement = node
         if (!ref) {
           node.children.push(c)
         } else {
@@ -73,6 +112,7 @@ function loadPanelUI(opts: { reducedMotion?: boolean; hidden?: boolean } = {}) {
         const idx = node.parentNode.children.indexOf(node)
         if (idx >= 0) node.parentNode.children.splice(idx, 1)
         node.parentNode = null
+        node.parentElement = null
       }
     }
     return node
@@ -88,6 +128,7 @@ function loadPanelUI(opts: { reducedMotion?: boolean; hidden?: boolean } = {}) {
     return n
   }
   const docEl = makeNode('html')
+  const winListeners = new Map<string, Array<(ev: any) => void>>()
 
   const sandbox: any = {
     URLSearchParams,
@@ -106,8 +147,8 @@ function loadPanelUI(opts: { reducedMotion?: boolean; hidden?: boolean } = {}) {
     encodeURIComponent,
     setTimeout,
     clearTimeout,
-    requestAnimationFrame: () => 0,
-    cancelAnimationFrame: () => undefined,
+    requestAnimationFrame: opts.requestAnimationFrame || (() => 0),
+    cancelAnimationFrame: opts.cancelAnimationFrame || (() => undefined),
     performance: { now: () => 0 },
     matchMedia: (q: string) => ({
       matches: q.includes('reduced-motion') ? Boolean(opts.reducedMotion) : false,
@@ -116,9 +157,10 @@ function loadPanelUI(opts: { reducedMotion?: boolean; hidden?: boolean } = {}) {
     }),
     navigator: { language: 'en-US', languages: ['en-US'] },
     localStorage: { getItem: () => null, setItem: () => undefined },
-    getComputedStyle: () => ({ getPropertyValue: () => '', visibility: 'visible', color: 'rgb(0,0,0)' }),
+    getComputedStyle: () => ({ getPropertyValue: () => '', overflowY: 'visible', visibility: 'visible', color: 'rgb(0,0,0)' }),
     document: {
       documentElement: docEl,
+      scrollingElement: docEl,
       title: '',
       hidden: Boolean(opts.hidden),
       visibilityState: opts.hidden ? 'hidden' : 'visible',
@@ -129,8 +171,16 @@ function loadPanelUI(opts: { reducedMotion?: boolean; hidden?: boolean } = {}) {
       addEventListener: () => undefined,
       removeEventListener: () => undefined
     },
-    addEventListener: () => undefined,
-    removeEventListener: () => undefined,
+    addEventListener: (ev: string, fn: (e: any) => void) => {
+      const list = winListeners.get(ev) || []
+      list.push(fn)
+      winListeners.set(ev, list)
+    },
+    removeEventListener: (ev: string, fn: (e: any) => void) => {
+      const list = winListeners.get(ev) || []
+      const idx = list.indexOf(fn)
+      if (idx >= 0) list.splice(idx, 1)
+    },
     location: { search: '' },
     innerWidth: 400,
     innerHeight: 600
@@ -141,7 +191,15 @@ function loadPanelUI(opts: { reducedMotion?: boolean; hidden?: boolean } = {}) {
   vm.runInNewContext(i18nCode, sandbox, { filename: 'panel/i18n.js' })
   vm.runInNewContext(appCode, sandbox, { filename: 'panel/app.js' })
 
-  return { ui: sandbox.TurnMetricsUI, makeNode }
+  return {
+    ui: sandbox.TurnMetricsUI,
+    makeNode,
+    getEl,
+    docEl,
+    dispatchWindow: (ev: string, payload: any = {}) => {
+      for (const fn of [...(winListeners.get(ev) || [])]) fn(payload)
+    }
+  }
 }
 
 test('MetricTweener smoothly interpolates with ease-out, retargets mid-flight without jitter, and respects reduced-motion/hidden', () => {
@@ -413,4 +471,299 @@ test('worker settings.onDidChange honors stopped guard after deactivate() while 
 
   assert.equal(statusCallsAfterDeactivate, 0)
   assert.equal(postCallsAfterDeactivate, 0)
+})
+
+test('patchDistContainer recovers #projectDist and #agentDist after non-empty -> empty -> non-empty range transitions', () => {
+  const { ui, getEl } = loadPanelUI()
+
+  const makeHist = (hasData: boolean) => ({
+    generatedAt: Date.now(),
+    range: hasData ? 'all' : '7d',
+    sessionCount: hasData ? 3 : 0,
+    turnCount: hasData ? 12 : 0,
+    totalTokens: hasData ? 500_000 : 0,
+    inputTokens: hasData ? 100_000 : 0,
+    cachedTokens: hasData ? 350_000 : 0,
+    cacheWriteTokens: 0,
+    outputTokens: hasData ? 50_000 : 0,
+    reasoningTokens: 0,
+    cachePct: hasData ? 78 : 0,
+    cacheSavedTokens: hasData ? 350_000 : 0,
+    activeDays: hasData ? 2 : 0,
+    currentStreakDays: hasData ? 1 : 0,
+    longestStreakDays: hasData ? 2 : 0,
+    estimatedCostUsd: hasData ? 0.004 : null,
+    heatmapDays: [],
+    projects: hasData
+      ? [
+          {
+            projectKey: 'proj-a',
+            projectName: 'alpha',
+            sources: ['claude'],
+            models: ['claude-sonnet-4-5'],
+            sessionCount: 3,
+            turnCount: 12,
+            input: 100_000,
+            cached: 350_000,
+            cacheWrite: 0,
+            output: 50_000,
+            reasoning: 0,
+            totalTokens: 500_000,
+            cachePct: 78,
+            avgTtftMs: 1100,
+            avgTps: 90,
+            estimatedCostUsd: 0.004,
+            sharePct: 100
+          }
+        ]
+      : [],
+    agents: hasData
+      ? [
+          {
+            source: 'claude',
+            sessionCount: 3,
+            turnCount: 12,
+            totalTokens: 500_000,
+            cachedTokens: 350_000,
+            cachePct: 78,
+            sharePct: 100
+          }
+        ]
+      : [],
+    models: hasData
+      ? [
+          {
+            model: 'claude-sonnet-4-5',
+            sources: ['claude'],
+            sessionCount: 3,
+            turnCount: 12,
+            input: 100_000,
+            cached: 350_000,
+            cacheWrite: 0,
+            output: 50_000,
+            reasoning: 0,
+            totalTokens: 500_000,
+            cachePct: 78,
+            avgTtftMs: 1100,
+            avgTps: 90,
+            estimatedCostUsd: 0.004,
+            sharePct: 100
+          }
+        ]
+      : []
+  })
+
+  const projectDist = getEl('projectDist')
+  const agentDist = getEl('agentDist')
+
+  // 1. Non-empty populates both dist containers
+  ui.renderHistory(makeHist(true), { immediate: true })
+  assert.equal(projectDist.children.length, 2)
+  assert.equal(agentDist.children.length, 2)
+  assert.equal(projectDist.children[0].children.length, 1)
+  assert.equal(agentDist.children[0].children.length, 1)
+
+  // Verify `<$0.01` is HTML-escaped in project/model cards
+  const projCard = getEl('projectList').children[0]
+  assert.match(projCard._refs.statsWrap.innerHTML, /&lt;\$0\.01/)
+  const modCard = getEl('modelList').children[0]
+  assert.match(modCard._refs.statsWrap.innerHTML, /&lt;\$0\.01/)
+
+  // 2. Empty range clears dist containers cleanly
+  ui.renderHistory(makeHist(false), { immediate: true })
+  assert.equal(projectDist.children.length, 0)
+  assert.equal(agentDist.children.length, 0)
+  assert.equal(projectDist._barEl, null)
+  assert.equal(agentDist._barEl, null)
+
+  // 3. Returning to non-empty range MUST re-attach fresh bar + legend nodes into DOM
+  ui.renderHistory(makeHist(true), { immediate: true })
+  assert.equal(projectDist.children.length, 2)
+  assert.equal(agentDist.children.length, 2)
+  assert.equal(projectDist._barEl.parentNode, projectDist)
+  assert.equal(projectDist._legendEl.parentNode, projectDist)
+  assert.equal(agentDist._barEl.parentNode, agentDist)
+  assert.equal(agentDist._legendEl.parentNode, agentDist)
+  assert.equal(projectDist.children[0].children.length, 1)
+  assert.equal(agentDist.children[0].children.length, 1)
+})
+
+test('reconcileKeyedChildren handles duplicate keys, empty keys, and duplicate pre-existing nodes without DOM leaks', () => {
+  const { ui, makeNode } = loadPanelUI()
+  const parent = makeNode('list')
+
+  // Seed duplicate pre-existing nodes with same key in DOM
+  const dup1 = makeNode('d1')
+  dup1.dataset.key = 'x'
+  const dup2 = makeNode('d2')
+  dup2.dataset.key = 'x'
+  parent.appendChild(dup1)
+  parent.appendChild(dup2)
+
+  const run = (items: Array<{ id: string; label: string }>) =>
+    ui.reconcileKeyedChildren(
+      parent,
+      items,
+      (x: any) => x.id,
+      () => makeNode(),
+      (n: any, item: any) => {
+        n.textContent = item.label
+      }
+    )
+
+  // Duplicate keys including collision with literal `x#1` and empty-string keys
+  run([
+    { id: 'x', label: 'first-x' },
+    { id: 'x', label: 'second-x' },
+    { id: 'x#1', label: 'literal-x#1' },
+    { id: '', label: 'empty-1' },
+    { id: '', label: 'empty-2' }
+  ])
+
+  assert.equal(parent.children.length, 5)
+  assert.deepEqual(
+    parent.children.map((c: any) => c.textContent),
+    ['first-x', 'second-x', 'literal-x#1', 'empty-1', 'empty-2']
+  )
+  // Every child must have a distinct non-empty dataset.key
+  const keys = parent.children.map((c: any) => c.dataset.key)
+  assert.equal(new Set(keys).size, 5)
+  assert.ok(keys.every((k: string) => k.length > 0))
+  // First 'x' reused dup1, while extra pre-existing dup2 was removed
+  assert.strictEqual(parent.children[0], dup1)
+  assert.equal(dup2.parentNode, null)
+
+  // Updating in place preserves identity of all 5 nodes
+  const snapshot = [...parent.children]
+  run([
+    { id: 'x', label: 'first-x-v2' },
+    { id: 'x', label: 'second-x-v2' },
+    { id: 'x#1', label: 'literal-x#1-v2' },
+    { id: '', label: 'empty-1-v2' },
+    { id: '', label: 'empty-2-v2' }
+  ])
+  for (let i = 0; i < 5; i++) {
+    assert.strictEqual(parent.children[i], snapshot[i])
+  }
+
+  // Removing duplicates leaves no leaked DOM nodes
+  run([{ id: 'x', label: 'only-x' }])
+  assert.equal(parent.children.length, 1)
+  assert.strictEqual(parent.children[0], dup1)
+  assert.equal(parent.children[0].textContent, 'only-x')
+})
+
+test('scheduleBarWidth cancels stale rAF so a newer bar width is never overwritten', () => {
+  let nextRafId = 1
+  const pendingRafs = new Map<number, (ts: number) => void>()
+
+  const { ui, makeNode } = loadPanelUI({
+    requestAnimationFrame: (cb) => {
+      const id = nextRafId++
+      pendingRafs.set(id, cb)
+      return id
+    },
+    cancelAnimationFrame: (id) => {
+      pendingRafs.delete(id)
+    }
+  })
+
+  const fill = makeNode('fill')
+
+  // Initial animated mount schedules rAF #1 for 35%
+  ui.scheduleBarWidth(fill, 35, true, false)
+  assert.equal(fill.style.width, '0%')
+  assert.equal(pendingRafs.size, 1)
+
+  // Before rAF #1 fires, a newer update sets width to 80% (isNew = false)
+  ui.scheduleBarWidth(fill, 80, false, false)
+  assert.equal(fill.style.width, '80%')
+  assert.equal(pendingRafs.size, 0, 'stale rAF must be canceled')
+
+  // Flush any remaining callbacks -> width stays 80%
+  for (const cb of [...pendingRafs.values()]) cb(16)
+  assert.equal(fill.style.width, '80%')
+})
+
+test('heatmap wheel & drag-to-scroll respect ctrlKey zoom, vertical outer scroll, scrollbar hits, and release recovery', () => {
+  const { getEl, docEl, dispatchWindow } = loadPanelUI()
+  const sc = getEl('heatmapScroll')
+  sc.scrollWidth = 900
+  sc.clientWidth = 300
+  sc.clientHeight = 100
+  sc.scrollLeft = 200
+  sc.getBoundingClientRect = () => ({ top: 50, left: 0, width: 300, height: 108 })
+
+  // 1. ctrlKey (pinch-to-zoom) must NOT scroll or preventDefault
+  let prevented = false
+  sc.dispatch('wheel', {
+    ctrlKey: true,
+    deltaY: 40,
+    deltaX: 0,
+    deltaMode: 0,
+    preventDefault: () => {
+      prevented = true
+    }
+  })
+  assert.equal(prevented, false)
+  assert.equal(sc.scrollLeft, 200)
+
+  // 2. When outer root can scroll vertically in deltaY direction and shiftKey is false, do NOT hijack
+  docEl.scrollHeight = 1400
+  docEl.clientHeight = 600
+  docEl.scrollTop = 100
+  prevented = false
+  sc.dispatch('wheel', {
+    ctrlKey: false,
+    shiftKey: false,
+    deltaY: 50,
+    deltaX: 0,
+    deltaMode: 0,
+    preventDefault: () => {
+      prevented = true
+    }
+  })
+  assert.equal(prevented, false)
+  assert.equal(sc.scrollLeft, 200)
+
+  // 3. With shiftKey held, vertical wheel DOES scroll heatmap horizontally & normalizes deltaMode=1 (*16)
+  prevented = false
+  sc.dispatch('wheel', {
+    ctrlKey: false,
+    shiftKey: true,
+    deltaY: 3,
+    deltaX: 0,
+    deltaMode: 1,
+    preventDefault: () => {
+      prevented = true
+    }
+  })
+  assert.equal(prevented, true)
+  assert.equal(sc.scrollLeft, 248)
+
+  // 4. pointerdown on horizontal scrollbar area (clientY - rect.top > clientHeight) is ignored
+  sc.dispatch('pointerdown', { button: 0, pointerId: 1, clientX: 100, clientY: 155 }) // 155 - 50 = 105 > 100
+  sc.dispatch('pointermove', { pointerId: 1, pointerType: 'mouse', buttons: 1, clientX: 60, clientY: 155 })
+  assert.equal(sc.classList.contains('is-dragging'), false)
+  assert.equal(sc.scrollLeft, 248)
+
+  // 5. Valid drag starts, ignores wrong pointerId, and exits cleanly when mouse button released (buttons === 0) or on window blur
+  sc.dispatch('pointerdown', { button: 0, pointerId: 7, clientX: 100, clientY: 90 })
+  sc.dispatch('pointermove', { pointerId: 99, pointerType: 'mouse', buttons: 1, clientX: 40, clientY: 90 })
+  assert.equal(sc.classList.contains('is-dragging'), false)
+
+  sc.dispatch('pointermove', { pointerId: 7, pointerType: 'mouse', buttons: 1, clientX: 70, clientY: 90 })
+  assert.equal(sc.classList.contains('is-dragging'), true)
+  assert.equal(sc.scrollLeft, 278)
+
+  // Mouse button already released outside window -> pointermove with buttons: 0 exits is-dragging immediately
+  sc.dispatch('pointermove', { pointerId: 7, pointerType: 'mouse', buttons: 0, clientX: 50, clientY: 90 })
+  assert.equal(sc.classList.contains('is-dragging'), false)
+
+  // Window blur also clears active drag
+  sc.dispatch('pointerdown', { button: 0, pointerId: 8, clientX: 100, clientY: 90 })
+  sc.dispatch('pointermove', { pointerId: 8, pointerType: 'mouse', buttons: 1, clientX: 80, clientY: 90 })
+  assert.equal(sc.classList.contains('is-dragging'), true)
+  dispatchWindow('blur')
+  assert.equal(sc.classList.contains('is-dragging'), false)
 })
