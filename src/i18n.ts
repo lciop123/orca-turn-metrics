@@ -1,5 +1,6 @@
 import {
   SOURCE_LABELS,
+  STATUS_BAR_TOOLTIP_MAX_LEN,
   fmtTokens,
   fmtTps,
   type ClickOpenMode,
@@ -90,6 +91,13 @@ export function formatRelativeTime(
   return `${Math.floor(diff / 86_400_000)}天前`
 }
 
+function clampTooltipSegment(raw: string, maxLen: number): string {
+  const singleLine = raw.replace(/[\r\n]+/g, ' ').trim()
+  if (singleLine.length <= maxLen) return singleLine
+  if (maxLen <= 1) return singleLine.slice(0, Math.max(0, maxLen))
+  return `${singleLine.slice(0, maxLen - 1).trimEnd()}…`
+}
+
 export function buildStatusBarTooltip(
   session: SessionMetrics | null,
   _scope: TokenScope,
@@ -98,33 +106,44 @@ export function buildStatusBarTooltip(
   focusedName?: string,
   lang: ResolvedLanguage = 'zh'
 ): string {
+  const safeFocused = focusedName ? clampTooltipSegment(focusedName, 80) : undefined
   if (lang === 'en') {
     const actionHint =
       clickOpenMode === 'popover' ? 'Click to toggle popover' : 'Click to toggle panel'
     if (!session) {
-      if (followMode === 'workspace-empty') {
-        return `No turns yet${focusedName ? ` (${focusedName})` : ''} · ${actionHint}`
-      }
-      return `No recent session detected · ${actionHint}`
+      const text =
+        followMode === 'workspace-empty'
+          ? `No turns yet${safeFocused ? ` (${safeFocused})` : ''} · ${actionHint}`
+          : `No recent session detected · ${actionHint}`
+      return clampTooltipSegment(text, STATUS_BAR_TOOLTIP_MAX_LEN)
     }
     const meta = SOURCE_LABELS[session.source]
-    const head = `${meta.name}${session.model ? ` · ${session.model}` : ''}`
+    const safeModel = session.model ? clampTooltipSegment(session.model, 80) : ''
+    const head = `${meta.name}${safeModel ? ` · ${safeModel}` : ''}`
     const breakdown = `In ${fmtTokens(session.totals.input)} / Cache ${fmtTokens(session.totals.cached)} / Out ${fmtTokens(session.totals.output)}`
     const avg = session.avgTps ? ` · Avg ${fmtTps(session.avgTps)}` : ''
-    return `${head} | ${breakdown}${avg} · ${actionHint}`
+    return clampTooltipSegment(
+      `${head} | ${breakdown}${avg} · ${actionHint}`,
+      STATUS_BAR_TOOLTIP_MAX_LEN
+    )
   }
 
   const actionHint =
     clickOpenMode === 'popover' ? '点击展开/收起上方浮窗' : '点击展开/收起详情面板'
   if (!session) {
-    if (followMode === 'workspace-empty') {
-      return `当前会话${focusedName ? `（${focusedName}）` : ''}暂无记录 · ${actionHint}`
-    }
-    return `暂未检测到近期会话 · ${actionHint}`
+    const text =
+      followMode === 'workspace-empty'
+        ? `当前会话${safeFocused ? `（${safeFocused}）` : ''}暂无记录 · ${actionHint}`
+        : `暂未检测到近期会话 · ${actionHint}`
+    return clampTooltipSegment(text, STATUS_BAR_TOOLTIP_MAX_LEN)
   }
   const meta = SOURCE_LABELS[session.source]
-  const head = `${meta.name}${session.model ? ` · ${session.model}` : ''}`
+  const safeModel = session.model ? clampTooltipSegment(session.model, 80) : ''
+  const head = `${meta.name}${safeModel ? ` · ${safeModel}` : ''}`
   const breakdown = `入 ${fmtTokens(session.totals.input)} / 缓 ${fmtTokens(session.totals.cached)} / 出 ${fmtTokens(session.totals.output)}`
   const avg = session.avgTps ? ` · 均速 ${fmtTps(session.avgTps)}` : ''
-  return `${head} ｜ ${breakdown}${avg} · ${actionHint}`
+  return clampTooltipSegment(
+    `${head} ｜ ${breakdown}${avg} · ${actionHint}`,
+    STATUS_BAR_TOOLTIP_MAX_LEN
+  )
 }

@@ -32,6 +32,7 @@ import {
   type FocusedSessionHint
 } from './selection.ts'
 import {
+  clampStatusBarText,
   formatStatusBarText,
   type ClickOpenMode,
   type HistoryRange,
@@ -138,6 +139,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let historyCache: { fetchedAt: number; sessions: SessionMetrics[] } | null = null
   let cachedOpenTarget: { bin: string; key: string } | null = null
   let lastBarSig = ''
+  let lastBarErrorLog = ''
   let lastEventWorkspaceId: string | null = null
   let lastEventFocusedHint: FocusedSessionHint | null = null
   const lastEventSessionByWorkspace = new Map<string, string>()
@@ -367,6 +369,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const pushStatusBar = (state: MetricsStatePayload): void => {
     if (!orca.host.has('statusBar.update')) return
+    const text = clampStatusBarText(state.statusBarText)
     const tooltip = buildStatusBarTooltip(
       state.active,
       state.config.tokenScope,
@@ -375,20 +378,28 @@ export default function activate(orca: OrcaWorkerApi): void {
       state.focusedWorkspace?.name,
       state.resolvedLanguage
     )
-    const sig = `${state.statusBarText}\n${state.statusBarTone}\n${tooltip}`
+    const sig = `${text}\n${state.statusBarTone}\n${tooltip}`
     if (sig !== lastBarSig) {
       lastBarSig = sig
       void orca.host
         .call('statusBar.update', {
           id: ITEM_ID,
-          text: state.statusBarText,
+          text,
           icon: 'bar-chart-3',
           tone: state.statusBarTone,
           tooltip,
           visible: true
         })
-        .catch(() => {
-          lastBarSig = ''
+        .then(() => {
+          if (lastBarSig === sig) lastBarErrorLog = ''
+        })
+        .catch((err) => {
+          if (lastBarSig === sig) lastBarSig = ''
+          const msg = err instanceof Error ? err.message : String(err)
+          if (msg && msg !== lastBarErrorLog) {
+            lastBarErrorLog = msg
+            orca.log(`[statusBar] update failed: ${msg}`)
+          }
         })
     }
   }
@@ -633,6 +644,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return cleanJson(await refresh())
       }
       case 'setScope': {
+        await initialSettingsReady
         const next = normalizeScope(rec.scope)
         config = { ...config, tokenScope: next }
         const immediate = applyConfigToLastState()
@@ -640,6 +652,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return cleanJson(immediate || (await refresh()))
       }
       case 'setTheme': {
+        await initialSettingsReady
         const next = normalizeTheme(rec.theme)
         config = { ...config, panelTheme: next }
         const immediate = applyConfigToLastState()
@@ -647,6 +660,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return cleanJson(immediate || (await refresh()))
       }
       case 'setLanguage': {
+        await initialSettingsReady
         const next = normalizeLanguage(rec.language)
         config = { ...config, language: next }
         const immediate = applyConfigToLastState()
@@ -654,6 +668,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return cleanJson(immediate || (await refresh()))
       }
       case 'togglePrefix': {
+        await initialSettingsReady
         const next = Boolean(rec.show)
         config = { ...config, showAgentPrefix: next }
         const immediate = applyConfigToLastState()
@@ -661,6 +676,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         return cleanJson(immediate || (await refresh()))
       }
       case 'setClickOpenMode': {
+        await initialSettingsReady
         const next = normalizeClickOpenMode(rec.mode)
         config = { ...config, clickOpenMode: next }
         const immediate = applyConfigToLastState()
@@ -785,6 +801,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       historyCache = null
       void syncSettings().then(() => {
         restartPollTimer()
+        applyConfigToLastState()
         void refresh()
       })
     })
