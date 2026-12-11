@@ -193,6 +193,342 @@ function pickScope(session, scope) {
   }
 }
 
+/* ========== Smooth Streaming Motion & Incremental DOM Engine ========== */
+
+function easeOutCubic(t) {
+  const clamped = Math.min(1, Math.max(0, t))
+  return 1 - Math.pow(1 - clamped, 3)
+}
+
+function setTextIfChanged(node, text) {
+  if (!node) return
+  const next = String(text ?? '')
+  if (node.textContent !== next) {
+    node.textContent = next
+  }
+}
+
+function setAttrIfChanged(node, name, value) {
+  if (!node) return
+  const next = String(value ?? '')
+  if (typeof node.getAttribute === 'function' && node.getAttribute(name) === next) return
+  if (typeof node.setAttribute === 'function') node.setAttribute(name, next)
+}
+
+function setTitleIfChanged(node, title) {
+  if (!node) return
+  const next = String(title ?? '')
+  if (node.title !== next) node.title = next
+}
+
+function setClassIfChanged(node, cls) {
+  if (!node) return
+  if (node.className !== cls) node.className = cls
+}
+
+function setStylePropIfChanged(node, prop, val) {
+  if (!node || !node.style) return
+  if (node.style[prop] !== val) node.style[prop] = val
+}
+
+function createMetricTweener(env = {}) {
+  const getNow =
+    env.now ||
+    (() =>
+      typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now())
+  const raf =
+    env.requestAnimationFrame ||
+    (typeof requestAnimationFrame === 'function' ? (cb) => requestAnimationFrame(cb) : null)
+  const caf =
+    env.cancelAnimationFrame ||
+    (typeof cancelAnimationFrame === 'function' ? (id) => cancelAnimationFrame(id) : null)
+  const isReduced = env.isReducedMotion || (() => reducedMotion)
+  const isHidden =
+    env.isHidden || (() => Boolean(document.hidden || document.visibilityState === 'hidden'))
+  const hasRealRaf =
+    env.hasRealRaf !== undefined
+      ? Boolean(env.hasRealRaf)
+      : Boolean(
+          raf &&
+            caf &&
+            typeof performance !== 'undefined' &&
+            typeof performance.now === 'function'
+        )
+
+  const entries = new Map()
+  let rafId = null
+
+  function stopLoop() {
+    if (rafId !== null && caf) {
+      try {
+        caf(rafId)
+      } catch {
+        /* ignore */
+      }
+    }
+    rafId = null
+  }
+
+  function tick(ts) {
+    rafId = null
+    const now = typeof ts === 'number' && Number.isFinite(ts) ? ts : getNow()
+    const snapNow = isReduced() || isHidden()
+    let anyActive = false
+
+    for (const entry of entries.values()) {
+      if (!entry.active) continue
+      if (snapNow || entry.duration <= 0) {
+        entry.current = entry.to
+        entry.active = false
+        setTextIfChanged(entry.el, entry.format(entry.to))
+        continue
+      }
+      const elapsed = Math.max(0, now - entry.startTime)
+      const progress = Math.min(1, elapsed / entry.duration)
+      const val =
+        progress >= 1
+          ? entry.to
+          : entry.from + (entry.to - entry.from) * easeOutCubic(progress)
+      entry.current = val
+      setTextIfChanged(entry.el, entry.format(val))
+      if (progress >= 1) {
+        entry.active = false
+      } else {
+        anyActive = true
+      }
+    }
+
+    if (anyActive && raf && !isHidden() && !isReduced()) {
+      rafId = raf(tick)
+    }
+  }
+
+  function ensureLoop() {
+    if (rafId !== null || !raf) return
+    rafId = raf(tick)
+  }
+
+  function setNumber(key, node, target, formatFn, opts = {}) {
+    if (!node) return
+    if (target == null || !Number.isFinite(target)) {
+      entries.delete(key)
+      const fallback = typeof opts.fallback === 'function' ? opts.fallback() : opts.fallback ?? '--'
+      setTextIfChanged(node, fallback)
+      return
+    }
+
+    const prev = entries.get(key)
+    const immediate = Boolean(
+      opts.immediate ||
+        isReduced() ||
+        isHidden() ||
+        !hasRealRaf ||
+        (!prev && opts.snapOnFirst)
+    )
+
+    if (prev && Math.abs(prev.to - target) < 1e-9) {
+      prev.el = node
+      prev.format = formatFn
+      if (!prev.active || immediate) {
+        prev.current = target
+        prev.active = false
+        setTextIfChanged(node, formatFn(target))
+      }
+      return
+    }
+
+    const from = prev ? prev.current : opts.initialFrom !== undefined ? opts.initialFrom : 0
+    if (immediate || Math.abs(from - target) < 1e-9) {
+      entries.set(key, {
+        el: node,
+        from: target,
+        to: target,
+        current: target,
+        startTime: 0,
+        duration: 0,
+        format: formatFn,
+        active: false
+      })
+      setTextIfChanged(node, formatFn(target))
+      return
+    }
+
+    const duration = typeof opts.duration === 'number' && opts.duration > 0 ? opts.duration : 280
+    entries.set(key, {
+      el: node,
+      from,
+      to: target,
+      current: from,
+      startTime: getNow(),
+      duration,
+      format: formatFn,
+      active: true
+    })
+    ensureLoop()
+  }
+
+  function snapAll() {
+    stopLoop()
+    for (const entry of entries.values()) {
+      if (entry.active) {
+        entry.current = entry.to
+        entry.active = false
+        setTextIfChanged(entry.el, entry.format(entry.to))
+      }
+    }
+  }
+
+  function reset(key) {
+    if (key === undefined) {
+      stopLoop()
+      entries.clear()
+    } else {
+      entries.delete(key)
+    }
+  }
+
+  function getActiveCount() {
+    let n = 0
+    for (const e of entries.values()) {
+      if (e.active) n++
+    }
+    return n
+  }
+
+  function getState(key) {
+    return entries.get(key) || null
+  }
+
+  return {
+    setNumber,
+    snapAll,
+    reset,
+    dispose: stopLoop,
+    getActiveCount,
+    getState,
+    _tick: tick
+  }
+}
+
+/**
+ * Reconciles keyed DOM children in place without detaching surviving nodes
+ * whose order has not changed (preserving scroll position, hover, focus,
+ * and CSS width/opacity transitions).
+ */
+function reconcileKeyedChildren(parent, items, getKey, createEl, updateEl) {
+  if (!parent) return []
+
+  const canInsertBefore = typeof parent.insertBefore === 'function'
+  const existingChildren = Array.from(parent.children || [])
+  const existingByKey = new Map()
+  const nonKeyed = []
+
+  for (const child of existingChildren) {
+    const k = child?.dataset?.key
+    if (k !== undefined && k !== '' && !existingByKey.has(String(k))) {
+      existingByKey.set(String(k), child)
+    } else {
+      nonKeyed.push(child)
+    }
+  }
+
+  for (const extra of nonKeyed) {
+    if (typeof extra.remove === 'function') extra.remove()
+  }
+
+  const seenKeyCounts = new Map()
+  const nextKeys = new Set()
+  const ordered = []
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]
+    const rawKey = getKey(item, i)
+    const baseKey = rawKey == null || String(rawKey) === '' ? '__empty__' : String(rawKey)
+    let count = seenKeyCounts.get(baseKey) || 0
+    let key = count === 0 ? baseKey : `${baseKey}#${count}`
+    while (nextKeys.has(key)) {
+      count++
+      key = `${baseKey}#${count}`
+    }
+    seenKeyCounts.set(baseKey, count + 1)
+    nextKeys.add(key)
+
+    let node = existingByKey.get(key)
+    const isNew = !node
+    if (isNew) {
+      node = createEl(item, i)
+      if (node.dataset) node.dataset.key = key
+    }
+    updateEl(node, item, i, isNew)
+    ordered.push(node)
+  }
+
+  for (const [k, oldNode] of existingByKey.entries()) {
+    if (!nextKeys.has(k) && typeof oldNode.remove === 'function') {
+      oldNode.remove()
+    }
+  }
+
+  if (canInsertBefore) {
+    for (let i = 0; i < ordered.length; i++) {
+      const node = ordered[i]
+      const currentAtIndex = parent.children[i] || null
+      if (currentAtIndex !== node) {
+        parent.insertBefore(node, currentAtIndex)
+      }
+    }
+  } else {
+    // Minimal mock DOM fallback (used by lightweight Node VM tests)
+    parent.children = []
+    for (const node of ordered) {
+      parent.appendChild(node)
+    }
+  }
+
+  return ordered
+}
+
+function setEmptyState(container, text) {
+  if (!container) return
+  const children = container.children || []
+  if (
+    children.length === 1 &&
+    children[0]?.classList?.contains('empty') &&
+    children[0]?.dataset?.empty === '1'
+  ) {
+    setTextIfChanged(children[0], text)
+    return
+  }
+  container.innerHTML = ''
+  if (Array.isArray(container.children)) container.children.length = 0
+  const emptyEl = document.createElement('div')
+  emptyEl.className = 'empty muted'
+  if (emptyEl.dataset) emptyEl.dataset.empty = '1'
+  emptyEl.textContent = text
+  container.appendChild(emptyEl)
+}
+
+function setSkeletonCards(container, count = 3) {
+  if (!container) return
+  const children = container.children || []
+  if (children.length > 0 && children[0]?.dataset?.skeleton === '1') return
+  container.innerHTML = ''
+  if (Array.isArray(container.children)) container.children.length = 0
+  for (let i = 0; i < count; i++) {
+    const card = document.createElement('div')
+    card.className = 'skeleton-card'
+    if (card.dataset) card.dataset.skeleton = '1'
+    card.innerHTML = `
+      <div class="skeleton-bar w-40"></div>
+      <div class="skeleton-bar sm w-100"></div>
+      <div class="skeleton-bar w-65"></div>
+    `
+    container.appendChild(card)
+  }
+}
+
 const el = (id) => document.getElementById(id)
 
 let activeMainTab = 'history'
@@ -201,6 +537,7 @@ let activeRange = 'all'
 let activeThemeMode = 'auto'
 let activeLangPref = 'auto'
 let activeLang = 'en'
+let reducedMotion = false
 let hostThemeHint =
   URL_HOST_THEME === 'light' || URL_HOST_THEME === 'dark' ? URL_HOST_THEME : null
 let hostLocaleHint = URL_HOST_LOCALE ? URL_HOST_LOCALE.trim() : null
@@ -214,12 +551,75 @@ let currentClickMode = 'sidebar'
 let lastState = null
 let lastHistory = null
 let selectedHeatmapDay = null
+let selectedHeatmapCell = null
+let lastHeatmapLayoutKey = ''
+let heatmapCellMap = new Map()
+let heatmapMonthSpans = []
+let heatmapDidDrag = false
 let historyReqSeq = 0
 let langReqSeq = 0
 let pendingLangPref = null
 let launchNoBrowserActive = false
 let colorCanvasCtx = null
+let themeObserver = null
+let launchFeedbackTimer = null
+let revealCleanupTimer = null
+const cleanupCallbacks = []
 const pageMountedAt = Date.now()
+
+const tweener = createMetricTweener()
+
+function syncReducedMotion() {
+  try {
+    if (window.matchMedia) {
+      reducedMotion = Boolean(window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+    }
+  } catch {
+    reducedMotion = false
+  }
+  if (reducedMotion) {
+    tweener.snapAll()
+  }
+}
+
+function triggerPaneEnter(node) {
+  if (!node || reducedMotion) return
+  node.classList.remove('pane-enter')
+  // Force reflow only when supported in browser DOM so animation restarts cleanly
+  if (typeof node.offsetWidth === 'number') {
+    void node.offsetWidth
+  }
+  node.classList.add('pane-enter')
+}
+
+function scheduleBarWidth(fillEl, targetPct, isNew, immediate) {
+  if (!fillEl || !fillEl.style) return
+  if (fillEl._widthRafId != null && typeof cancelAnimationFrame === 'function') {
+    try {
+      cancelAnimationFrame(fillEl._widthRafId)
+    } catch {
+      /* ignore */
+    }
+    fillEl._widthRafId = null
+  }
+  const pctStr = `${targetPct}%`
+  if (
+    isNew &&
+    !immediate &&
+    !reducedMotion &&
+    typeof requestAnimationFrame === 'function' &&
+    typeof cancelAnimationFrame === 'function' &&
+    !document.hidden
+  ) {
+    fillEl.style.width = '0%'
+    fillEl._widthRafId = requestAnimationFrame(() => {
+      fillEl._widthRafId = null
+      fillEl.style.width = pctStr
+    })
+  } else {
+    setStylePropIfChanged(fillEl, 'width', pctStr)
+  }
+}
 
 function detectHostLocale() {
   if (!IS_POPOVER && window.orca && typeof window.orca.locale === 'string' && window.orca.locale.trim()) {
@@ -275,11 +675,14 @@ function syncThemeButton() {
   const labelEl = el('themeLabel')
   const label = d.themeLabels[activeThemeMode] || d.themeLabels.auto
   const title = d.themeTitles[activeThemeMode] || d.themeTitles.auto
-  if (iconEl) iconEl.innerHTML = THEME_SVGS[activeThemeMode] || THEME_SVGS.auto
-  if (labelEl) labelEl.textContent = label
+  if (iconEl) {
+    const svg = THEME_SVGS[activeThemeMode] || THEME_SVGS.auto
+    if (iconEl.innerHTML !== svg) iconEl.innerHTML = svg
+  }
+  setTextIfChanged(labelEl, label)
   if (btn) {
-    btn.title = title
-    btn.setAttribute('aria-label', title)
+    setTitleIfChanged(btn, title)
+    setAttrIfChanged(btn, 'aria-label', title)
   }
 }
 
@@ -288,10 +691,10 @@ function syncLangButton() {
   const info = I18N.formatLangButton(activeLangPref, activeLang, hostLang)
   const btn = el('langBtn')
   const labelEl = el('langLabel')
-  if (labelEl) labelEl.textContent = info.label
+  setTextIfChanged(labelEl, info.label)
   if (btn) {
-    btn.title = info.title
-    btn.setAttribute('aria-label', info.title)
+    setTitleIfChanged(btn, info.title)
+    setAttrIfChanged(btn, 'aria-label', info.title)
   }
 }
 
@@ -299,29 +702,29 @@ function syncPinButton() {
   const d = I18N.dict(activeLang)
   const btn = el('pinPopoverBtn')
   if (!btn) return
-  btn.textContent = popoverPinned ? d.pinnedPopover : d.pinPopover
-  btn.title = popoverPinned ? d.pinnedPopoverTitle : d.pinPopoverTitle
+  setTextIfChanged(btn, popoverPinned ? d.pinnedPopover : d.pinPopover)
+  setTitleIfChanged(btn, popoverPinned ? d.pinnedPopoverTitle : d.pinPopoverTitle)
 }
 
 function syncHeaderTitle() {
   const d = I18N.dict(activeLang)
   if (!IS_POPOVER) {
-    el('hdrTitle').textContent = d.appTitle
-    el('hdrSubtitle').style.display = 'none'
+    setTextIfChanged(el('hdrTitle'), d.appTitle)
+    setStylePropIfChanged(el('hdrSubtitle'), 'display', 'none')
     document.title = d.appTitle
     return
   }
   if (activeMainTab === 'history') {
-    el('hdrTitle').textContent = d.popoverHistoryTitle
-    el('hdrSubtitle').textContent = d.popoverHistorySubtitle
-    el('hdrSubtitle').style.display = 'block'
+    setTextIfChanged(el('hdrTitle'), d.popoverHistoryTitle)
+    setTextIfChanged(el('hdrSubtitle'), d.popoverHistorySubtitle)
+    setStylePropIfChanged(el('hdrSubtitle'), 'display', 'block')
     document.title = WINDOW_TAG
       ? `${d.popoverHistoryTitle} · ${WINDOW_TAG}`
       : d.popoverHistoryTitle
   } else {
-    el('hdrTitle').textContent = d.popoverLiveTitle
-    el('hdrSubtitle').textContent = d.popoverLiveSubtitle
-    el('hdrSubtitle').style.display = 'block'
+    setTextIfChanged(el('hdrTitle'), d.popoverLiveTitle)
+    setTextIfChanged(el('hdrSubtitle'), d.popoverLiveSubtitle)
+    setStylePropIfChanged(el('hdrSubtitle'), 'display', 'block')
     document.title = WINDOW_TAG
       ? `${d.popoverLiveTitle} · ${WINDOW_TAG}`
       : d.popoverLiveTitle
@@ -336,7 +739,7 @@ function applyStaticTranslations() {
   for (const node of document.querySelectorAll('[data-i18n]')) {
     const key = node.dataset.i18n
     if (key && typeof d[key] === 'string') {
-      node.textContent = d[key]
+      setTextIfChanged(node, d[key])
     }
   }
 
@@ -346,71 +749,73 @@ function applyStaticTranslations() {
   syncPinButton()
 
   const followBtn = el('followBtn')
-  if (followBtn) followBtn.title = d.followBtnTitle
+  if (followBtn) setTitleIfChanged(followBtn, d.followBtnTitle)
 
   const modeBtn = el('popoverModeBtn')
   if (modeBtn) {
     const isPop = currentClickMode === 'popover'
-    modeBtn.textContent = isPop ? d.popoverModeOn : d.popoverModeOff
-    modeBtn.title = d.popoverModeTitle
+    setTextIfChanged(modeBtn, isPop ? d.popoverModeOn : d.popoverModeOff)
+    setTitleIfChanged(modeBtn, d.popoverModeTitle)
   }
 
   const launchBtn = el('launchPopoverBtn')
   if (launchBtn) {
-    launchBtn.textContent = launchNoBrowserActive ? d.noBrowserBtn : d.launchPopover
-    launchBtn.title = launchNoBrowserActive ? d.noBrowserTitle : d.launchPopoverTitle
+    setTextIfChanged(launchBtn, launchNoBrowserActive ? d.noBrowserBtn : d.launchPopover)
+    setTitleIfChanged(launchBtn, launchNoBrowserActive ? d.noBrowserTitle : d.launchPopoverTitle)
   }
 
   const refreshBtn = el('refreshBtn')
-  if (refreshBtn) refreshBtn.title = d.refreshBtnTitle
+  if (refreshBtn) setTitleIfChanged(refreshBtn, d.refreshBtnTitle)
 
   const closeBtn = el('closePopoverBtn')
   if (closeBtn) {
-    closeBtn.title = d.closeBtnTitle
-    closeBtn.setAttribute('aria-label', d.closeBtnAria)
+    setTitleIfChanged(closeBtn, d.closeBtnTitle)
+    setAttrIfChanged(closeBtn, 'aria-label', d.closeBtnAria)
   }
 
   const heroBar = el('heroBar')
   if (heroBar) {
-    heroBar.title = d.heroBarTitle
-    heroBar.setAttribute('aria-label', d.heroBarAria)
+    setTitleIfChanged(heroBar, d.heroBarTitle)
+    setAttrIfChanged(heroBar, 'aria-label', d.heroBarAria)
   }
 
   const mainTabs = el('mainTabs')
-  if (mainTabs) mainTabs.setAttribute('aria-label', d.mainTabsAria)
+  if (mainTabs) setAttrIfChanged(mainTabs, 'aria-label', d.mainTabsAria)
 
   const weekdaysEl = el('heatmapWeekdays')
   if (weekdaysEl) {
     const spans = weekdaysEl.querySelectorAll('span')
     for (let i = 0; i < spans.length && i < d.heatmapWeekdays.length; i++) {
-      spans[i].textContent = d.heatmapWeekdays[i]
+      setTextIfChanged(spans[i], d.heatmapWeekdays[i])
     }
   }
 
   const tipEl = el('heatmapTip')
   if (tipEl) {
     if (selectedHeatmapDay) {
-      tipEl.textContent = I18N.formatHeatmapDayTip(
-        selectedHeatmapDay,
-        fmtTokens(selectedHeatmapDay.totalTokens),
-        activeLang
+      setTextIfChanged(
+        tipEl,
+        I18N.formatHeatmapDayTip(selectedHeatmapDay, fmtTokens(selectedHeatmapDay.totalTokens), activeLang)
       )
     } else {
-      tipEl.textContent = d.heatmapTipDefault
+      setTextIfChanged(tipEl, d.heatmapTipDefault)
     }
   }
 
   if (!lastHistory) {
-    el('hCurStreak').textContent = I18N.formatStreakDays(0, activeLang)
-    el('hMaxStreak').textContent = I18N.formatStreakDays(0, activeLang)
-    el('heatmapSummary').textContent = I18N.formatHeatmapSummary(activeRange, '0', 0, activeLang)
+    setTextIfChanged(el('hCurStreak'), I18N.formatStreakDays(0, activeLang))
+    setTextIfChanged(el('hMaxStreak'), I18N.formatStreakDays(0, activeLang))
+    setTextIfChanged(
+      el('heatmapSummary'),
+      I18N.formatHeatmapSummary(activeRange, '0', 0, activeLang)
+    )
   }
 
   if (!lastState) {
-    el('mCache').textContent = I18N.formatCacheShort(0, activeLang)
-    el('mTurns').textContent = I18N.formatTurnsShort(0, activeLang)
-    el('sessionTitle').textContent = d.waitingSession
-    el('sessionCount').textContent = I18N.formatSessionCount(0, activeLang)
+    setTextIfChanged(el('mCache'), I18N.formatCacheShort(0, activeLang))
+    setTextIfChanged(el('mTurns'), I18N.formatTurnsShort(0, activeLang))
+    setTextIfChanged(el('sessionTitle'), d.waitingSession)
+    setTextIfChanged(el('sessionCount'), I18N.formatSessionCount(0, activeLang))
   }
 }
 
@@ -423,6 +828,10 @@ function applyPanelLanguage(pref, resolvedOverride) {
   const changed = nextPref !== activeLangPref || resolved !== activeLang
   activeLangPref = nextPref
   activeLang = resolved
+
+  if (changed) {
+    tweener.snapAll()
+  }
 
   try {
     localStorage.setItem('orca-turn-metrics:language', nextPref)
@@ -542,10 +951,89 @@ function applyPanelTheme(mode) {
   syncThemeButton()
 }
 
-function setMainTab(tab) {
-  activeMainTab = tab === 'live' ? 'live' : 'history'
-  el('liveView').style.display = activeMainTab === 'live' ? 'flex' : 'none'
-  el('historyView').style.display = activeMainTab === 'history' ? 'flex' : 'none'
+/* ========== Skeleton Loading States ========== */
+
+function setHistoryLoadingState(loading) {
+  const loadingEl = el('historyLoading')
+  if (loadingEl) {
+    setStylePropIfChanged(loadingEl, 'display', loading ? 'inline-flex' : 'none')
+  }
+  const historyCard = el('historyCard')
+  if (historyCard) {
+    historyCard.classList.toggle('is-refreshing', Boolean(loading && lastHistory))
+  }
+
+  const showInitialSkeleton = Boolean(loading && !lastHistory)
+  const kpiNodes = document.querySelectorAll('#histOverviewPane .kpi')
+  for (const kpi of kpiNodes) {
+    kpi.classList.toggle('is-skeleton', showInitialSkeleton)
+  }
+
+  const hmWrap = el('heatmapWrap')
+  if (hmWrap) {
+    hmWrap.classList.toggle('is-skeleton', showInitialSkeleton)
+  }
+
+  if (showInitialSkeleton) {
+    const grid = el('heatmapGrid')
+    if (grid && (!grid.children || grid.children.length === 0)) {
+      const frag =
+        typeof document.createDocumentFragment === 'function'
+          ? document.createDocumentFragment()
+          : grid
+      for (let i = 0; i < 16 * 7; i++) {
+        const cell = document.createElement('span')
+        cell.className = 'hm-cell skeleton'
+        if (cell.dataset) cell.dataset.skeleton = '1'
+        frag.appendChild(cell)
+      }
+      if (frag !== grid) grid.appendChild(frag)
+    }
+    setSkeletonCards(el('projectList'), 3)
+    setSkeletonCards(el('modelList'), 3)
+  } else if (!loading && !lastHistory) {
+    const d = I18N.dict(activeLang)
+    const grid = el('heatmapGrid')
+    if (grid && grid.children && grid.children.length > 0 && grid.children[0]?.dataset?.skeleton === '1') {
+      grid.innerHTML = ''
+      if (Array.isArray(grid.children)) grid.children.length = 0
+    }
+    const projList = el('projectList')
+    if (projList && projList.children && projList.children.length > 0 && projList.children[0]?.dataset?.skeleton === '1') {
+      setEmptyState(projList, d.emptyProjects)
+    }
+    const modList = el('modelList')
+    if (modList && modList.children && modList.children.length > 0 && modList.children[0]?.dataset?.skeleton === '1') {
+      setEmptyState(modList, d.emptyModels)
+    }
+  }
+}
+
+function setLiveSkeletonState(loading) {
+  const showSkeleton = Boolean(loading && !lastState)
+  const statNodes = document.querySelectorAll('#activeCard .stat')
+  for (const st of statNodes) {
+    st.classList.toggle('is-skeleton', showSkeleton)
+  }
+}
+
+/* ========== Tab & Sub-Tab Switching ========== */
+
+function setMainTab(tab, opts = {}) {
+  const next = tab === 'live' ? 'live' : 'history'
+  const changed = next !== activeMainTab || opts.force
+  activeMainTab = next
+
+  const liveView = el('liveView')
+  const historyView = el('historyView')
+  setStylePropIfChanged(liveView, 'display', activeMainTab === 'live' ? 'flex' : 'none')
+  setStylePropIfChanged(historyView, 'display', activeMainTab === 'history' ? 'flex' : 'none')
+
+  if (changed && !opts.silent) {
+    tweener.snapAll()
+    triggerPaneEnter(activeMainTab === 'live' ? liveView : historyView)
+  }
+
   for (const btn of el('mainTabs').querySelectorAll('button')) {
     btn.classList.toggle('on', btn.dataset.tab === activeMainTab)
   }
@@ -556,19 +1044,36 @@ function setMainTab(tab) {
 }
 
 function setHistorySub(sub) {
-  activeHistSub = sub === 'models' || sub === 'projects' ? sub : 'overview'
-  el('histOverviewPane').style.display = activeHistSub === 'overview' ? 'flex' : 'none'
-  el('histProjectsPane').style.display = activeHistSub === 'projects' ? 'flex' : 'none'
-  el('histModelsPane').style.display = activeHistSub === 'models' ? 'flex' : 'none'
+  const next = sub === 'models' || sub === 'projects' ? sub : 'overview'
+  const changed = next !== activeHistSub
+  activeHistSub = next
+
+  const overview = el('histOverviewPane')
+  const projects = el('histProjectsPane')
+  const models = el('histModelsPane')
+  setStylePropIfChanged(overview, 'display', activeHistSub === 'overview' ? 'flex' : 'none')
+  setStylePropIfChanged(projects, 'display', activeHistSub === 'projects' ? 'flex' : 'none')
+  setStylePropIfChanged(models, 'display', activeHistSub === 'models' ? 'flex' : 'none')
+
+  if (changed) {
+    const activePane =
+      activeHistSub === 'projects' ? projects : activeHistSub === 'models' ? models : overview
+    triggerPaneEnter(activePane)
+    if (activeHistSub === 'overview') {
+      updateHeatmapScrollFades()
+    }
+  }
+
   for (const btn of el('historySubTabs').querySelectorAll('button')) {
     btn.classList.toggle('on', btn.dataset.sub === activeHistSub)
   }
 }
 
-async function loadHistory(force = false) {
+async function loadHistory(force = false, opts = {}) {
   if (!bridge.canRequest()) return
   const seq = ++historyReqSeq
-  el('historyLoading').style.display = 'inline'
+  const hadHistory = Boolean(lastHistory)
+  setHistoryLoadingState(true)
   try {
     const data = await bridge.request('getHistory', {
       range: activeRange,
@@ -576,30 +1081,227 @@ async function loadHistory(force = false) {
     })
     if (seq !== historyReqSeq) return
     lastHistory = data
-    renderHistory(data)
+    setHistoryLoadingState(false)
+    renderHistory(data, {
+      animateReveal: Boolean(opts.animateReveal || !hadHistory),
+      immediate: Boolean(opts.immediate)
+    })
   } catch (err) {
     if (seq !== historyReqSeq) return
+    setHistoryLoadingState(false)
     console.error('Failed to load usage history:', err)
   } finally {
     if (seq === historyReqSeq) {
-      el('historyLoading').style.display = 'none'
+      setHistoryLoadingState(false)
     }
   }
 }
 
-function renderHeatmap(days) {
-  const grid = el('heatmapGrid')
-  const monthsEl = el('heatmapMonths')
+/* ========== Heatmap (Incremental Patching + Custom Scroll Interactions) ========== */
+
+function updateHeatmapScrollFades() {
+  const sc = el('heatmapScroll')
+  const shell = el('heatmapScrollShell')
+  if (!sc || !shell || !shell.classList) return
+  const maxScroll = Math.max(0, (sc.scrollWidth || 0) - (sc.clientWidth || 0))
+  const left = sc.scrollLeft || 0
+  shell.classList.toggle('can-scroll-left', maxScroll > 2 && left > 2)
+  shell.classList.toggle('can-scroll-right', maxScroll > 2 && left < maxScroll - 2)
+}
+
+function showHeatmapTip(day, cellEl) {
   const tipEl = el('heatmapTip')
-  const d = I18N.dict(activeLang)
-  grid.innerHTML = ''
-  monthsEl.innerHTML = ''
-  if (!days || !days.length) return
+  if (selectedHeatmapCell && selectedHeatmapCell !== cellEl) {
+    selectedHeatmapCell.classList.remove('sel')
+  }
+  selectedHeatmapCell = cellEl || null
+  selectedHeatmapDay = day || null
+  if (cellEl) cellEl.classList.add('sel')
+  if (tipEl) {
+    if (day) {
+      setTextIfChanged(
+        tipEl,
+        I18N.formatHeatmapDayTip(day, fmtTokens(day.totalTokens), activeLang)
+      )
+    } else {
+      setTextIfChanged(tipEl, I18N.dict(activeLang).heatmapTipDefault)
+    }
+  }
+}
 
-  const [y0, m0, d0] = days[0].date.split('-').map(Number)
-  const firstDow = new Date(y0, m0 - 1, d0).getDay()
-  const totalCols = Math.ceil((firstDow + days.length) / 7)
+function normalizeWheelDelta(delta, deltaMode, pageSize) {
+  if (!delta) return 0
+  if (deltaMode === 1) return delta * 16
+  if (deltaMode === 2) return delta * (pageSize || 300)
+  return delta
+}
 
+function canOuterScrollVertically(node, deltaY) {
+  if (!deltaY) return false
+  let cur = node ? node.parentElement : null
+  while (cur && cur !== document.documentElement) {
+    if (typeof getComputedStyle === 'function') {
+      const oy = getComputedStyle(cur).overflowY
+      if (
+        (oy === 'auto' || oy === 'scroll' || oy === 'overlay') &&
+        (cur.scrollHeight || 0) > (cur.clientHeight || 0) + 1
+      ) {
+        if (deltaY > 0 && cur.scrollTop + cur.clientHeight < cur.scrollHeight - 1) return true
+        if (deltaY < 0 && cur.scrollTop > 1) return true
+      }
+    }
+    cur = cur.parentElement
+  }
+  const rootScroller = document.scrollingElement || document.documentElement
+  if (rootScroller && (rootScroller.scrollHeight || 0) > (rootScroller.clientHeight || 0) + 1) {
+    if (deltaY > 0 && rootScroller.scrollTop + rootScroller.clientHeight < rootScroller.scrollHeight - 1) {
+      return true
+    }
+    if (deltaY < 0 && rootScroller.scrollTop > 1) {
+      return true
+    }
+  }
+  return false
+}
+
+function setupHeatmapInteractions() {
+  const grid = el('heatmapGrid')
+  const sc = el('heatmapScroll')
+
+  if (grid) {
+    const resolveCell = (target) => {
+      if (!target || typeof target.closest !== 'function') return null
+      const cell = target.closest('.hm-cell[data-date]')
+      return cell && cell._dayData ? cell : null
+    }
+    grid.addEventListener('mouseover', (ev) => {
+      if (heatmapDidDrag) return
+      const cell = resolveCell(ev.target)
+      if (cell) showHeatmapTip(cell._dayData, cell)
+    })
+    grid.addEventListener('click', (ev) => {
+      if (heatmapDidDrag) return
+      const cell = resolveCell(ev.target)
+      if (cell) showHeatmapTip(cell._dayData, cell)
+    })
+  }
+
+  if (sc) {
+    sc.addEventListener('scroll', () => {
+      updateHeatmapScrollFades()
+    })
+
+    // Translate vertical mouse-wheel over heatmap to horizontal scroll only when Shift is held
+    // or when the outer panel/viewport cannot scroll vertically in that direction.
+    sc.addEventListener(
+      'wheel',
+      (ev) => {
+        if (ev.ctrlKey) return
+        if ((sc.scrollWidth || 0) <= (sc.clientWidth || 0) + 1) return
+        const dx = normalizeWheelDelta(ev.deltaX || 0, ev.deltaMode, sc.clientWidth)
+        const dy = normalizeWheelDelta(ev.deltaY || 0, ev.deltaMode, sc.clientWidth)
+        if (Math.abs(dy) <= Math.abs(dx) || dy === 0) return
+        if (!ev.shiftKey && canOuterScrollVertically(sc, dy)) return
+        const prev = sc.scrollLeft
+        sc.scrollLeft += dy
+        if (sc.scrollLeft !== prev) {
+          ev.preventDefault()
+          updateHeatmapScrollFades()
+        }
+      },
+      { passive: false }
+    )
+
+    // Drag-to-scroll with small threshold so clicks still select days cleanly
+    let pointerDown = false
+    let startX = 0
+    let startScrollLeft = 0
+    let activePointerId = null
+
+    const endDrag = (ev) => {
+      if (!pointerDown) return
+      if (ev && ev.pointerId !== undefined && activePointerId !== null && ev.pointerId !== activePointerId) {
+        return
+      }
+      pointerDown = false
+      sc.classList.remove('is-dragging')
+      if (typeof sc.releasePointerCapture === 'function' && activePointerId != null) {
+        try {
+          sc.releasePointerCapture(activePointerId)
+        } catch {
+          /* ignore */
+        }
+      }
+      activePointerId = null
+      if (heatmapDidDrag) {
+        setTimeout(() => {
+          heatmapDidDrag = false
+        }, 0)
+      }
+    }
+
+    sc.addEventListener('pointerdown', (ev) => {
+      if (ev.button !== 0) return
+      if ((sc.scrollWidth || 0) <= (sc.clientWidth || 0) + 1) return
+      // Ignore clicks on the horizontal scrollbar track/thumb
+      if (
+        typeof sc.getBoundingClientRect === 'function' &&
+        typeof sc.clientHeight === 'number' &&
+        sc.clientHeight > 0
+      ) {
+        const rect = sc.getBoundingClientRect()
+        if (ev.clientY - rect.top > sc.clientHeight) return
+      }
+      pointerDown = true
+      heatmapDidDrag = false
+      startX = ev.clientX
+      startScrollLeft = sc.scrollLeft
+      activePointerId = ev.pointerId
+    })
+
+    sc.addEventListener('pointermove', (ev) => {
+      if (!pointerDown || ev.pointerId !== activePointerId) return
+      if (ev.pointerType === 'mouse' && (ev.buttons & 1) === 0) {
+        endDrag()
+        return
+      }
+      const dx = ev.clientX - startX
+      if (!heatmapDidDrag && Math.abs(dx) >= 4) {
+        heatmapDidDrag = true
+        sc.classList.add('is-dragging')
+        if (typeof sc.setPointerCapture === 'function' && activePointerId != null) {
+          try {
+            sc.setPointerCapture(activePointerId)
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+      if (heatmapDidDrag) {
+        sc.scrollLeft = startScrollLeft - dx
+        updateHeatmapScrollFades()
+      }
+    })
+
+    const onWinPointerUp = (ev) => endDrag(ev)
+    const onWinBlur = () => endDrag()
+
+    sc.addEventListener('pointerup', endDrag)
+    sc.addEventListener('pointercancel', endDrag)
+    sc.addEventListener('lostpointercapture', () => endDrag())
+    sc.addEventListener('pointerleave', (ev) => {
+      if (!heatmapDidDrag) endDrag(ev)
+    })
+    window.addEventListener('pointerup', onWinPointerUp)
+    window.addEventListener('blur', onWinBlur)
+    cleanupCallbacks.push(() => {
+      window.removeEventListener?.('pointerup', onWinPointerUp)
+      window.removeEventListener?.('blur', onWinBlur)
+    })
+  }
+}
+
+function computeHeatmapMonthLabels(days, firstDow, totalCols, d) {
   const monthLabels = new Array(totalCols).fill('')
   let prevMonth = -1
   for (let i = 0; i < days.length; i++) {
@@ -616,70 +1318,300 @@ function renderHeatmap(days) {
       prevMonth = m
     }
   }
+  return monthLabels
+}
+
+function renderHeatmap(days, opts = {}) {
+  const grid = el('heatmapGrid')
+  const monthsEl = el('heatmapMonths')
+  const tipEl = el('heatmapTip')
+  const d = I18N.dict(activeLang)
+
+  if (!days || !days.length) {
+    lastHeatmapLayoutKey = ''
+    heatmapCellMap.clear()
+    heatmapMonthSpans = []
+    selectedHeatmapCell = null
+    selectedHeatmapDay = null
+    if (grid) grid.innerHTML = ''
+    if (monthsEl) monthsEl.innerHTML = ''
+    if (tipEl) setTextIfChanged(tipEl, d.heatmapTipDefault)
+    updateHeatmapScrollFades()
+    return
+  }
+
+  const [y0, m0, d0] = days[0].date.split('-').map(Number)
+  const firstDow = new Date(y0, m0 - 1, d0).getDay()
+  const totalCols = Math.ceil((firstDow + days.length) / 7)
+  const monthLabels = computeHeatmapMonthLabels(days, firstDow, totalCols, d)
+  const layoutKey = `${days[0].date}:${days.length}:${firstDow}`
+  const prevSelectedDate = selectedHeatmapDay?.date || null
+
+  // Fast path: same 365-day grid layout -> patch cells & months in place (preserves scroll & hover!)
+  if (
+    layoutKey === lastHeatmapLayoutKey &&
+    heatmapCellMap.size === days.length &&
+    heatmapMonthSpans.length === totalCols
+  ) {
+    for (let c = 0; c < totalCols; c++) {
+      setTextIfChanged(heatmapMonthSpans[c], monthLabels[c])
+    }
+
+    let matchedDay = null
+    let matchedCell = null
+    for (const day of days) {
+      const cell = heatmapCellMap.get(day.date)
+      if (!cell) continue
+      const isSel = cell === selectedHeatmapCell || (prevSelectedDate && day.date === prevSelectedDate)
+      const nextCls = `hm-cell lv-${day.level || 0}${isSel ? ' sel' : ''}`
+      setClassIfChanged(cell, nextCls)
+      setTitleIfChanged(
+        cell,
+        I18N.formatHeatmapDayTitle(day, fmtTokens(day.totalTokens), activeLang)
+      )
+      cell._dayData = day
+      if (isSel) {
+        matchedDay = day
+        matchedCell = cell
+      }
+    }
+
+    if (matchedDay && matchedCell) {
+      showHeatmapTip(matchedDay, matchedCell)
+    } else if (!selectedHeatmapDay && tipEl) {
+      setTextIfChanged(tipEl, d.heatmapTipDefault)
+    }
+    updateHeatmapScrollFades()
+    return
+  }
+
+  // Full initial/layout rebuild
+  lastHeatmapLayoutKey = layoutKey
+  heatmapCellMap.clear()
+  heatmapMonthSpans = []
+  selectedHeatmapCell = null
+  grid.innerHTML = ''
+  monthsEl.innerHTML = ''
+  if (Array.isArray(grid.children)) grid.children.length = 0
+  if (Array.isArray(monthsEl.children)) monthsEl.children.length = 0
+
+  const monthsFrag =
+    typeof document.createDocumentFragment === 'function'
+      ? document.createDocumentFragment()
+      : monthsEl
   for (let c = 0; c < totalCols; c++) {
     const span = document.createElement('span')
     span.textContent = monthLabels[c]
-    monthsEl.appendChild(span)
+    heatmapMonthSpans.push(span)
+    monthsFrag.appendChild(span)
   }
+  if (monthsFrag !== monthsEl) monthsEl.appendChild(monthsFrag)
+
+  const gridFrag =
+    typeof document.createDocumentFragment === 'function'
+      ? document.createDocumentFragment()
+      : grid
 
   for (let p = 0; p < firstDow; p++) {
     const pad = document.createElement('span')
     pad.className = 'hm-cell pad'
-    grid.appendChild(pad)
+    gridFrag.appendChild(pad)
   }
 
-  let selectedCell = null
-  const showTip = (day, cellEl) => {
-    if (selectedCell) selectedCell.classList.remove('sel')
-    selectedCell = cellEl
-    selectedHeatmapDay = day
-    if (cellEl) cellEl.classList.add('sel')
-    tipEl.textContent = I18N.formatHeatmapDayTip(day, fmtTokens(day.totalTokens), activeLang)
-  }
-
-  const prevSelectedDate = selectedHeatmapDay?.date || null
+  const doReveal = Boolean(opts.animateReveal && !reducedMotion)
   let matchedPrev = null
 
-  for (const day of days) {
+  for (let i = 0; i < days.length; i++) {
+    const day = days[i]
     const cell = document.createElement('span')
-    cell.className = `hm-cell lv-${day.level || 0}`
+    const col = Math.floor((firstDow + i) / 7)
+    cell.className = `hm-cell lv-${day.level || 0}${doReveal ? ' hm-reveal' : ''}`
+    if (doReveal && cell.style && typeof cell.style.setProperty === 'function') {
+      const bucket = Math.min(7, Math.floor((col / Math.max(1, totalCols)) * 8))
+      cell.style.setProperty('--col-bucket', String(bucket))
+    }
+    if (cell.dataset) cell.dataset.date = day.date
+    cell._dayData = day
     cell.title = I18N.formatHeatmapDayTitle(day, fmtTokens(day.totalTokens), activeLang)
-    cell.addEventListener('mouseenter', () => showTip(day, cell))
-    cell.addEventListener('click', () => showTip(day, cell))
+    heatmapCellMap.set(day.date, cell)
     if (prevSelectedDate && day.date === prevSelectedDate) {
       matchedPrev = { day, cell }
     }
-    grid.appendChild(cell)
+    gridFrag.appendChild(cell)
+  }
+  if (gridFrag !== grid) grid.appendChild(gridFrag)
+
+  if (doReveal) {
+    if (revealCleanupTimer) clearTimeout(revealCleanupTimer)
+    revealCleanupTimer = setTimeout(() => {
+      revealCleanupTimer = null
+      for (const cell of heatmapCellMap.values()) {
+        cell.classList.remove('hm-reveal')
+      }
+    }, 260)
   }
 
   if (matchedPrev) {
-    showTip(matchedPrev.day, matchedPrev.cell)
+    showHeatmapTip(matchedPrev.day, matchedPrev.cell)
   } else {
-    selectedHeatmapDay = null
-    tipEl.textContent = d.heatmapTipDefault
+    showHeatmapTip(null, null)
   }
 
   requestAnimationFrame(() => {
     const sc = el('heatmapScroll')
-    if (sc) sc.scrollLeft = sc.scrollWidth
+    if (sc) {
+      sc.scrollLeft = sc.scrollWidth
+      updateHeatmapScrollFades()
+    }
   })
 }
 
-function renderProjects(projects) {
+/* ========== Distribution Bar Incremental Patcher ========== */
+
+function patchDistContainer(container, entries, immediate = false) {
+  if (!container) return
+  if (!entries || !entries.length) {
+    container.innerHTML = ''
+    if (Array.isArray(container.children)) container.children.length = 0
+    container._barEl = null
+    container._legendEl = null
+    return
+  }
+
+  let barEl = container._barEl
+  let legendEl = container._legendEl
+  const isAttached = (child) => {
+    if (!child) return false
+    if ('parentNode' in child) return child.parentNode === container
+    return Array.isArray(container.children) && container.children.includes(child)
+  }
+  if (!barEl || !legendEl || !isAttached(barEl) || !isAttached(legendEl)) {
+    container.innerHTML = ''
+    if (Array.isArray(container.children)) container.children.length = 0
+    barEl = document.createElement('div')
+    barEl.className = 'dist-bar'
+    legendEl = document.createElement('div')
+    legendEl.className = 'dist-legend'
+    container.appendChild(barEl)
+    container.appendChild(legendEl)
+    container._barEl = barEl
+    container._legendEl = legendEl
+  }
+
+  reconcileKeyedChildren(
+    barEl,
+    entries,
+    (e) => e.key,
+    () => document.createElement('span'),
+    (seg, e, _i, isNew) => {
+      setClassIfChanged(seg, `dist-seg ${e.colorCls}`)
+      setTitleIfChanged(seg, `${e.name}: ${fmtTokens(e.totalTokens)} (${e.sharePct}%)`)
+      scheduleBarWidth(seg, Math.max(2, e.sharePct), isNew, immediate)
+    }
+  )
+
+  reconcileKeyedChildren(
+    legendEl,
+    entries,
+    (e) => e.key,
+    () => {
+      const item = document.createElement('span')
+      item.className = 'dist-item'
+      const dot = document.createElement('span')
+      dot.className = 'dist-dot'
+      const label = document.createElement('span')
+      item.appendChild(dot)
+      item.appendChild(label)
+      item._dot = dot
+      item._label = label
+      return item
+    },
+    (item, e) => {
+      setClassIfChanged(item._dot, `dist-dot ${e.colorCls}`)
+      setTextIfChanged(item._label, `${e.name} ${e.sharePct}%`)
+    }
+  )
+}
+
+/* ========== Projects & Models (Keyed Incremental Cards) ========== */
+
+function syncSourcePills(pillsWrap, sources) {
+  const list = Array.isArray(sources) ? sources : []
+  reconcileKeyedChildren(
+    pillsWrap,
+    list,
+    (src) => src,
+    () => document.createElement('span'),
+    (pill, src) => {
+      const meta = getSourceMeta(src)
+      setClassIfChanged(pill, `agent-pill ${meta.cls}`)
+      setTextIfChanged(pill, meta.name)
+    }
+  )
+}
+
+function createMetricCardEl(isProject) {
+  const card = document.createElement('div')
+  card.className = isProject ? 'model-card project-card' : 'model-card'
+
+  const head = document.createElement('div')
+  head.className = 'model-head'
+  const title = document.createElement('span')
+  title.className = 'model-title'
+  const spacer = document.createElement('span')
+  spacer.className = 'spacer'
+  const share = document.createElement('span')
+  share.className = 'model-share'
+  head.appendChild(title)
+  head.appendChild(spacer)
+  head.appendChild(share)
+
+  let pathEl = null
+  if (isProject) {
+    pathEl = document.createElement('div')
+    pathEl.className = 'project-path'
+  }
+
+  const bar = document.createElement('div')
+  bar.className = 'model-bar'
+  const fill = document.createElement('div')
+  fill.className = 'model-bar-fill'
+  bar.appendChild(fill)
+
+  const meta = document.createElement('div')
+  meta.className = 'model-meta'
+  const pillsWrap = document.createElement('span')
+  pillsWrap.style.display = 'contents'
+  const statsWrap = document.createElement('span')
+  statsWrap.style.display = 'contents'
+  meta.appendChild(pillsWrap)
+  meta.appendChild(statsWrap)
+
+  card.appendChild(head)
+  if (pathEl) card.appendChild(pathEl)
+  card.appendChild(bar)
+  card.appendChild(meta)
+
+  card._refs = { title, share, pathEl, fill, pillsWrap, statsWrap }
+  return card
+}
+
+function renderProjects(projects, opts = {}) {
   const distEl = el('projectDist')
   const listEl = el('projectList')
   const d = I18N.dict(activeLang)
   const items = Array.isArray(projects) ? projects : []
 
   if (!items.length) {
-    distEl.innerHTML = ''
-    listEl.innerHTML = `<div class="empty muted">${escapeHtml(d.emptyProjects)}</div>`
+    patchDistContainer(distEl, [])
+    setEmptyState(listEl, d.emptyProjects)
     return
   }
 
   const top = items.slice(0, 5)
   const rest = items.slice(5)
   const chartEntries = top.map((p, idx) => ({
+    key: p.projectKey,
     name: I18N.translateProjectName(p.projectKey, p.projectName, activeLang),
     totalTokens: p.totalTokens,
     sharePct: p.sharePct,
@@ -689,6 +1621,7 @@ function renderProjects(projects) {
     const restTokens = rest.reduce((s, p) => s + p.totalTokens, 0)
     const restShare = Math.round(rest.reduce((s, p) => s + p.sharePct, 0) * 10) / 10
     chartEntries.push({
+      key: '__other__',
       name: I18N.formatOtherBucket(rest.length, activeLang),
       totalTokens: restTokens,
       sharePct: restShare,
@@ -696,165 +1629,405 @@ function renderProjects(projects) {
     })
   }
 
-  const barSegs = chartEntries
-    .map(
-      (e) =>
-        `<span class="dist-seg ${e.colorCls}" style="width:${Math.max(2, e.sharePct)}%" title="${escapeHtml(e.name)}: ${fmtTokens(e.totalTokens)} (${e.sharePct}%)"></span>`
-    )
-    .join('')
-  const legItems = chartEntries
-    .map(
-      (e) =>
-        `<span class="dist-item"><span class="dist-dot ${e.colorCls}"></span>${escapeHtml(e.name)} ${e.sharePct}%</span>`
-    )
-    .join('')
-  distEl.innerHTML = `<div class="dist-bar">${barSegs}</div><div class="dist-legend">${legItems}</div>`
+  patchDistContainer(distEl, chartEntries, opts.immediate)
 
-  listEl.innerHTML = ''
-  for (const p of items) {
-    const card = document.createElement('div')
-    card.className = 'model-card project-card'
-    const displayName = I18N.translateProjectName(p.projectKey, p.projectName, activeLang)
-    const pills = (p.sources || [])
-      .map((src) => {
-        const meta = getSourceMeta(src)
-        return `<span class="agent-pill ${meta.cls}">${escapeHtml(meta.name)}</span>`
-      })
-      .join('')
-    const costPart =
-      p.estimatedCostUsd != null
-        ? `<span>${escapeHtml(d.cardCost)} <strong>${fmtCost(p.estimatedCostUsd)}</strong></span>`
+  const doReveal = Boolean(opts.animateReveal && !reducedMotion)
+  reconcileKeyedChildren(
+    listEl,
+    items,
+    (p) => p.projectKey,
+    () => createMetricCardEl(true),
+    (card, p, idx, isNew) => {
+      const r = card._refs
+      const displayName = I18N.translateProjectName(p.projectKey, p.projectName, activeLang)
+      setTextIfChanged(r.title, displayName)
+      setTextIfChanged(r.share, `${p.sharePct}%`)
+
+      if (r.pathEl) {
+        if (p.projectPath) {
+          setStylePropIfChanged(r.pathEl, 'display', 'block')
+          setTextIfChanged(r.pathEl, p.projectPath)
+          setTitleIfChanged(r.pathEl, p.projectPath)
+        } else {
+          setStylePropIfChanged(r.pathEl, 'display', 'none')
+          setTextIfChanged(r.pathEl, '')
+        }
+      }
+
+      scheduleBarWidth(r.fill, Math.min(100, Math.max(2, p.sharePct)), isNew, opts.immediate)
+      syncSourcePills(r.pillsWrap, p.sources)
+
+      const costPart =
+        p.estimatedCostUsd != null
+          ? `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(p.estimatedCostUsd))}</strong></span>`
+          : ''
+      const speedPart =
+        p.avgTps != null || p.avgTtftMs != null
+          ? `<span>${fmtTtft(p.avgTtftMs)} · ${fmtTps(p.avgTps, false)}</span>`
+          : ''
+      const topModelName =
+        p.models && p.models.length ? I18N.translateModelName(p.models[0], activeLang) : ''
+      const topModelPart = topModelName
+        ? `<span>${escapeHtml(d.cardTopModel)} <strong>${escapeHtml(topModelName)}</strong>${p.models.length > 1 ? ` +${p.models.length - 1}` : ''}</span>`
         : ''
-    const speedPart =
-      p.avgTps != null || p.avgTtftMs != null
-        ? `<span>${fmtTtft(p.avgTtftMs)} · ${fmtTps(p.avgTps, false)}</span>`
-        : ''
-    const topModelName =
-      p.models && p.models.length ? I18N.translateModelName(p.models[0], activeLang) : ''
-    const topModelPart = topModelName
-      ? `<span>${escapeHtml(d.cardTopModel)} <strong>${escapeHtml(topModelName)}</strong>${p.models.length > 1 ? ` +${p.models.length - 1}` : ''}</span>`
-      : ''
-    card.innerHTML = `
-      <div class="model-head">
-        <span class="model-title"></span>
-        <span class="spacer"></span>
-        <span class="model-share">${p.sharePct}%</span>
-      </div>
-      ${p.projectPath ? '<div class="project-path"></div>' : ''}
-      <div class="model-bar"><div class="model-bar-fill" style="width:${Math.min(100, Math.max(2, p.sharePct))}%"></div></div>
-      <div class="model-meta">
-        ${pills}
-        <span>${escapeHtml(d.cardTotal)} <strong>${fmtTokens(p.totalTokens)}</strong></span>
-        <span>${escapeHtml(d.cardOutput)} <strong>${fmtTokens(p.output)}</strong></span>
-        <span>${escapeHtml(d.cardCache)} <strong>${p.cachePct}%</strong></span>
-        <span>${escapeHtml(I18N.formatSessionsTurns(p.sessionCount, p.turnCount, activeLang))}</span>
-        ${costPart}
-        ${topModelPart}
-        ${speedPart}
-      </div>
-    `
-    card.querySelector('.model-title').textContent = displayName
-    const pathEl = card.querySelector('.project-path')
-    if (pathEl && p.projectPath) {
-      pathEl.textContent = p.projectPath
-      pathEl.title = p.projectPath
+      const statsHtml =
+        `<span>${escapeHtml(d.cardTotal)} <strong>${fmtTokens(p.totalTokens)}</strong></span>` +
+        `<span>${escapeHtml(d.cardOutput)} <strong>${fmtTokens(p.output)}</strong></span>` +
+        `<span>${escapeHtml(d.cardCache)} <strong>${p.cachePct}%</strong></span>` +
+        `<span>${escapeHtml(I18N.formatSessionsTurns(p.sessionCount, p.turnCount, activeLang))}</span>` +
+        costPart +
+        topModelPart +
+        speedPart
+
+      if (r.statsWrap._html !== statsHtml) {
+        r.statsWrap.innerHTML = statsHtml
+        r.statsWrap._html = statsHtml
+      }
+
+      if (isNew && doReveal) {
+        card.classList.add('reveal-item')
+        if (card.style && typeof card.style.setProperty === 'function') {
+          card.style.setProperty('--stagger', String(Math.min(idx, 5)))
+        }
+      } else if (!isNew) {
+        card.classList.remove('reveal-item')
+      }
     }
-    listEl.appendChild(card)
-  }
+  )
 }
 
-function renderHistory(data) {
-  if (!data) return
-  const d = I18N.dict(activeLang)
-  for (const btn of el('rangeCtrl').querySelectorAll('button')) {
-    btn.classList.toggle('on', btn.dataset.range === data.range)
-  }
-
-  el('hSessions').textContent = String(data.sessionCount || 0)
-  el('hTurns').textContent = String(data.turnCount || 0)
-  el('hTotalTokens').textContent = fmtTokens(data.totalTokens || 0)
-  el('hActiveDays').textContent = String(data.activeDays || 0)
-  el('hCurStreak').textContent = I18N.formatStreakDays(data.currentStreakDays || 0, activeLang)
-  el('hMaxStreak').textContent = I18N.formatStreakDays(data.longestStreakDays || 0, activeLang)
-  el('hCost').textContent = fmtCost(data.estimatedCostUsd)
-  el('hCacheSaved').textContent = `${fmtTokens(data.cacheSavedTokens || 0)} tokens`
-  el('hOutput').textContent = `${fmtTokens(data.outputTokens || 0)} tokens`
-  el('hCachePct').textContent = `${data.cachePct || 0}%`
-
-  el('heatmapSummary').textContent = I18N.formatHeatmapSummary(
-    data.range,
-    fmtTokens(data.totalTokens || 0),
-    data.activeDays || 0,
-    activeLang
-  )
-
-  renderHeatmap(data.heatmapDays || [])
-  renderProjects(data.projects || [])
-
+function renderModels(models, agents, opts = {}) {
   const distEl = el('agentDist')
-  const agents = data.agents || []
-  if (!agents.length) {
-    distEl.innerHTML = ''
-  } else {
-    const barSegs = agents
-      .map((a) => {
-        const meta = getSourceMeta(a.source)
-        return `<span class="dist-seg ${meta.segCls}" style="width:${Math.max(2, a.sharePct)}%" title="${escapeHtml(meta.name)}: ${fmtTokens(a.totalTokens)} (${a.sharePct}%)"></span>`
-      })
-      .join('')
-    const legItems = agents
-      .map((a) => {
-        const meta = getSourceMeta(a.source)
-        return `<span class="dist-item"><span class="dist-dot ${meta.segCls}"></span>${escapeHtml(meta.name)} ${a.sharePct}%</span>`
-      })
-      .join('')
-    distEl.innerHTML = `<div class="dist-bar">${barSegs}</div><div class="dist-legend">${legItems}</div>`
+  const modelList = el('modelList')
+  const d = I18N.dict(activeLang)
+
+  const agentEntries = (agents || []).map((a) => {
+    const meta = getSourceMeta(a.source)
+    return {
+      key: a.source,
+      name: meta.name,
+      totalTokens: a.totalTokens,
+      sharePct: a.sharePct,
+      colorCls: meta.segCls
+    }
+  })
+  patchDistContainer(distEl, agentEntries, opts.immediate)
+
+  const items = Array.isArray(models) ? models : []
+  if (!items.length) {
+    setEmptyState(modelList, d.emptyModels)
+    return
   }
 
-  const modelList = el('modelList')
-  const models = data.models || []
-  if (!models.length) {
-    modelList.innerHTML = `<div class="empty muted">${escapeHtml(d.emptyModels)}</div>`
-  } else {
-    modelList.innerHTML = ''
-    for (const m of models) {
-      const card = document.createElement('div')
-      card.className = 'model-card'
+  const doReveal = Boolean(opts.animateReveal && !reducedMotion)
+  reconcileKeyedChildren(
+    modelList,
+    items,
+    (m) => m.model,
+    () => createMetricCardEl(false),
+    (card, m, idx, isNew) => {
+      const r = card._refs
       const displayModel = I18N.translateModelName(m.model, activeLang)
-      const pills = (m.sources || [])
-        .map((src) => {
-          const meta = getSourceMeta(src)
-          return `<span class="agent-pill ${meta.cls}">${escapeHtml(meta.name)}</span>`
-        })
-        .join('')
+      setTextIfChanged(r.title, displayModel)
+      setTextIfChanged(r.share, `${m.sharePct}%`)
+      scheduleBarWidth(r.fill, Math.min(100, Math.max(2, m.sharePct)), isNew, opts.immediate)
+      syncSourcePills(r.pillsWrap, m.sources)
+
       const costPart =
         m.estimatedCostUsd != null
-          ? `<span>${escapeHtml(d.cardCost)} <strong>${fmtCost(m.estimatedCostUsd)}</strong></span>`
+          ? `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(m.estimatedCostUsd))}</strong></span>`
           : ''
       const speedPart =
         m.avgTps != null || m.avgTtftMs != null
           ? `<span>${fmtTtft(m.avgTtftMs)} · ${fmtTps(m.avgTps, false)}</span>`
           : ''
-      card.innerHTML = `
-        <div class="model-head">
-          <span class="model-title"></span>
-          <span class="spacer"></span>
-          <span class="model-share">${m.sharePct}%</span>
-        </div>
-        <div class="model-bar"><div class="model-bar-fill" style="width:${Math.min(100, Math.max(2, m.sharePct))}%"></div></div>
-        <div class="model-meta">
-          ${pills}
-          <span>${escapeHtml(d.cardTotal)} <strong>${fmtTokens(m.totalTokens)}</strong></span>
-          <span>${escapeHtml(d.cardCache)} <strong>${m.cachePct}%</strong></span>
-          <span>${escapeHtml(I18N.formatSessionsTurns(m.sessionCount, m.turnCount, activeLang))}</span>
-          ${costPart}
-          ${speedPart}
-        </div>
-      `
-      card.querySelector('.model-title').textContent = displayModel
-      modelList.appendChild(card)
+      const statsHtml =
+        `<span>${escapeHtml(d.cardTotal)} <strong>${fmtTokens(m.totalTokens)}</strong></span>` +
+        `<span>${escapeHtml(d.cardCache)} <strong>${m.cachePct}%</strong></span>` +
+        `<span>${escapeHtml(I18N.formatSessionsTurns(m.sessionCount, m.turnCount, activeLang))}</span>` +
+        costPart +
+        speedPart
+
+      if (r.statsWrap._html !== statsHtml) {
+        r.statsWrap.innerHTML = statsHtml
+        r.statsWrap._html = statsHtml
+      }
+
+      if (isNew && doReveal) {
+        card.classList.add('reveal-item')
+        if (card.style && typeof card.style.setProperty === 'function') {
+          card.style.setProperty('--stagger', String(Math.min(idx, 5)))
+        }
+      } else if (!isNew) {
+        card.classList.remove('reveal-item')
+      }
+    }
+  )
+}
+
+function renderHistory(data, opts = {}) {
+  if (!data) return
+  const immediate = Boolean(opts.immediate)
+  const animateReveal = Boolean(opts.animateReveal)
+  const lang = activeLang
+
+  for (const btn of el('rangeCtrl').querySelectorAll('button')) {
+    btn.classList.toggle('on', btn.dataset.range === data.range)
+  }
+
+  if (animateReveal && !reducedMotion) {
+    const kpis = Array.from(document.querySelectorAll('#histOverviewPane .kpi'))
+    for (let i = 0; i < kpis.length; i++) {
+      const kpi = kpis[i]
+      kpi.classList.remove('reveal-item')
+      if (kpi.style && typeof kpi.style.setProperty === 'function') {
+        kpi.style.setProperty('--stagger', String(Math.min(i, 5)))
+      }
+    }
+    if (kpis.length > 0 && typeof kpis[0].offsetWidth === 'number') {
+      void kpis[0].offsetWidth
+    }
+    for (let i = 0; i < kpis.length; i++) {
+      kpis[i].classList.add('reveal-item')
     }
   }
+
+  const kpiDuration = 320
+  tweener.setNumber('hSessions', el('hSessions'), data.sessionCount || 0, (v) => String(Math.round(v)), {
+    duration: kpiDuration,
+    immediate
+  })
+  tweener.setNumber('hTurns', el('hTurns'), data.turnCount || 0, (v) => String(Math.round(v)), {
+    duration: kpiDuration,
+    immediate
+  })
+  tweener.setNumber('hTotalTokens', el('hTotalTokens'), data.totalTokens || 0, (v) => fmtTokens(v), {
+    duration: kpiDuration,
+    immediate
+  })
+  tweener.setNumber('hActiveDays', el('hActiveDays'), data.activeDays || 0, (v) => String(Math.round(v)), {
+    duration: kpiDuration,
+    immediate
+  })
+  tweener.setNumber(
+    'hCurStreak',
+    el('hCurStreak'),
+    data.currentStreakDays || 0,
+    (v) => I18N.formatStreakDays(Math.round(v), lang),
+    { duration: kpiDuration, immediate }
+  )
+  tweener.setNumber(
+    'hMaxStreak',
+    el('hMaxStreak'),
+    data.longestStreakDays || 0,
+    (v) => I18N.formatStreakDays(Math.round(v), lang),
+    { duration: kpiDuration, immediate }
+  )
+  tweener.setNumber(
+    'hCost',
+    el('hCost'),
+    data.estimatedCostUsd != null && data.estimatedCostUsd > 0 ? data.estimatedCostUsd : null,
+    (v) => fmtCost(v),
+    { duration: kpiDuration, immediate, fallback: '-' }
+  )
+  tweener.setNumber(
+    'hCacheSaved',
+    el('hCacheSaved'),
+    data.cacheSavedTokens || 0,
+    (v) => `${fmtTokens(v)} tokens`,
+    { duration: kpiDuration, immediate }
+  )
+  tweener.setNumber(
+    'hOutput',
+    el('hOutput'),
+    data.outputTokens || 0,
+    (v) => `${fmtTokens(v)} tokens`,
+    { duration: kpiDuration, immediate }
+  )
+  tweener.setNumber(
+    'hCachePct',
+    el('hCachePct'),
+    data.cachePct || 0,
+    (v) => `${Math.round(v)}%`,
+    { duration: kpiDuration, immediate }
+  )
+
+  setTextIfChanged(
+    el('heatmapSummary'),
+    I18N.formatHeatmapSummary(
+      data.range,
+      fmtTokens(data.totalTokens || 0),
+      data.activeDays || 0,
+      activeLang
+    )
+  )
+
+  renderHeatmap(data.heatmapDays || [], { animateReveal })
+  renderProjects(data.projects || [], { animateReveal, immediate })
+  renderModels(data.models || [], data.agents || [], { animateReveal, immediate })
+}
+
+/* ========== Turn & Session Incremental Patchers ========== */
+
+function createTurnRowEl() {
+  const row = document.createElement('div')
+  row.className = 'turn-row'
+
+  const idxWrap = document.createElement('span')
+  idxWrap.className = 'muted turn-idx'
+  const liveDot = document.createElement('span')
+  liveDot.className = 'live-dot sm'
+  liveDot.style.display = 'none'
+  setAttrIfChanged(liveDot, 'aria-hidden', 'true')
+  const idxText = document.createElement('span')
+  idxWrap.appendChild(liveDot)
+  idxWrap.appendChild(idxText)
+
+  const tokWrap = document.createElement('span')
+  const tokVal = document.createElement('span')
+  const cacheSpan = document.createElement('span')
+  cacheSpan.className = 'muted'
+  tokWrap.appendChild(tokVal)
+  tokWrap.appendChild(cacheSpan)
+
+  const ttftSpan = document.createElement('span')
+  ttftSpan.className = 'muted'
+
+  const tpsSpan = document.createElement('span')
+
+  row.appendChild(idxWrap)
+  row.appendChild(tokWrap)
+  row.appendChild(ttftSpan)
+  row.appendChild(tpsSpan)
+
+  row._refs = { liveDot, idxText, tokVal, cacheSpan, ttftSpan, tpsSpan }
+  return row
+}
+
+function renderTurns(session, d) {
+  const turnList = el('turnList')
+  if (!session || !session.turns || !session.turns.length) {
+    setEmptyState(turnList, d.emptyTurns)
+    return
+  }
+
+  reconcileKeyedChildren(
+    turnList,
+    session.turns,
+    (t) => `${session.key}:${t.turnIndex}`,
+    createTurnRowEl,
+    (row, t, idx) => {
+      const r = row._refs
+      const total = t.input + t.cached + t.cacheWrite + t.output
+      const cp = calcCachePct(t.input, t.cached, t.cacheWrite)
+      const isLiveTurn = Boolean(t.live || (session.running && idx === 0))
+
+      row.classList.toggle('is-live', isLiveTurn)
+      setStylePropIfChanged(r.liveDot, 'display', isLiveTurn ? 'inline-block' : 'none')
+      setTextIfChanged(r.idxText, `#${t.turnIndex}`)
+      setTextIfChanged(r.tokVal, `${fmtTokens(total)} `)
+      setTextIfChanged(r.cacheSpan, `· ${I18N.formatCacheShort(cp, activeLang)}`)
+      setTextIfChanged(r.ttftSpan, fmtTtft(t.ttftMs))
+      setTextIfChanged(r.tpsSpan, fmtTps(t.tps, t.live))
+    }
+  )
+}
+
+function createSessionRowEl() {
+  const btn = document.createElement('button')
+  btn.className = 'sess-row'
+
+  const top = document.createElement('div')
+  top.className = 'sess-top'
+  const pill = document.createElement('span')
+  pill.className = 'agent-pill'
+  const wsTag = document.createElement('span')
+  wsTag.className = 'ws-tag'
+  wsTag.style.display = 'none'
+  const modelSpan = document.createElement('span')
+  modelSpan.className = 'muted sess-model'
+  const spacer = document.createElement('span')
+  spacer.className = 'spacer'
+  const timeWrap = document.createElement('span')
+  timeWrap.className = 'muted sess-time'
+  const runDot = document.createElement('span')
+  runDot.className = 'live-dot sm sess-status-dot'
+  runDot.style.display = 'none'
+  setAttrIfChanged(runDot, 'aria-hidden', 'true')
+  const timeText = document.createElement('span')
+  timeWrap.appendChild(runDot)
+  timeWrap.appendChild(timeText)
+
+  top.appendChild(pill)
+  top.appendChild(wsTag)
+  top.appendChild(modelSpan)
+  top.appendChild(spacer)
+  top.appendChild(timeWrap)
+
+  const titleEl = document.createElement('div')
+  titleEl.className = 'sess-title'
+  const metaEl = document.createElement('div')
+  metaEl.className = 'sess-meta'
+
+  btn.appendChild(top)
+  btn.appendChild(titleEl)
+  btn.appendChild(metaEl)
+
+  btn._refs = { pill, wsTag, modelSpan, runDot, timeText, titleEl, metaEl }
+  return btn
+}
+
+function renderSessions(sessions, selectedKey, d) {
+  const sessList = el('sessList')
+  setTextIfChanged(el('sessionCount'), I18N.formatSessionCount(sessions.length, activeLang))
+  if (!sessions.length) {
+    setEmptyState(sessList, d.emptySessions)
+    return
+  }
+
+  reconcileKeyedChildren(
+    sessList,
+    sessions,
+    (item) => item.key,
+    createSessionRowEl,
+    (btn, item) => {
+      const r = btn._refs
+      const meta = getSourceMeta(item.source)
+      const isActive = item.key === selectedKey
+      const isRunning = Boolean(item.running)
+
+      btn.classList.toggle('active', isActive)
+      btn.classList.toggle('is-running', isRunning)
+
+      setClassIfChanged(r.pill, `agent-pill ${meta.cls}`)
+      setTextIfChanged(r.pill, meta.name)
+
+      if (item.inFocusedWorkspace) {
+        setStylePropIfChanged(r.wsTag, 'display', 'inline-block')
+        setTextIfChanged(r.wsTag, d.workspaceTag)
+      } else {
+        setStylePropIfChanged(r.wsTag, 'display', 'none')
+      }
+
+      setTextIfChanged(r.modelSpan, item.model || '')
+      setStylePropIfChanged(r.runDot, 'display', isRunning ? 'inline-block' : 'none')
+      setTextIfChanged(r.timeText, isRunning ? d.runningLabel : fmtRelTime(item.updatedAt))
+
+      setTextIfChanged(
+        r.titleEl,
+        I18N.translateSessionTitle(item.title, item.sessionId, activeLang)
+      )
+
+      const metaLine = I18N.formatSessionMeta(
+        fmtTokens(item.totals.totalTokens),
+        item.totals.cachePct,
+        item.turnCount,
+        fmtTps(item.latestTurn?.tps ?? item.avgTps, Boolean(item.latestTurn?.live)),
+        activeLang
+      )
+      setTextIfChanged(r.metaEl, metaLine)
+    }
+  )
 }
 
 function syncModeButtons(cfg) {
@@ -865,20 +2038,22 @@ function syncModeButtons(cfg) {
   const modeBtn = el('popoverModeBtn')
   if (modeBtn) {
     const isPop = currentClickMode === 'popover'
-    modeBtn.textContent = isPop ? d.popoverModeOn : d.popoverModeOff
-    modeBtn.title = d.popoverModeTitle
+    setTextIfChanged(modeBtn, isPop ? d.popoverModeOn : d.popoverModeOff)
+    setTitleIfChanged(modeBtn, d.popoverModeTitle)
     modeBtn.classList.toggle('on', isPop)
   }
 }
 
-function render(state) {
+function render(state, opts = {}) {
   if (!state) return
   lastState = state
+  setLiveSkeletonState(false)
 
   if (state.config?.panelTheme && normalizeThemeMode(state.config.panelTheme) !== activeThemeMode) {
     applyPanelTheme(state.config.panelTheme)
   }
 
+  let langChanged = false
   if (pendingLangPref === null) {
     const nextPref = state.config?.language
       ? I18N.normalizeLanguage(state.config.language)
@@ -891,31 +2066,39 @@ function render(state) {
       workerAutoLang = nextResolved
     }
     if (nextPref !== activeLangPref || nextResolved !== activeLang) {
-      applyPanelLanguage(nextPref, nextResolved)
-      if (lastHistory) renderHistory(lastHistory)
+      langChanged = applyPanelLanguage(nextPref, nextResolved)
+      if (lastHistory) renderHistory(lastHistory, { immediate: true })
     } else {
       syncLangButton()
     }
   }
 
-  const d = I18N.dict(activeLang)
+  const immediate = Boolean(opts.immediate || langChanged)
+  const lang = activeLang
+  const d = I18N.dict(lang)
   syncModeButtons(state.config)
 
   if (!initialTabApplied) {
     initialTabApplied = true
     const preferred = state.config?.defaultPanelTab === 'live' ? 'live' : 'history'
-    setMainTab(preferred)
+    setMainTab(preferred, { silent: true, force: true })
   }
 
   const s = state.active
   const scope = state.config?.tokenScope || 'session'
+  const isLive = Boolean(s?.running || s?.latestTurn?.live)
 
-  el('liveBadge').style.display = s?.running || s?.latestTurn?.live ? 'inline-block' : 'none'
+  setStylePropIfChanged(el('liveBadge'), 'display', isLive ? 'inline-flex' : 'none')
+  const heroBar = el('heroBar')
+  if (heroBar) heroBar.classList.toggle('is-streaming', isLive)
+  const activeCard = el('activeCard')
+  if (activeCard) activeCard.classList.toggle('is-streaming', isLive)
+
   const modeEl = el('modeBadge')
   const modeText = d.followMode[state.followMode] || ''
-  modeEl.textContent = modeText
-  modeEl.style.display = !IS_POPOVER && modeText ? 'inline-block' : 'none'
-  el('followBtn').style.display = state.pinnedKey ? 'inline-block' : 'none'
+  setTextIfChanged(modeEl, modeText)
+  setStylePropIfChanged(modeEl, 'display', !IS_POPOVER && modeText ? 'inline-block' : 'none')
+  setStylePropIfChanged(el('followBtn'), 'display', state.pinnedKey ? 'inline-block' : 'none')
   el('prefixChk').checked = Boolean(state.config?.showAgentPrefix)
 
   for (const btn of el('scopeCtrl').querySelectorAll('button')) {
@@ -923,105 +2106,109 @@ function render(state) {
   }
 
   const { tokens, cachePct } = pickScope(s, scope)
-  el('mTokens').textContent = `${fmtTokens(tokens)} tokens`
-  el('mCache').textContent = I18N.formatCacheShort(cachePct, activeLang)
-  el('mTurns').textContent = I18N.formatTurnsShort(s ? s.turnCount : 0, activeLang)
-  el('mTtft').textContent = fmtTtft(s?.latestTurn?.ttftMs ?? s?.avgTtftMs)
-  el('mTps').textContent = fmtTps(s?.latestTurn?.tps ?? s?.avgTps, Boolean(s?.latestTurn?.live))
+  const heroDuration = 260
+  tweener.setNumber('mTokens', el('mTokens'), tokens, (v) => `${fmtTokens(v)} tokens`, {
+    duration: heroDuration,
+    immediate
+  })
+  tweener.setNumber(
+    'mCache',
+    el('mCache'),
+    cachePct,
+    (v) => I18N.formatCacheShort(Math.round(v), lang),
+    { duration: heroDuration, immediate }
+  )
+  tweener.setNumber(
+    'mTurns',
+    el('mTurns'),
+    s ? s.turnCount : 0,
+    (v) => I18N.formatTurnsShort(Math.round(v), lang),
+    { duration: heroDuration, immediate }
+  )
+
+  const ttftVal = s?.latestTurn?.ttftMs ?? s?.avgTtftMs ?? null
+  tweener.setNumber('mTtft', el('mTtft'), ttftVal, (v) => fmtTtft(v), {
+    duration: heroDuration,
+    immediate,
+    snapOnFirst: true,
+    fallback: 'TTFT --'
+  })
+
+  const tpsVal = s?.latestTurn?.tps ?? s?.avgTps ?? null
+  const tpsLive = Boolean(s?.latestTurn?.live)
+  tweener.setNumber(
+    'mTps',
+    el('mTps'),
+    tpsVal != null && tpsVal > 0 ? tpsVal : null,
+    (v) => fmtTps(v, tpsLive),
+    { duration: heroDuration, immediate, snapOnFirst: true, fallback: '-- tok/s' }
+  )
 
   const pill = el('agentPill')
   if (s) {
     const meta = getSourceMeta(s.source)
-    pill.textContent = meta.name
-    pill.className = `agent-pill ${meta.cls}`
+    setTextIfChanged(pill, meta.name)
+    setClassIfChanged(pill, `agent-pill ${meta.cls}`)
 
-    el('modelName').textContent = s.model || d.defaultModel
-    el('updatedAt').textContent = fmtRelTime(s.updatedAt)
-    el('sessionTitle').textContent = I18N.translateSessionTitle(s.title, s.sessionId, activeLang)
-    el('sessionCwd').textContent = s.cwd ? (s.branch ? `${s.cwd} (${s.branch})` : s.cwd) : ''
+    setTextIfChanged(el('modelName'), s.model || d.defaultModel)
+    setTextIfChanged(el('updatedAt'), fmtRelTime(s.updatedAt))
+    setTextIfChanged(
+      el('sessionTitle'),
+      I18N.translateSessionTitle(s.title, s.sessionId, lang)
+    )
+    setTextIfChanged(
+      el('sessionCwd'),
+      s.cwd ? (s.branch ? `${s.cwd} (${s.branch})` : s.cwd) : ''
+    )
 
-    el('sInput').textContent = fmtTokens(s.totals.input)
-    el('sCached').textContent = `${fmtTokens(s.totals.cached)} (${s.totals.cachePct}%)`
-    el('sOutput').textContent = fmtTokens(s.totals.output)
-    el('sAvg').textContent = `${fmtTtft(s.avgTtftMs).replace('TTFT ', '')} · ${fmtTps(s.avgTps)}`
-    el('turnSummary').textContent = I18N.formatTurnSummary(s.turns.length, s.turnCount, activeLang)
+    tweener.setNumber('sInput', el('sInput'), s.totals.input || 0, (v) => fmtTokens(v), {
+      duration: 260,
+      immediate
+    })
+    const targetCachePct = s.totals.cachePct || 0
+    tweener.setNumber(
+      'sCached',
+      el('sCached'),
+      s.totals.cached || 0,
+      (v) => `${fmtTokens(v)} (${targetCachePct}%)`,
+      { duration: 260, immediate }
+    )
+    tweener.setNumber('sOutput', el('sOutput'), s.totals.output || 0, (v) => fmtTokens(v), {
+      duration: 260,
+      immediate
+    })
 
-    const turnList = el('turnList')
-    if (!s.turns.length) {
-      turnList.innerHTML = `<div class="empty muted">${escapeHtml(d.emptyTurns)}</div>`
-    } else {
-      turnList.innerHTML = s.turns
-        .map((t) => {
-          const total = t.input + t.cached + t.cacheWrite + t.output
-          const cp = calcCachePct(t.input, t.cached, t.cacheWrite)
-          return `<div class="turn-row">
-            <span class="muted">#${t.turnIndex}</span>
-            <span>${fmtTokens(total)} <span class="muted">· ${escapeHtml(I18N.formatCacheShort(cp, activeLang))}</span></span>
-            <span class="muted">${fmtTtft(t.ttftMs)}</span>
-            <span>${fmtTps(t.tps, t.live)}</span>
-          </div>`
-        })
-        .join('')
-    }
+    setTextIfChanged(
+      el('sAvg'),
+      `${fmtTtft(s.avgTtftMs).replace('TTFT ', '')} · ${fmtTps(s.avgTps)}`
+    )
+    setTextIfChanged(
+      el('turnSummary'),
+      I18N.formatTurnSummary(s.turns.length, s.turnCount, lang)
+    )
+
+    renderTurns(s, d)
   } else {
-    pill.textContent = '--'
-    pill.className = 'agent-pill src-default'
-    el('modelName').textContent = '--'
-    el('updatedAt').textContent = '--'
-    el('sessionTitle').textContent =
+    setTextIfChanged(pill, '--')
+    setClassIfChanged(pill, 'agent-pill src-default')
+    setTextIfChanged(el('modelName'), '--')
+    setTextIfChanged(el('updatedAt'), '--')
+    setTextIfChanged(
+      el('sessionTitle'),
       state.followMode === 'workspace-empty'
-        ? I18N.formatEmptyWorkspaceTitle(state.focusedWorkspace?.name, activeLang)
+        ? I18N.formatEmptyWorkspaceTitle(state.focusedWorkspace?.name, lang)
         : d.noRecentSession
-    el('sessionCwd').textContent = ''
-    el('sInput').textContent = '0'
-    el('sCached').textContent = '0'
-    el('sOutput').textContent = '0'
-    el('sAvg').textContent = '--'
-    el('turnSummary').textContent = ''
-    el('turnList').innerHTML = `<div class="empty muted">${escapeHtml(d.emptyTurns)}</div>`
+    )
+    setTextIfChanged(el('sessionCwd'), '')
+    tweener.setNumber('sInput', el('sInput'), 0, () => '0', { immediate: true })
+    tweener.setNumber('sCached', el('sCached'), 0, () => '0', { immediate: true })
+    tweener.setNumber('sOutput', el('sOutput'), 0, () => '0', { immediate: true })
+    setTextIfChanged(el('sAvg'), '--')
+    setTextIfChanged(el('turnSummary'), '')
+    renderTurns(null, d)
   }
 
-  const sessions = state.sessions || []
-  el('sessionCount').textContent = I18N.formatSessionCount(sessions.length, activeLang)
-  const sessList = el('sessList')
-  if (!sessions.length) {
-    sessList.innerHTML = `<div class="empty muted">${escapeHtml(d.emptySessions)}</div>`
-  } else {
-    sessList.innerHTML = ''
-    for (const item of sessions) {
-      const meta = getSourceMeta(item.source)
-      const btn = document.createElement('button')
-      btn.className = `sess-row${item.key === state.selectedKey ? ' active' : ''}`
-      const metaLine = I18N.formatSessionMeta(
-        fmtTokens(item.totals.totalTokens),
-        item.totals.cachePct,
-        item.turnCount,
-        fmtTps(item.latestTurn?.tps ?? item.avgTps, Boolean(item.latestTurn?.live)),
-        activeLang
-      )
-      btn.innerHTML = `
-        <div class="sess-top">
-          <span class="agent-pill ${meta.cls}">${escapeHtml(meta.name)}</span>
-          ${item.inFocusedWorkspace ? `<span class="ws-tag">${escapeHtml(d.workspaceTag)}</span>` : ''}
-          <span class="muted">${escapeHtml(item.model || '')}</span>
-          <span class="spacer"></span>
-          <span class="muted">${escapeHtml(item.running ? d.runningLabel : fmtRelTime(item.updatedAt))}</span>
-        </div>
-        <div class="sess-title"></div>
-        <div class="sess-meta">${escapeHtml(metaLine)}</div>
-      `
-      btn.querySelector('.sess-title').textContent = I18N.translateSessionTitle(
-        item.title,
-        item.sessionId,
-        activeLang
-      )
-      btn.addEventListener('click', async () => {
-        const next = await bridge.request('pinSession', { key: item.key })
-        render(next)
-      })
-      sessList.appendChild(btn)
-    }
-  }
+  renderSessions(state.sessions || [], state.selectedKey, d)
 }
 
 function setupLanguageListeners() {
@@ -1039,7 +2226,7 @@ function setupLanguageListeners() {
   const localeReportPromise = reportHostLocaleToWorker()
 
   if (IS_POPOVER) {
-    bridge.on('locale.host', (payload) => {
+    const sub = bridge.on('locale.host', (payload) => {
       if (payload && typeof payload.locale === 'string' && payload.locale.trim()) {
         hostLocaleHint = payload.locale.trim()
         workerAutoLang = I18N.detectLanguageFromLocale(hostLocaleHint)
@@ -1051,15 +2238,16 @@ function setupLanguageListeners() {
                 ...lastState,
                 resolvedLanguage: activeLang
               }
-              render(lastState)
+              render(lastState, { immediate: true })
             }
-            if (lastHistory) renderHistory(lastHistory)
+            if (lastHistory) renderHistory(lastHistory, { immediate: true })
           }
         } else {
           syncLangButton()
         }
       }
     })
+    if (sub && typeof sub.dispose === 'function') cleanupCallbacks.push(() => sub.dispose())
   }
   return localeReportPromise
 }
@@ -1079,32 +2267,40 @@ function setupThemeListeners() {
   reportHostThemeToWorker()
 
   if (!IS_POPOVER && window.orca && typeof window.orca.on === 'function') {
-    window.orca.on('theme', (payload) => {
+    const sub = window.orca.on('theme', (payload) => {
       if (payload && (payload.colorScheme === 'light' || payload.colorScheme === 'dark')) {
         hostThemeHint = payload.colorScheme
       }
       if (activeThemeMode === 'auto') applyPanelTheme('auto')
       reportHostThemeToWorker()
     })
+    if (sub && typeof sub.dispose === 'function') cleanupCallbacks.push(() => sub.dispose())
   }
 
   if (IS_POPOVER) {
-    bridge.on('theme.host', (payload) => {
+    const sub = bridge.on('theme.host', (payload) => {
       if (payload && (payload.colorScheme === 'light' || payload.colorScheme === 'dark')) {
         hostThemeHint = payload.colorScheme
         if (activeThemeMode === 'auto') applyPanelTheme('auto')
       }
     })
+    if (sub && typeof sub.dispose === 'function') cleanupCallbacks.push(() => sub.dispose())
   }
 
   if (typeof MutationObserver !== 'undefined') {
-    const obs = new MutationObserver(() => {
+    themeObserver = new MutationObserver(() => {
       if (activeThemeMode === 'auto') applyPanelTheme('auto')
       reportHostThemeToWorker()
     })
-    obs.observe(document.documentElement, {
+    themeObserver.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ['class', 'style', 'data-theme']
+    })
+    cleanupCallbacks.push(() => {
+      if (themeObserver) {
+        themeObserver.disconnect()
+        themeObserver = null
+      }
     })
   }
 
@@ -1114,14 +2310,83 @@ function setupThemeListeners() {
       if (activeThemeMode === 'auto') applyPanelTheme('auto')
       reportHostThemeToWorker()
     }
-    if (typeof mq.addEventListener === 'function') mq.addEventListener('change', onMq)
-    else if (typeof mq.addListener === 'function') mq.addListener(onMq)
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onMq)
+      cleanupCallbacks.push(() => mq.removeEventListener('change', onMq))
+    } else if (typeof mq.addListener === 'function') {
+      mq.addListener(onMq)
+      cleanupCallbacks.push(() => mq.removeListener?.(onMq))
+    }
+
+    const rmq = window.matchMedia('(prefers-reduced-motion: reduce)')
+    syncReducedMotion()
+    const onRmq = () => syncReducedMotion()
+    if (typeof rmq.addEventListener === 'function') {
+      rmq.addEventListener('change', onRmq)
+      cleanupCallbacks.push(() => rmq.removeEventListener('change', onRmq))
+    } else if (typeof rmq.addListener === 'function') {
+      rmq.addListener(onRmq)
+      cleanupCallbacks.push(() => rmq.removeListener?.(onRmq))
+    }
   }
+}
+
+function disposePanel() {
+  tweener.dispose()
+  if (launchFeedbackTimer) {
+    clearTimeout(launchFeedbackTimer)
+    launchFeedbackTimer = null
+  }
+  if (revealCleanupTimer) {
+    clearTimeout(revealCleanupTimer)
+    revealCleanupTimer = null
+  }
+  closeSseSource()
+  for (const fn of cleanupCallbacks) {
+    try {
+      fn()
+    } catch {
+      /* ignore */
+    }
+  }
+  cleanupCallbacks.length = 0
+}
+
+/* Expose testable helpers for unit tests and DevTools verification */
+window.TurnMetricsUI = {
+  easeOutCubic,
+  createMetricTweener,
+  reconcileKeyedChildren,
+  patchDistContainer,
+  scheduleBarWidth,
+  render,
+  renderHistory,
+  setMainTab,
+  setHistorySub,
+  applyPanelTheme,
+  applyPanelLanguage,
+  tweener,
+  disposePanel
 }
 
 async function init() {
   const hostLocaleReady = setupLanguageListeners()
   setupThemeListeners()
+  setupHeatmapInteractions()
+
+  if (typeof document.addEventListener === 'function') {
+    const onVisChange = () => {
+      if (document.hidden || document.visibilityState === 'hidden') {
+        tweener.snapAll()
+      }
+    }
+    document.addEventListener('visibilitychange', onVisChange)
+    cleanupCallbacks.push(() => document.removeEventListener?.('visibilitychange', onVisChange))
+  }
+
+  window.addEventListener('pagehide', disposePanel)
+  window.addEventListener('beforeunload', disposePanel)
+  window.addEventListener('resize', updateHeatmapScrollFades)
 
   if (IS_POPOVER) {
     el('closePopoverBtn').style.display = 'inline-flex'
@@ -1153,7 +2418,6 @@ async function init() {
       bridge.closePopover()
     })
   } else {
-    let launchFeedbackTimer = null
     el('launchPopoverBtn').addEventListener('click', async () => {
       if (!bridge.canRequest()) return
       const res = await bridge.request('togglePopover')
@@ -1188,10 +2452,10 @@ async function init() {
         config: { ...(lastState.config || {}), language: next },
         resolvedLanguage: activeLang
       }
-      render(lastState)
+      render(lastState, { immediate: true })
     }
     if (lastHistory) {
-      renderHistory(lastHistory)
+      renderHistory(lastHistory, { immediate: true })
     }
 
     if (bridge.canRequest()) {
@@ -1199,7 +2463,7 @@ async function init() {
         const updated = await bridge.request('setLanguage', { language: next })
         if (seq === langReqSeq) {
           pendingLangPref = null
-          if (updated) render(updated)
+          if (updated) render(updated, { immediate: true })
         }
       } catch {
         if (seq === langReqSeq) {
@@ -1218,7 +2482,7 @@ async function init() {
     if (bridge.canRequest()) {
       try {
         const updated = await bridge.request('setTheme', { theme: next })
-        render(updated)
+        render(updated, { immediate: true })
       } catch {
         /* local override already applied */
       }
@@ -1271,8 +2535,14 @@ async function init() {
   el('rangeCtrl').addEventListener('click', (ev) => {
     const btn = ev.target.closest('button[data-range]')
     if (!btn) return
-    activeRange = btn.dataset.range
-    void loadHistory(false)
+    const nextRange = btn.dataset.range
+    if (nextRange === activeRange && lastHistory) return
+    activeRange = nextRange
+    // Optimistically highlight selected range immediately for instant feedback
+    for (const b of el('rangeCtrl').querySelectorAll('button')) {
+      b.classList.toggle('on', b.dataset.range === activeRange)
+    }
+    void loadHistory(false, { animateReveal: true })
   })
 
   el('scopeCtrl').addEventListener('click', async (ev) => {
@@ -1286,12 +2556,24 @@ async function init() {
     render(await bridge.request('togglePrefix', { show: ev.target.checked }))
   })
 
-  bridge.on('metrics.updated', (payload) => {
-    render(payload)
+  // Delegated session pinning (zero per-render listener churn)
+  el('sessList').addEventListener('click', async (ev) => {
+    if (!bridge.canRequest()) return
+    const btn = typeof ev.target?.closest === 'function' ? ev.target.closest('.sess-row[data-key]') : null
+    if (!btn || !btn.dataset?.key) return
+    const next = await bridge.request('pinSession', { key: btn.dataset.key })
+    render(next)
   })
 
+  const metricsSub = bridge.on('metrics.updated', (payload) => {
+    render(payload)
+  })
+  if (metricsSub && typeof metricsSub.dispose === 'function') {
+    cleanupCallbacks.push(() => metricsSub.dispose())
+  }
+
   if (!IS_POPOVER && window.orca?.plugin?.on) {
-    window.orca.plugin.on('panel.ping', (payload) => {
+    const pingSub = window.orca.plugin.on('panel.ping', (payload) => {
       const isVisible =
         document.visibilityState === 'visible' &&
         window.innerWidth > 0 &&
@@ -1301,11 +2583,20 @@ async function init() {
         void window.orca.plugin.request('panelPong', { id: payload?.id }).catch(() => undefined)
       }
     })
+    if (pingSub && typeof pingSub.dispose === 'function') {
+      cleanupCallbacks.push(() => pingSub.dispose())
+    }
   }
 
   if (bridge.canRequest()) {
-    await hostLocaleReady
-    render(await bridge.request('getState'))
+    setLiveSkeletonState(true)
+    try {
+      await hostLocaleReady
+      render(await bridge.request('getState'))
+    } catch (err) {
+      setLiveSkeletonState(false)
+      console.error('Failed to load initial state:', err)
+    }
   }
 }
 

@@ -49,6 +49,18 @@ import {
 const ITEM_ID = 'metrics'
 const PANEL_ID = 'turn-metrics'
 const PANEL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'panel')
+const ACTIVE_LIVE_POLL_MS = 1000
+
+export function computePollDelayMs(
+  pollIntervalSec: number,
+  active: SessionMetrics | null | undefined
+): number {
+  const baseMs = Math.max(2, pollIntervalSec) * 1000
+  if (active && (active.running || active.latestTurn?.live)) {
+    return Math.min(baseMs, ACTIVE_LIVE_POLL_MS)
+  }
+  return baseMs
+}
 
 function defaultConfig(): PluginConfig {
   return {
@@ -151,8 +163,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   let refreshing = false
   let pendingRefresh = false
   let inFlightRefresh: Promise<MetricsStatePayload> | null = null
-  let pollTimer: ReturnType<typeof setInterval> | null = null
+  let pollTimer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
+  let pendingTimer: ReturnType<typeof setTimeout> | null = null
 
   const subs: Disposable[] = []
 
@@ -519,7 +532,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         inFlightRefresh = null
         if (pendingRefresh && !stopped) {
           pendingRefresh = false
-          setTimeout(() => void refresh(), 250)
+          if (pendingTimer) clearTimeout(pendingTimer)
+          pendingTimer = setTimeout(() => {
+            pendingTimer = null
+            if (!stopped) void refresh()
+          }, 250)
+          pendingTimer.unref?.()
+        } else if (!stopped) {
+          restartPollTimer()
         }
       }
     })()
@@ -532,16 +552,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (debounceTimer) clearTimeout(debounceTimer)
     debounceTimer = setTimeout(() => {
       debounceTimer = null
-      void refresh()
+      if (!stopped) void refresh()
     }, delayMs)
     debounceTimer.unref?.()
   }
 
   const restartPollTimer = (): void => {
-    if (pollTimer) clearInterval(pollTimer)
-    pollTimer = setInterval(() => {
-      void refresh()
-    }, config.pollIntervalSec * 1000)
+    if (pollTimer) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+    if (stopped) return
+    const delayMs = computePollDelayMs(config.pollIntervalSec, lastState?.active)
+    pollTimer = setTimeout(() => {
+      pollTimer = null
+      if (!stopped) void refresh()
+    }, delayMs)
     pollTimer.unref?.()
   }
 
@@ -800,6 +826,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.settings.onDidChange(() => {
       historyCache = null
       void syncSettings().then(() => {
+        if (stopped) return
         restartPollTimer()
         applyConfigToLastState()
         void refresh()
@@ -815,10 +842,12 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   activeDispose = () => {
     stopped = true
-    if (pollTimer) clearInterval(pollTimer)
+    if (pollTimer) clearTimeout(pollTimer)
     if (debounceTimer) clearTimeout(debounceTimer)
+    if (pendingTimer) clearTimeout(pendingTimer)
     pollTimer = null
     debounceTimer = null
+    pendingTimer = null
     pendingPings.clear()
     void popover.dispose()
     for (const s of subs) {
