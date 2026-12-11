@@ -14,7 +14,7 @@
         <div class="hdr-title-group">
           <div class="hdr-title-row">
             <span class="hdr-title" id="hdrTitle">Turn Metrics</span>
-            <span class="badge live" id="liveBadge" data-i18n="liveBadge" style="display:none">Live</span>
+            <span class="badge live" id="liveBadge" style="display:none"><span class="live-dot" aria-hidden="true"></span><span data-i18n="liveBadge">Live</span></span>
             <span class="badge mode" id="modeBadge" style="display:none"></span>
           </div>
           <span class="hdr-subtitle muted" id="hdrSubtitle" style="display:none">365-day activity, projects &amp; models</span>
@@ -76,7 +76,7 @@
 
     <!-- ========== View 1: Usage History (365-day activity, projects & models) ========== -->
     <div id="historyView" class="view-pane">
-      <section class="card history-card">
+      <section class="card history-card" id="historyCard">
         <div class="history-top">
           <div class="history-top-left">
             <div class="seg-ctrl" id="historySubTabs">
@@ -84,7 +84,7 @@
               <button data-sub="projects" data-i18n="subProjects">Projects</button>
               <button data-sub="models" data-i18n="subModels">Models</button>
             </div>
-            <span class="muted history-loading" id="historyLoading" data-i18n="historyLoading" style="display:none">Loading…</span>
+            <span class="muted history-loading" id="historyLoading" style="display:none"><span class="loading-dot" aria-hidden="true"></span><span data-i18n="historyLoading">Loading…</span></span>
           </div>
           <div class="seg-ctrl" id="rangeCtrl">
             <button data-range="all" data-i18n="rangeAll" class="on">All</button>
@@ -140,20 +140,22 @@
           </div>
 
           <!-- 365-day activity heatmap -->
-          <div class="heatmap-wrap">
-            <div class="heatmap-scroll" id="heatmapScroll">
-              <div class="heatmap-months" id="heatmapMonths"></div>
-              <div class="heatmap-body">
-                <div class="heatmap-weekdays" id="heatmapWeekdays" aria-hidden="true">
-                  <span></span>
-                  <span>Mon</span>
-                  <span></span>
-                  <span>Wed</span>
-                  <span></span>
-                  <span>Fri</span>
-                  <span></span>
+          <div class="heatmap-wrap" id="heatmapWrap">
+            <div class="heatmap-scroll-shell" id="heatmapScrollShell">
+              <div class="heatmap-scroll" id="heatmapScroll">
+                <div class="heatmap-months" id="heatmapMonths"></div>
+                <div class="heatmap-body">
+                  <div class="heatmap-weekdays" id="heatmapWeekdays" aria-hidden="true">
+                    <span></span>
+                    <span>Mon</span>
+                    <span></span>
+                    <span>Wed</span>
+                    <span></span>
+                    <span>Fri</span>
+                    <span></span>
+                  </div>
+                  <div class="heatmap-grid" id="heatmapGrid"></div>
                 </div>
-                <div class="heatmap-grid" id="heatmapGrid"></div>
               </div>
             </div>
             <div class="heatmap-legend">
