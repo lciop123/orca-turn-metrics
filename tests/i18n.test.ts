@@ -7,11 +7,14 @@ import vm from 'node:vm'
 import {
   buildStatusBarTooltip,
   detectLanguageFromLocale,
+  detectSystemLocale,
   formatRelativeTime,
   nextLanguagePreference,
   normalizeLanguage,
+  resolveEffectiveHostLocale,
   resolveLanguage
 } from '../src/i18n.ts'
+import { createPopoverController } from '../src/popover.ts'
 import { formatStatusBarText, type MetricsStatePayload, type SessionMetrics } from '../src/protocol.ts'
 import activate, { deactivate } from '../src/worker.ts'
 
@@ -347,4 +350,349 @@ test('worker setLanguage and reportHostLocale RPCs sync settings, status bar, an
   } finally {
     deactivate()
   }
+})
+
+function createMockPanelRuntime(opts: {
+  search: string
+  navigatorLanguage: string
+  orcaLocale?: string
+  rpcHandler: (name: string, input: any) => Promise<any>
+}) {
+  const repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const i18nCode = fs.readFileSync(path.join(repoDir, 'panel', 'i18n.js'), 'utf8')
+  const appCode = fs.readFileSync(path.join(repoDir, 'panel', 'app.js'), 'utf8')
+
+  const makeNode = (id = '') => {
+    const attrs = new Map<string, string>()
+    const listeners = new Map<string, Array<(ev: any) => unknown>>()
+    const classes = new Set<string>()
+    const node: any = {
+      id,
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      checked: false,
+      style: {},
+      dataset: {},
+      children: [],
+      className: '',
+      classList: {
+        add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+        remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+        toggle: (c: string, force?: boolean) => {
+          const on = force === undefined ? !classes.has(c) : Boolean(force)
+          if (on) classes.add(c)
+          else classes.delete(c)
+          return on
+        },
+        contains: (c: string) => classes.has(c)
+      },
+      setAttribute: (k: string, v: string) => {
+        attrs.set(k, String(v))
+        if (k === 'lang') node.lang = String(v)
+      },
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => attrs.delete(k),
+      addEventListener: (ev: string, fn: (e: any) => unknown) => {
+        const list = listeners.get(ev) || []
+        list.push(fn)
+        listeners.set(ev, list)
+      },
+      dispatch: async (ev: string, payload: any = {}) => {
+        for (const fn of listeners.get(ev) || []) {
+          await fn(payload)
+        }
+      },
+      querySelectorAll: () => [],
+      querySelector: () => makeNode(),
+      appendChild: (c: any) => {
+        node.children.push(c)
+        return c
+      },
+      remove: () => undefined
+    }
+    return node
+  }
+
+  const elements = new Map<string, any>()
+  const getEl = (id: string) => {
+    let n = elements.get(id)
+    if (!n) {
+      n = makeNode(id)
+      elements.set(id, n)
+    }
+    return n
+  }
+  const docEl = makeNode('html')
+  docEl.lang = 'en'
+
+  const sseEventListeners = new Map<string, Array<(ev: { data: string }) => void>>()
+  class MockEventSource {
+    url: string
+    constructor(url: string) {
+      this.url = url
+    }
+    addEventListener(name: string, fn: (ev: { data: string }) => void) {
+      const list = sseEventListeners.get(name) || []
+      list.push(fn)
+      sseEventListeners.set(name, list)
+    }
+    close() {}
+  }
+
+  const windowListeners = new Map<string, Array<(ev: any) => void>>()
+  const storage = new Map<string, string>()
+
+  const sandbox: any = {
+    URLSearchParams,
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    JSON,
+    Intl,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: (fn: () => void) => fn(),
+    EventSource: MockEventSource,
+    navigator: {
+      language: opts.navigatorLanguage,
+      languages: [opts.navigatorLanguage],
+      sendBeacon: () => true
+    },
+    localStorage: {
+      getItem: (k: string) => storage.get(k) ?? null,
+      setItem: (k: string, v: string) => storage.set(k, String(v))
+    },
+    getComputedStyle: () => ({ getPropertyValue: () => '', visibility: 'visible', color: 'rgb(0,0,0)' }),
+    document: {
+      documentElement: docEl,
+      title: '',
+      visibilityState: 'visible',
+      body: makeNode('body'),
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      createElement: () => makeNode()
+    },
+    fetch: async (_url: string, init: any) => {
+      const body = JSON.parse(init.body)
+      const output = await opts.rpcHandler(body.name, body.input)
+      return {
+        json: async () => ({ ok: true, output })
+      }
+    },
+    addEventListener: (ev: string, fn: (e: any) => void) => {
+      const list = windowListeners.get(ev) || []
+      list.push(fn)
+      windowListeners.set(ev, list)
+    },
+    location: { search: opts.search },
+    innerWidth: 860,
+    innerHeight: 590,
+    close: () => undefined
+  }
+  if (opts.orcaLocale !== undefined) {
+    sandbox.orca = {
+      locale: opts.orcaLocale,
+      on: () => ({ dispose() {} }),
+      plugin: {
+        on: () => ({ dispose() {} }),
+        request: (name: string, input: any) => opts.rpcHandler(name, input)
+      }
+    }
+  }
+  sandbox.window = sandbox
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(i18nCode, sandbox, { filename: 'panel/i18n.js' })
+  vm.runInNewContext(appCode, sandbox, { filename: 'panel/app.js' })
+
+  return {
+    sandbox,
+    docEl,
+    getEl,
+    emitSse: (event: string, payload: unknown) => {
+      for (const fn of sseEventListeners.get(event) || []) {
+        fn({ data: JSON.stringify(payload) })
+      }
+    }
+  }
+}
+
+test('resolveEffectiveHostLocale falls back to system locale and popover URL always includes hostLocale', async () => {
+  assert.equal(resolveEffectiveHostLocale('en-US', { LC_ALL: 'zh_CN.UTF-8' }), 'en-US')
+  assert.equal(resolveEffectiveHostLocale(null, { LC_ALL: 'en_US.UTF-8' }), 'en_US.UTF-8')
+  assert.equal(resolveEffectiveHostLocale('', { LANG: 'zh_CN.UTF-8' }), 'zh_CN.UTF-8')
+  assert.equal(resolveEffectiveHostLocale(null), detectSystemLocale())
+
+  const panelDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'panel')
+  let launchedUrl = ''
+  const ctrl = createPopoverController({
+    panelDir,
+    getLocale: () => ({
+      language: 'auto',
+      hostLocale: resolveEffectiveHostLocale(null, { LC_ALL: 'en_US.UTF-8' })
+    }),
+    rpc: async () => ({}),
+    launcher: ({ url }) => {
+      launchedUrl = url
+    }
+  })
+  try {
+    const res = await ctrl.open()
+    assert.equal(res.ok, true)
+    const u = new URL(launchedUrl)
+    assert.equal(u.searchParams.get('lang'), 'auto')
+    assert.equal(u.searchParams.get('hostLocale'), 'en_US.UTF-8')
+  } finally {
+    await ctrl.dispose()
+  }
+})
+
+test('popover auto mode mismatch uses worker resolvedLanguage for tooltip/first-click toggle and persists locale.host SSE updates', async () => {
+  let langPref: 'auto' | 'zh' | 'en' = 'auto'
+  let workerHostLocale = 'en-US'
+  const rpcCalls: Array<{ name: string; input: any }> = []
+
+  const makeState = () => {
+    const resolvedLanguage = resolveLanguage(langPref, workerHostLocale)
+    return {
+      updatedAt: Date.now(),
+      focusedWorkspace: null,
+      config: {
+        clickOpenMode: 'popover',
+        defaultPanelTab: 'live',
+        popoverAutoClose: true,
+        tokenScope: 'session',
+        panelTheme: 'dark',
+        language: langPref,
+        showAgentPrefix: false
+      },
+      resolvedLanguage,
+      selectedKey: null,
+      pinnedKey: null,
+      followMode: 'global-fallback',
+      active: null,
+      sessions: [],
+      statusBarText: formatStatusBarText(null, 'session', false, resolvedLanguage),
+      statusBarTone: 'neutral'
+    }
+  }
+
+  // Popover URL intentionally omits hostLocale while navigator.language is zh-CN and worker resolves en
+  const rt = createMockPanelRuntime({
+    search: '?mode=popover&token=tok&wtag=TM-1&lang=auto',
+    navigatorLanguage: 'zh-CN',
+    rpcHandler: async (name, input) => {
+      rpcCalls.push({ name, input })
+      if (name === 'getState') return makeState()
+      if (name === 'setLanguage') {
+        langPref = input.language
+        return makeState()
+      }
+      return {}
+    }
+  })
+
+  await new Promise((r) => setTimeout(r, 20))
+
+  // 1. After getState, UI is English and tooltip must offer switching to Chinese (NOT English)
+  assert.equal(rt.docEl.dataset.lang, 'en')
+  assert.equal(rt.getEl('langLabel').textContent, 'Auto')
+  assert.match(rt.getEl('langBtn').title, /Auto \(English\) — click to switch to Chinese/)
+
+  // 2. First click from auto MUST switch immediately to zh (not no-op to en)
+  await rt.getEl('langBtn').dispatch('click')
+  assert.equal(rt.docEl.dataset.lang, 'zh')
+  assert.equal(rt.getEl('langLabel').textContent, '中文')
+  assert.equal(rpcCalls[rpcCalls.length - 1].name, 'setLanguage')
+  assert.equal(rpcCalls[rpcCalls.length - 1].input.language, 'zh')
+
+  // 3. Second click -> en, third click -> auto (resolving back to worker's en)
+  await rt.getEl('langBtn').dispatch('click')
+  assert.equal(rt.docEl.dataset.lang, 'en')
+  assert.equal(rt.getEl('langLabel').textContent, 'EN')
+  await rt.getEl('langBtn').dispatch('click')
+  assert.equal(rt.docEl.dataset.lang, 'en')
+  assert.equal(rt.getEl('langLabel').textContent, 'Auto')
+
+  // 4. locale.host SSE arriving with zh-CN in auto mode must switch to zh and NOT revert via stale lastState
+  workerHostLocale = 'zh-CN'
+  rt.emitSse('locale.host', { locale: 'zh-CN' })
+  assert.equal(rt.docEl.dataset.lang, 'zh')
+  assert.equal(rt.getEl('langLabel').textContent, '自动')
+  assert.match(rt.getEl('langBtn').title, /自动跟随（中文）/)
+
+  // 5. Switch to explicit 'en', then receive locale.host SSE with en-US -> stays 'en' and updates langBtn tooltip
+  await rt.getEl('langBtn').dispatch('click')
+  assert.equal(rt.docEl.dataset.lang, 'en')
+  assert.equal(rt.getEl('langLabel').textContent, 'EN')
+  assert.match(rt.getEl('langBtn').title, /click to switch to Chinese/)
+
+  workerHostLocale = 'en-US'
+  rt.emitSse('locale.host', { locale: 'en-US' })
+  assert.equal(rt.docEl.dataset.lang, 'en')
+  assert.match(rt.getEl('langBtn').title, /click to switch to Auto/)
+})
+
+test('sidebar startup awaits reportHostLocale before requesting initial getState', async () => {
+  const order: string[] = []
+  let hostLocale: string | null = null
+
+  const rt = createMockPanelRuntime({
+    search: '',
+    navigatorLanguage: 'zh-CN',
+    orcaLocale: 'en-US',
+    rpcHandler: async (name, input) => {
+      if (name === 'reportHostLocale') {
+        order.push('reportHostLocale:start')
+        await new Promise((r) => setTimeout(r, 25))
+        hostLocale = input.locale
+        order.push('reportHostLocale:done')
+        return { ok: true, resolvedLanguage: resolveLanguage('auto', hostLocale) }
+      }
+      if (name === 'getState') {
+        order.push(`getState:hostLocale=${hostLocale}`)
+        const resolvedLanguage = resolveLanguage('auto', hostLocale, 'zh-CN')
+        return {
+          updatedAt: Date.now(),
+          focusedWorkspace: null,
+          config: {
+            clickOpenMode: 'sidebar',
+            defaultPanelTab: 'live',
+            popoverAutoClose: true,
+            tokenScope: 'session',
+            panelTheme: 'dark',
+            language: 'auto',
+            showAgentPrefix: false
+          },
+          resolvedLanguage,
+          selectedKey: null,
+          pinnedKey: null,
+          followMode: 'global-fallback',
+          active: null,
+          sessions: [],
+          statusBarText: formatStatusBarText(null, 'session', false, resolvedLanguage),
+          statusBarTone: 'neutral'
+        }
+      }
+      return { ok: true }
+    }
+  })
+
+  await new Promise((r) => setTimeout(r, 60))
+
+  assert.deepEqual(order, [
+    'reportHostLocale:start',
+    'reportHostLocale:done',
+    'getState:hostLocale=en-US'
+  ])
+  assert.equal(rt.docEl.dataset.lang, 'en')
 })

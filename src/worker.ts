@@ -20,6 +20,7 @@ import {
 import {
   buildStatusBarTooltip,
   normalizeLanguage,
+  resolveEffectiveHostLocale,
   resolveLanguage
 } from './i18n.ts'
 import { createPopoverController } from './popover.ts'
@@ -710,7 +711,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }),
     getLocale: () => ({
       language: config.language,
-      hostLocale: lastHostLocale
+      hostLocale: resolveEffectiveHostLocale(lastHostLocale)
     }),
     log: (msg) => orca.log(msg),
     onFallbackToSidebar: openSidebarPanel

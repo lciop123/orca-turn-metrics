@@ -204,6 +204,7 @@ let activeLang = 'en'
 let hostThemeHint =
   URL_HOST_THEME === 'light' || URL_HOST_THEME === 'dark' ? URL_HOST_THEME : null
 let hostLocaleHint = URL_HOST_LOCALE ? URL_HOST_LOCALE.trim() : null
+let workerAutoLang = hostLocaleHint ? I18N.detectLanguageFromLocale(hostLocaleHint) : null
 let lastReportedHostTheme = null
 let lastReportedHostLocale = null
 let initialTabApplied = false
@@ -251,11 +252,20 @@ if (IS_POPOVER) {
 }
 
 function reportHostLocaleToWorker() {
-  if (IS_POPOVER || !window.orca?.plugin?.request) return
+  if (IS_POPOVER || !window.orca?.plugin?.request) return Promise.resolve()
   const locale = detectHostLocale()
-  if (!locale || locale === lastReportedHostLocale) return
+  if (!locale || locale === lastReportedHostLocale) return Promise.resolve()
   lastReportedHostLocale = locale
-  void window.orca.plugin.request('reportHostLocale', { locale }).catch(() => undefined)
+  return window.orca.plugin
+    .request('reportHostLocale', { locale })
+    .then(() => undefined)
+    .catch(() => undefined)
+}
+
+function getEffectiveHostLang() {
+  if (activeLangPref === 'auto') return activeLang
+  if (workerAutoLang === 'zh' || workerAutoLang === 'en') return workerAutoLang
+  return I18N.detectLanguageFromLocale(detectHostLocale())
 }
 
 function syncThemeButton() {
@@ -274,7 +284,7 @@ function syncThemeButton() {
 }
 
 function syncLangButton() {
-  const hostLang = I18N.detectLanguageFromLocale(detectHostLocale())
+  const hostLang = getEffectiveHostLang()
   const info = I18N.formatLangButton(activeLangPref, activeLang, hostLang)
   const btn = el('langBtn')
   const labelEl = el('langLabel')
@@ -877,9 +887,14 @@ function render(state) {
       state.resolvedLanguage === 'zh' || state.resolvedLanguage === 'en'
         ? state.resolvedLanguage
         : I18N.resolveLanguage(nextPref, detectHostLocale())
+    if (nextPref === 'auto' && (nextResolved === 'zh' || nextResolved === 'en')) {
+      workerAutoLang = nextResolved
+    }
     if (nextPref !== activeLangPref || nextResolved !== activeLang) {
       applyPanelLanguage(nextPref, nextResolved)
       if (lastHistory) renderHistory(lastHistory)
+    } else {
+      syncLangButton()
     }
   }
 
@@ -1021,22 +1036,32 @@ function setupLanguageListeners() {
     }
   }
   applyPanelLanguage(savedLang)
-  reportHostLocaleToWorker()
+  const localeReportPromise = reportHostLocaleToWorker()
 
   if (IS_POPOVER) {
     bridge.on('locale.host', (payload) => {
       if (payload && typeof payload.locale === 'string' && payload.locale.trim()) {
         hostLocaleHint = payload.locale.trim()
+        workerAutoLang = I18N.detectLanguageFromLocale(hostLocaleHint)
         if (activeLangPref === 'auto') {
           const changed = applyPanelLanguage('auto')
           if (changed) {
-            if (lastState) render(lastState)
+            if (lastState) {
+              lastState = {
+                ...lastState,
+                resolvedLanguage: activeLang
+              }
+              render(lastState)
+            }
             if (lastHistory) renderHistory(lastHistory)
           }
+        } else {
+          syncLangButton()
         }
       }
     })
   }
+  return localeReportPromise
 }
 
 function setupThemeListeners() {
@@ -1095,7 +1120,7 @@ function setupThemeListeners() {
 }
 
 async function init() {
-  setupLanguageListeners()
+  const hostLocaleReady = setupLanguageListeners()
   setupThemeListeners()
 
   if (IS_POPOVER) {
@@ -1151,12 +1176,12 @@ async function init() {
   }
 
   el('langBtn').addEventListener('click', async () => {
-    const hostLang = I18N.detectLanguageFromLocale(detectHostLocale())
+    const hostLang = getEffectiveHostLang()
     const next = I18N.nextLanguagePreference(activeLangPref, hostLang)
     const seq = ++langReqSeq
     pendingLangPref = next
 
-    applyPanelLanguage(next)
+    applyPanelLanguage(next, next === 'auto' ? workerAutoLang : undefined)
     if (lastState) {
       lastState = {
         ...lastState,
@@ -1279,6 +1304,7 @@ async function init() {
   }
 
   if (bridge.canRequest()) {
+    await hostLocaleReady
     render(await bridge.request('getState'))
   }
 }

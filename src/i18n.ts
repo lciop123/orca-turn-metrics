@@ -38,6 +38,14 @@ export function detectSystemLocale(env: NodeJS.ProcessEnv = process.env): string
   return 'en'
 }
 
+export function resolveEffectiveHostLocale(
+  lastHostLocale?: string | null,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  const host = typeof lastHostLocale === 'string' ? lastHostLocale.trim() : ''
+  return host || detectSystemLocale(env)
+}
+
 export function resolveLanguage(
   pref: LanguagePreference,
   hostLocale?: string | null,
