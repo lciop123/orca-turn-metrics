@@ -218,4 +218,23 @@ test('buildUsageHistory aggregates token consumption by Project across worktrees
   )
   assert.equal(standalone.projectName, 'my-cool-tool')
   assert.equal(standalone.projectKey, 'path:d:/work/my-cool-tool')
+
+  // Workspace with projectName (no projectId) and Orca worktree path for same project merge cleanly
+  const nameOnlyCatalog: ProjectCatalog = {
+    workspaces: [
+      { id: 'ws-delta-1', path: 'E:/custom/delta-checkout', projectName: 'delta-svc' }
+    ]
+  }
+  const merged = buildUsageHistory(
+    [
+      makeSession({ key: 'hermes:d1', source: 'hermes', cwd: 'E:/custom/delta-checkout', updatedAt: now }),
+      makeSession({ key: 'codex:d2', source: 'codex', cwd: 'C:/Users/dev/orca/workspaces/delta-svc/wt-2', updatedAt: now })
+    ],
+    'all',
+    now,
+    nameOnlyCatalog
+  )
+  assert.equal(merged.projects.length, 1)
+  assert.equal(merged.projects[0].projectName, 'delta-svc')
+  assert.equal(merged.projects[0].sessionCount, 2)
 })

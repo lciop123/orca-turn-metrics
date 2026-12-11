@@ -84,12 +84,11 @@ function extractUsageFields(raw: Record<string, unknown> | null | undefined): Ex
     num(raw.cache_creation_input_tokens) ||
     num(raw.cacheWrite)
 
-  const hasExplicitInput = raw.input_tokens !== undefined || raw.input !== undefined
-  const explicitInput = num(raw.input_tokens ?? raw.input)
+  const explicitInput = num(raw.input_tokens) || num(raw.input)
   const promptTotal = num(raw.prompt_tokens)
 
   let input = explicitInput
-  if (!hasExplicitInput && promptTotal > 0) {
+  if (input === 0 && promptTotal > 0) {
     // OpenAI-style prompt_tokens includes cached tokens
     input = Math.max(0, promptTotal - cached - cacheWrite)
   }
@@ -100,7 +99,7 @@ function extractUsageFields(raw: Record<string, unknown> | null | undefined): Ex
     num(raw.reasoning) ||
     num(completionDetails?.reasoning_tokens)
 
-  const rawOutput = num(raw.output_tokens ?? raw.completion_tokens ?? raw.output)
+  const rawOutput = num(raw.output_tokens) || num(raw.completion_tokens) || num(raw.output)
   // Hermes CanonicalUsage.output_tokens already includes reasoning_tokens when both are reported;
   // only fall back to reasoning if rawOutput is 0.
   const output = rawOutput > 0 ? Math.max(rawOutput, reasoning) : reasoning
@@ -127,6 +126,13 @@ function extractBranchFromObj(obj: Record<string, unknown> | null | undefined): 
   const git = parseJsonObj(obj.git)
   if (git && typeof git.branch === 'string' && git.branch.trim()) return git.branch.trim()
   return undefined
+}
+
+function dbSig(dbPath: string): string {
+  const mainSt = statSafe(dbPath)
+  if (!mainSt) return ''
+  const walSt = statSafe(`${dbPath}-wal`)
+  return `${mainSt.size}:${Math.round(mainSt.mtimeMs)}:${walSt?.size || 0}:${Math.round(walSt?.mtimeMs || 0)}`
 }
 
 export function discoverHermesSources(
@@ -202,20 +208,27 @@ export function discoverHermesSources(
       else addDb(target)
     } else if (st?.isDirectory()) {
       scanRoot(target)
-      // Also allow pointing directly at a flat sessions directory
-      for (const f of walkFiles(target, (p) => /\.(jsonl|json)$/i.test(p))) {
-        addSessionFile(f)
+      // Only treat the override directory itself as a flat sessions directory when no standard Hermes layout was found
+      if (dbPaths.length === 0 && sessionFiles.length === 0) {
+        for (const f of walkFiles(target, (p) => /\.(jsonl|json)$/i.test(p))) {
+          addSessionFile(f)
+        }
       }
     }
     return { dbPaths, sessionFiles }
   }
 
   const roots: string[] = []
-  const envHome = (process.env.HERMES_HOME ?? '').trim()
-  if (envHome) roots.push(envHome)
+  const isDefaultHome = normFsPath(homeDir) === normFsPath(defaultHomeDir())
+  if (isDefaultHome) {
+    const envHome = (process.env.HERMES_HOME ?? '').trim()
+    if (envHome) roots.push(envHome)
+  }
   roots.push(path.join(homeDir, '.hermes'))
   if (process.platform === 'win32') {
-    const localApp = process.env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local')
+    const localApp = isDefaultHome
+      ? process.env.LOCALAPPDATA || path.join(homeDir, 'AppData', 'Local')
+      : path.join(homeDir, 'AppData', 'Local')
     roots.push(path.join(localApp, 'hermes'))
   }
 
@@ -252,17 +265,31 @@ function distributeByWeights(total: number, weights: number[]): number[] {
   return out
 }
 
+const hermesDbCache = new Map<
+  string,
+  { sig: string; cachedAt: number; hasRunning: boolean; sessions: SessionMetrics[] }
+>()
+
 export function scanHermesDb(
   dbPath: string,
   limit = 24,
   maxAgeMs = 30 * 86_400_000
 ): SessionMetrics[] {
-  if (!fs.existsSync(dbPath)) return []
+  const mainSt = statSafe(dbPath)
+  if (!mainSt || !mainSt.isFile()) return []
 
+  const sig = dbSig(dbPath)
+  const cacheKey = `${normFsPath(dbPath)}|${limit}|${maxAgeMs}`
+  const hit = hermesDbCache.get(cacheKey)
+  if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 10_000)) {
+    return hit.sessions
+  }
+
+  const dbMtimeMs = Math.round(mainSt.mtimeMs)
   let db: any
   try {
     const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o: object) => any }
-    db = new DatabaseSync(dbPath, { readOnly: true })
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 })
   } catch {
     return []
   }
@@ -310,29 +337,16 @@ export function scanHermesDb(
       'reasoning_tokens'
     ].filter((c, i, arr) => sessCols.has(c) && arr.indexOf(c) === i)
 
-    const orderCandidates = ['last_activity_at', 'updated_at', 'ended_at', 'started_at'].filter((c) =>
-      sessCols.has(c)
-    )
-    const orderExpr =
-      orderCandidates.length > 1
-        ? `COALESCE(${orderCandidates.join(', ')}) DESC`
-        : orderCandidates.length === 1
-          ? `${orderCandidates[0]} DESC`
-          : 'rowid DESC'
-
-    const fetchLimit = Math.max(limit * 3, 60)
-    const sessionRows = db
-      .prepare(`SELECT ${wantedSessCols.join(', ')} FROM sessions ORDER BY ${orderExpr} LIMIT ?`)
-      .all(fetchLimit) as Array<Record<string, unknown>>
-
     const hasMessages = tableNames.has('messages')
     let msgStmt: any = null
+    let msgTsCol = ''
     if (hasMessages) {
       const msgCols = new Set(
         (db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).map((c) => c.name)
       )
       if (msgCols.has('session_id')) {
-        const wantedMsgCols = [
+        msgTsCol = msgCols.has('timestamp') ? 'timestamp' : msgCols.has('created_at') ? 'created_at' : ''
+        const wantedMsgSelect = [
           'id',
           'role',
           'content',
@@ -355,17 +369,43 @@ export function scanHermesDb(
           'latency_ms',
           'usage',
           'metadata'
-        ].filter((c) => msgCols.has(c))
+        ]
+          .filter((c) => msgCols.has(c))
+          .map((c) => (c === 'content' ? 'SUBSTR(content, 1, 240) AS content' : c))
         const msgOrder = msgCols.has('id')
           ? 'id ASC'
-          : msgCols.has('timestamp')
-            ? 'timestamp ASC'
+          : msgTsCol
+            ? `${msgTsCol} ASC`
             : 'rowid ASC'
         msgStmt = db.prepare(
-          `SELECT ${wantedMsgCols.join(', ')} FROM messages WHERE session_id = ? ORDER BY ${msgOrder}`
+          `SELECT ${wantedMsgSelect.join(', ')} FROM messages WHERE session_id = ? ORDER BY ${msgOrder}`
         )
       }
     }
+
+    const orderCandidates = ['last_activity_at', 'updated_at', 'ended_at', 'started_at']
+      .filter((c) => sessCols.has(c))
+      .map((c) => `s.${c}`)
+    const maxMsgSubquery = msgTsCol
+      ? `(SELECT MAX(m.${msgTsCol}) FROM messages m WHERE m.session_id = s.${idCol})`
+      : ''
+    const tsOrderParts = [
+      ...(maxMsgSubquery ? [maxMsgSubquery] : []),
+      ...orderCandidates
+    ]
+    const tsOrderExpr =
+      tsOrderParts.length > 1
+        ? `COALESCE(${tsOrderParts.join(', ')}) DESC`
+        : tsOrderParts.length === 1
+          ? `${tsOrderParts[0]} DESC`
+          : 's.rowid DESC'
+    const openFirstExpr = sessCols.has('ended_at') ? 'CASE WHEN s.ended_at IS NULL THEN 0 ELSE 1 END ASC, ' : ''
+
+    const fetchLimit = Math.max(limit * 4, 200)
+    const selectList = wantedSessCols.map((c) => `s.${c}`).join(', ')
+    const sessionRows = db
+      .prepare(`SELECT ${selectList} FROM sessions s ORDER BY ${openFirstExpr}${tsOrderExpr} LIMIT ?`)
+      .all(fetchLimit) as Array<Record<string, unknown>>
 
     const cutoff = Date.now() - maxAgeMs
     const out: SessionMetrics[] = []
@@ -443,9 +483,11 @@ export function scanHermesDb(
           normalizeModelName(typeof mMeta?.model === 'string' ? mMeta.model : undefined)
         if (mModel) model = mModel
 
-        const rawTtft = num(m.ttft_ms ?? m.first_token_ms ?? mMeta?.ttft_ms ?? mMeta?.ttftMs)
+        const rawTtft =
+          num(m.ttft_ms) || num(m.first_token_ms) || num(mMeta?.ttft_ms) || num(mMeta?.ttftMs)
         const ttftMs = rawTtft > 0 ? rawTtft : null
-        const explicitDur = num(m.duration_ms ?? m.latency_ms ?? mMeta?.duration_ms ?? mMeta?.durationMs)
+        const explicitDur =
+          num(m.duration_ms) || num(m.latency_ms) || num(mMeta?.duration_ms) || num(mMeta?.durationMs)
         const hopDur =
           ts > 0 && prevTriggerTs > 0 && ts > prevTriggerTs && ts - prevTriggerTs <= 300_000
             ? ts - prevTriggerTs
@@ -482,7 +524,8 @@ export function scanHermesDb(
         if (ts > 0) prevTriggerTs = ts
       }
 
-      if (latestUpdated > 0 && latestUpdated < cutoff) continue
+      const effectiveUpdatedAt = latestUpdated > 0 ? latestUpdated : dbMtimeMs
+      if (effectiveUpdatedAt > 0 && effectiveUpdatedAt < cutoff) continue
 
       const effectiveTurnCount =
         turnCount > 0 ? turnCount : Math.max(0, Math.ceil(num(row.message_count) / 2))
@@ -503,8 +546,8 @@ export function scanHermesDb(
         if (remIn + remCached + remWrite + remOut > 0) {
           steps.push({
             turnIndex: Math.max(1, effectiveTurnCount, steps[steps.length - 1].turnIndex),
-            startedAt: latestUpdated || startedAt,
-            endedAt: latestUpdated || startedAt,
+            startedAt: effectiveUpdatedAt || startedAt,
+            endedAt: effectiveUpdatedAt || startedAt,
             model,
             input: remIn,
             cached: remCached,
@@ -542,8 +585,6 @@ export function scanHermesDb(
               })
             }
           } else {
-            // Multiple turns with session-level totals only: preserve exact totals on a single summary step
-            // and sum bounded per-turn durations only if all hops are plausible.
             const lastFt = fallbackTurns[fallbackTurns.length - 1]
             const allBounded = fallbackTurns.every((ft) => ft.durMs != null && ft.durMs > 0 && ft.durMs <= 120_000)
             const totalDur = allBounded
@@ -552,7 +593,7 @@ export function scanHermesDb(
             steps.push({
               turnIndex: Math.max(1, effectiveTurnCount),
               startedAt: fallbackTurns[0].startedAt || startedAt,
-              endedAt: lastFt.endedAt || latestUpdated,
+              endedAt: lastFt.endedAt || effectiveUpdatedAt,
               model: lastFt.model || model,
               input: sessUsage.input,
               cached: sessUsage.cached,
@@ -566,8 +607,8 @@ export function scanHermesDb(
         } else {
           steps.push({
             turnIndex: Math.max(1, effectiveTurnCount),
-            startedAt: startedAt || latestUpdated,
-            endedAt: latestUpdated || startedAt,
+            startedAt: startedAt || effectiveUpdatedAt,
+            endedAt: effectiveUpdatedAt || startedAt,
             model,
             input: sessUsage.input,
             cached: sessUsage.cached,
@@ -588,18 +629,30 @@ export function scanHermesDb(
         cwd,
         branch,
         model,
-        updatedAt: latestUpdated || Date.now(),
+        updatedAt: effectiveUpdatedAt,
         running,
         turnCount: effectiveTurnCount,
         steps
       })
       if (built) {
         out.push(built)
-        if (out.length >= limit) break
       }
     }
 
-    return out
+    out.sort((a, b) => {
+      if (a.running !== b.running) return a.running ? -1 : 1
+      return b.updatedAt - a.updatedAt
+    })
+    const sliced = out.slice(0, limit)
+
+    if (hermesDbCache.size > 32) hermesDbCache.clear()
+    hermesDbCache.set(cacheKey, {
+      sig,
+      cachedAt: Date.now(),
+      hasRunning: sliced.some((s) => s.running),
+      sessions: sliced
+    })
+    return sliced
   } catch {
     return []
   } finally {
@@ -667,8 +720,8 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
 
     const usageObj = parseJsonObj(msg.usage) || parseJsonObj(msg.token_usage) || msg
     const u = extractUsageFields(usageObj)
-    const rawTtft = num(msg.ttft_ms ?? msg.ttftMs ?? msg.first_token_ms)
-    const explicitDur = num(msg.duration_ms ?? msg.durationMs ?? msg.latency_ms)
+    const rawTtft = num(msg.ttft_ms) || num(msg.ttftMs) || num(msg.first_token_ms)
+    const explicitDur = num(msg.duration_ms) || num(msg.durationMs) || num(msg.latency_ms)
     const hopDur =
       ts > 0 && prevTriggerTs > 0 && ts > prevTriggerTs && ts - prevTriggerTs <= 300_000
         ? ts - prevTriggerTs
@@ -784,32 +837,58 @@ export function scanHermesSessions(
   maxAgeMs = 30 * 86_400_000
 ): SessionMetrics[] {
   const { dbPaths, sessionFiles } = discoverHermesSources(homeDir, pathOverride)
-  const byId = new Map<string, SessionMetrics>()
+  const byId = new Map<string, { session: SessionMetrics; fromDb: boolean }>()
 
-  const upsert = (s: SessionMetrics) => {
+  const upsert = (s: SessionMetrics, fromDb: boolean) => {
     const prev = byId.get(s.sessionId)
+    if (!prev) {
+      byId.set(s.sessionId, { session: s, fromDb })
+      return
+    }
+    if (prev.fromDb && !fromDb) {
+      // Prefer richer state.db record over legacy JSONL unless JSONL clearly has more data or is significantly newer with >= data
+      const jsonlStrictlyRicher =
+        s.totals.totalTokens > prev.session.totals.totalTokens ||
+        s.turnCount > prev.session.turnCount
+      const jsonlSignificantlyNewer =
+        s.updatedAt > prev.session.updatedAt + 60_000 &&
+        s.totals.totalTokens >= prev.session.totals.totalTokens &&
+        s.turnCount >= prev.session.turnCount
+      if (jsonlStrictlyRicher || jsonlSignificantlyNewer) {
+        byId.set(s.sessionId, { session: s, fromDb: false })
+      }
+      return
+    }
+    if (!prev.fromDb && fromDb) {
+      const dbAtLeastAsRich =
+        s.totals.totalTokens >= prev.session.totals.totalTokens &&
+        s.turnCount >= prev.session.turnCount
+      if (dbAtLeastAsRich || s.updatedAt >= prev.session.updatedAt) {
+        byId.set(s.sessionId, { session: s, fromDb: true })
+      }
+      return
+    }
     if (
-      !prev ||
-      s.updatedAt > prev.updatedAt ||
-      (s.updatedAt === prev.updatedAt && s.totals.totalTokens > prev.totals.totalTokens)
+      s.updatedAt > prev.session.updatedAt ||
+      (s.updatedAt === prev.session.updatedAt && s.totals.totalTokens > prev.session.totals.totalTokens)
     ) {
-      byId.set(s.sessionId, s)
+      byId.set(s.sessionId, { session: s, fromDb })
     }
   }
 
   for (const dbPath of dbPaths) {
     for (const s of scanHermesDb(dbPath, limit, maxAgeMs)) {
-      upsert(s)
+      upsert(s, true)
     }
   }
 
   const recentFiles = listRecentFiles(sessionFiles, limit, maxAgeMs)
   for (const item of recentFiles) {
     const s = parseHermesFile(item.file, item.mtimeMs)
-    if (s) upsert(s)
+    if (s) upsert(s, false)
   }
 
-  const out = [...byId.values()]
+  const out = [...byId.values()].map((e) => e.session)
   out.sort((a, b) => {
     if (a.running !== b.running) return a.running ? -1 : 1
     return b.updatedAt - a.updatedAt

@@ -120,33 +120,63 @@ let activeRange = 'all'
 let activeThemeMode = 'auto'
 let hostThemeHint = null
 let lastHistory = null
+let historyReqSeq = 0
+let colorCanvasCtx = null
 
-function parseCssColorLuminance(raw) {
+function resolveCssColorToRgba(raw) {
   if (!raw || typeof raw !== 'string') return null
   const s = raw.trim()
   if (!s) return null
-  let r, g, b
-  const hex = s.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i)
-  if (hex) {
-    const h = hex[1]
-    if (h.length === 3) {
-      r = parseInt(h[0] + h[0], 16)
-      g = parseInt(h[1] + h[1], 16)
-      b = parseInt(h[2] + h[2], 16)
-    } else {
-      r = parseInt(h.slice(0, 2), 16)
-      g = parseInt(h.slice(2, 4), 16)
-      b = parseInt(h.slice(4, 6), 16)
-    }
-  } else {
-    const rgb = s.match(/^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i)
-    if (!rgb) return null
-    r = Number(rgb[1])
-    g = Number(rgb[2])
-    b = Number(rgb[3])
+
+  if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && !CSS.supports('color', s)) {
+    return null
   }
-  if (![r, g, b].every(Number.isFinite)) return null
-  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
+
+  // Primary path: 1x1 canvas resolves all CSS Color 4 formats (oklch, hsl, lab, #rrggbbaa, named, % rgb) to sRGB
+  try {
+    if (!colorCanvasCtx && typeof document !== 'undefined') {
+      const c = document.createElement('canvas')
+      c.width = 1
+      c.height = 1
+      colorCanvasCtx = c.getContext('2d', { willReadFrequently: true })
+    }
+    if (colorCanvasCtx) {
+      colorCanvasCtx.clearRect(0, 0, 1, 1)
+      colorCanvasCtx.fillStyle = 'rgba(0, 0, 0, 0)'
+      colorCanvasCtx.fillStyle = s
+      colorCanvasCtx.fillRect(0, 0, 1, 1)
+      const [r, g, b, a] = colorCanvasCtx.getImageData(0, 0, 1, 1).data
+      if (a >= 128) return { r, g, b, a: a / 255 }
+      return null
+    }
+  } catch {
+    /* fall through to computed-style probe */
+  }
+
+  // Fallback path: probe element getComputedStyle().color
+  if (typeof document !== 'undefined' && document.body) {
+    const probe = document.createElement('span')
+    probe.style.display = 'none'
+    probe.style.color = s
+    document.body.appendChild(probe)
+    const resolved = getComputedStyle(probe).color
+    probe.remove()
+    const rgb = resolved.match(/^rgba?\(\s*([\d.]+)[\s,]+([\d.]+)[\s,]+([\d.]+)/i)
+    if (rgb) {
+      return { r: Number(rgb[1]), g: Number(rgb[2]), b: Number(rgb[3]), a: 1 }
+    }
+  }
+  return null
+}
+
+function parseCssColorLuminance(raw) {
+  const rgba = resolveCssColorToRgba(raw)
+  if (!rgba) return null
+  const toLin = (v) => {
+    const c = v / 255
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+  }
+  return 0.2126 * toLin(rgba.r) + 0.7152 * toLin(rgba.g) + 0.0722 * toLin(rgba.b)
 }
 
 function detectHostColorScheme() {
@@ -157,7 +187,7 @@ function detectHostColorScheme() {
 
   const orcaBg = getComputedStyle(root).getPropertyValue('--orca-background').trim()
   const lum = parseCssColorLuminance(orcaBg)
-  if (lum !== null) return lum >= 0.55 ? 'light' : 'dark'
+  if (lum !== null) return lum >= 0.35 ? 'light' : 'dark'
 
   if (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) {
     return 'light'
@@ -223,16 +253,23 @@ function setHistorySub(sub) {
 }
 
 async function loadHistory(force = false) {
+  const seq = ++historyReqSeq
   el('historyLoading').style.display = 'inline'
   try {
     const data = await window.orca.plugin.request('getHistory', {
       range: activeRange,
       force
     })
+    if (seq !== historyReqSeq) return
     lastHistory = data
     renderHistory(data)
+  } catch (err) {
+    if (seq !== historyReqSeq) return
+    console.error('Failed to load usage history:', err)
   } finally {
-    el('historyLoading').style.display = 'none'
+    if (seq === historyReqSeq) {
+      el('historyLoading').style.display = 'none'
+    }
   }
 }
 
@@ -493,7 +530,7 @@ function renderHistory(data) {
 
 function render(state) {
   if (!state) return
-  if (state.config?.panelTheme) {
+  if (state.config?.panelTheme && normalizeThemeMode(state.config.panelTheme) !== activeThemeMode) {
     applyPanelTheme(state.config.panelTheme)
   }
 

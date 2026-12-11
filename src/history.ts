@@ -114,7 +114,7 @@ function createProjectResolver(catalog?: ProjectCatalog): (session: SessionMetri
         if (byName) return byName
         const root = `${wtMatch[1]}/orca/workspaces/${name}`.replace(/\\/g, '/')
         return {
-          projectKey: `orca-wt:${name.toLowerCase()}`,
+          projectKey: `project-name:${name.toLowerCase()}`,
           projectName: name,
           projectPath: root
         }
@@ -171,7 +171,7 @@ function createProjectResolver(catalog?: ProjectCatalog): (session: SessionMetri
         if (byName) return byName
         const root = `${wtMatch[1]}/orca/workspaces/${name}`.replace(/\\/g, '/')
         return {
-          projectKey: `orca-wt:${name.toLowerCase()}`,
+          projectKey: `project-name:${name.toLowerCase()}`,
           projectName: name,
           projectPath: root
         }

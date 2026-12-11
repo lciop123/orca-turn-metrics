@@ -7,7 +7,12 @@ import test from 'node:test'
 import { parseClaudeFile } from '../src/adapters/claude.ts'
 import { parseCodexFile } from '../src/adapters/codex.ts'
 import { parseGeminiFile } from '../src/adapters/gemini.ts'
-import { parseHermesFile, scanHermesDb, scanHermesSessions } from '../src/adapters/hermes.ts'
+import {
+  discoverHermesSources,
+  parseHermesFile,
+  scanHermesDb,
+  scanHermesSessions
+} from '../src/adapters/hermes.ts'
 import { collectAllSessions } from '../src/adapters/index.ts'
 import { parsePiFile } from '../src/adapters/pi.ts'
 import {
@@ -19,6 +24,8 @@ import {
 import { formatStatusBarText, type PluginConfig, type SessionMetrics } from '../src/protocol.ts'
 import {
   extractFocusedSessionHint,
+  matchesSessionId,
+  matchesSessionIdSet,
   normalizeAgentHint,
   orderSessionsForDisplay,
   pickActiveSession
@@ -424,6 +431,166 @@ test('parses Hermes Agent state.db (session totals, per-message usage, profiles)
     assert.equal(normalizeAgentHint('hermes'), 'hermes')
     assert.equal(normalizeAgentHint('hermes-agent'), 'hermes')
   })
+})
+
+test('Hermes regression tests: open sessions past 24 newer sessions, null/0 fallbacks, override non-pollution, env isolation, timeless mtime, DB-over-JSONL dedup', () => {
+  withTempDir((home) => {
+    const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string) => any }
+    const hermesRoot = path.join(home, '.hermes')
+    const legacyDir = path.join(hermesRoot, 'sessions')
+    const extraDir = path.join(hermesRoot, 'plugins', 'other')
+    fs.mkdirSync(legacyDir, { recursive: true })
+    fs.mkdirSync(extraDir, { recursive: true })
+
+    // Unrelated JSON file inside override root must NOT be ingested when state.db exists
+    fs.writeFileSync(
+      path.join(extraDir, 'unrelated.json'),
+      JSON.stringify({
+        id: 'unrelated-polluter',
+        messages: [
+          { role: 'user', content: 'noise' },
+          { role: 'assistant', content: 'noise', usage: { input_tokens: 999, output_tokens: 111 } }
+        ]
+      }),
+      'utf8'
+    )
+
+    const dbPath = path.join(hermesRoot, 'state.db')
+    const db = new DatabaseSync(dbPath)
+    const nowSec = Math.floor(Date.now() / 1000)
+    db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        model TEXT,
+        started_at REAL,
+        ended_at REAL,
+        message_count INTEGER DEFAULT 0,
+        input_tokens INTEGER DEFAULT 0,
+        prompt_tokens INTEGER DEFAULT 0,
+        output_tokens INTEGER DEFAULT 0,
+        completion_tokens INTEGER DEFAULT 0,
+        cache_read_tokens INTEGER DEFAULT 0
+      );
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT,
+        timestamp REAL,
+        ttft_ms REAL DEFAULT 0,
+        first_token_ms REAL,
+        duration_ms REAL DEFAULT 0,
+        latency_ms REAL
+      );
+    `)
+
+    // 1. Long-lived OPEN session started 2 hours ago, with a fresh message 2 seconds ago
+    db.prepare(
+      `INSERT INTO sessions (id, title, model, started_at, ended_at, message_count, input_tokens, prompt_tokens, output_tokens, completion_tokens, cache_read_tokens)
+       VALUES (?, ?, ?, ?, NULL, 4, 0, 5000, 0, 400, 3000)`
+    ).run('20261211_160000_open01', 'Long running worker', 'gpt-5', nowSec - 7200)
+    db.prepare(
+      `INSERT INTO messages (session_id, role, content, timestamp, ttft_ms, first_token_ms, duration_ms, latency_ms)
+       VALUES (?, 'user', 'Keep working', ?, 0, NULL, 0, NULL)`
+    ).run('20261211_160000_open01', nowSec - 5)
+    db.prepare(
+      `INSERT INTO messages (session_id, role, content, timestamp, ttft_ms, first_token_ms, duration_ms, latency_ms)
+       VALUES (?, 'assistant', 'Still active', ?, 0, 500, 0, 2500)`
+    ).run('20261211_160000_open01', nowSec - 2)
+
+    // 2. 30 newer closed short sessions (> limit 24)
+    const insSess = db.prepare(
+      `INSERT INTO sessions (id, title, model, started_at, ended_at, message_count, input_tokens, output_tokens, cache_read_tokens)
+       VALUES (?, ?, 'gpt-5', ?, ?, 2, 100, 50, 100)`
+    )
+    for (let i = 0; i < 30; i++) {
+      const t = nowSec - 600 + i * 10
+      insSess.run(`20261211_1750${String(i).padStart(2, '0')}_closed`, `Cron #${i}`, t, t + 5)
+    }
+
+    // 3. Timeless row (started_at = 0, ended_at = NULL) should fall back to db mtime, not Date.now()
+    db.prepare(
+      `INSERT INTO sessions (id, title, model, started_at, ended_at, message_count, input_tokens, output_tokens, cache_read_tokens)
+       VALUES ('timeless-1', 'Timeless', 'gpt-5', 0, NULL, 2, 200, 50, 0)`
+    ).run()
+    db.close()
+
+    // Sparser legacy JSONL with SAME sessionId as rich open DB session must NOT overwrite DB record
+    const sparseJsonl = path.join(legacyDir, '20261211_160000_open01.jsonl')
+    fs.writeFileSync(
+      sparseJsonl,
+      [
+        JSON.stringify({ type: 'session_meta', session_id: '20261211_160000_open01', model: 'gpt-5' }),
+        JSON.stringify({ role: 'user', content: 'sparse' }),
+        JSON.stringify({ role: 'assistant', content: 'sparse', usage: { input_tokens: 10, output_tokens: 5 } })
+      ].join('\n'),
+      'utf8'
+    )
+
+    // Override pointing to hermesRoot should find state.db + sessions/* only, NOT plugins/other/unrelated.json
+    const discovered = discoverHermesSources(home, hermesRoot)
+    assert.equal(discovered.dbPaths.length, 1)
+    assert.ok(!discovered.sessionFiles.some((f) => f.endsWith('unrelated.json')))
+
+    // HERMES_HOME env var must NOT leak when scanning a non-default temp homeDir
+    const prevHermesHome = process.env.HERMES_HOME
+    process.env.HERMES_HOME = hermesRoot
+    try {
+      withTempDir((emptyOtherHome) => {
+        const isolated = discoverHermesSources(emptyOtherHome)
+        assert.equal(isolated.dbPaths.length, 0)
+        assert.equal(isolated.sessionFiles.length, 0)
+      })
+    } finally {
+      if (prevHermesHome === undefined) delete process.env.HERMES_HOME
+      else process.env.HERMES_HOME = prevHermesHome
+    }
+
+    const sessions = scanHermesSessions(home, undefined, 24)
+    assert.equal(sessions.length, 24)
+    // Open long-lived session MUST be retained and ranked #1 (running)
+    const open = sessions.find((s) => s.sessionId === '20261211_160000_open01')!
+    assert.ok(open, 'open long-lived session must not be dropped past 24 newer sessions')
+    assert.equal(open.running, true)
+    // input_tokens=0 / output_tokens=0 fell back to prompt_tokens(5000)-cached(3000)=2000 & completion_tokens=400
+    assert.equal(open.totals.input, 2000)
+    assert.equal(open.totals.cached, 3000)
+    assert.equal(open.totals.output, 400)
+    // ttft_ms=0 / duration_ms=0 fell back to first_token_ms=500 & latency_ms=2500 => genMs=2000 => 200 tok/s
+    assert.equal(open.latestTurn?.ttftMs, 500)
+    assert.equal(Math.round(open.latestTurn?.tps || 0), 200)
+    // Sparser legacy JSONL did NOT overwrite richer DB record
+    assert.equal(open.totals.totalTokens, 5400)
+
+    // Backdate state.db mtime by 40 days to verify timeless row respects maxAgeMs cutoff
+    const oldTime = new Date(Date.now() - 40 * 86_400_000)
+    fs.utimesSync(dbPath, oldTime, oldTime)
+    const recentOnly = scanHermesDb(dbPath, 40, 30 * 86_400_000)
+    assert.ok(!recentOnly.some((s) => s.sessionId === 'timeless-1'))
+  })
+})
+
+test('Hermes timestamp-prefixed session IDs do not collide under strict prefix matching', () => {
+  const s1 = makeFakeSession({
+    key: 'hermes:20261211_180001_aaaaaa',
+    source: 'hermes',
+    sessionId: '20261211_180001_aaaaaa'
+  })
+  const s2 = makeFakeSession({
+    key: 'hermes:20261211_180002_bbbbbb',
+    source: 'hermes',
+    sessionId: '20261211_180002_bbbbbb'
+  })
+
+  // Same first 12 chars ("20261211_180"), but both are full-length distinct IDs -> MUST NOT match
+  assert.equal(matchesSessionId(s1, s2.sessionId), false)
+  assert.equal(matchesSessionIdSet(s1, new Set([s2.sessionId])), false)
+
+  // Genuine truncated prefix (>= 8 chars) -> MUST match
+  assert.equal(matchesSessionId(s1, '20261211_180001'), true)
+  assert.equal(matchesSessionIdSet(s1, new Set(['20261211_180001'])), true)
+  assert.equal(matchesSessionId(s2, '20261211_180001'), false)
 })
 
 function makeFakeSession(overrides: Partial<SessionMetrics>): SessionMetrics {
