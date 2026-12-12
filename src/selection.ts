@@ -13,7 +13,13 @@ export interface FocusedSessionHint {
 export interface PickSessionOptions {
   pinnedKey: string | null
   focusedPath?: string
+  /** True when Orca currently has a focused workspace (prevents falling back to unrelated workspaces). */
+  hasFocusedWorkspace?: boolean
   workspaceSessionPrefixes: Set<string>
+  /** Currently active open Orca structured chat tab's session ID in the focused workspace (null if terminal/file tab or none). */
+  activeTabOrcaSessionId?: string | null
+  /** Native session IDs belonging strictly to the active chat tab (empty array when the active tab is a brand-new empty chat). */
+  activeTabNativeIds?: string[]
   /** Ordered native session IDs belonging strictly to the focused workspaceId (active tab / newest first). */
   exactWorkspaceNativeIds?: string[]
   /** Native session IDs known to belong to OTHER workspaces (never match these via cwd fallback). */
@@ -201,9 +207,38 @@ export function pickActiveSession(
       normalizeAgentHint(opts.focusedHint.agent)
     )
     if (matched) return { session: matched, followMode: 'focused-session' }
+
+    // If the user is explicitly focused on an Orca chat tab that has no recorded turns yet,
+    // show Empty/New Chat instead of borrowing a sibling tab or another workspace.
+    if (
+      opts.focusedHint.surface === 'chat' &&
+      (opts.focusedHint.orcaSessionId || opts.focusedHint.providerSessionId)
+    ) {
+      return { session: null, followMode: 'empty-chat' }
+    }
   }
 
-  // 2. Exact session mapped to this workspaceId in Orca's agent-session-domain.db (ordered active-tab / newest first)
+  // 2. Active structured chat tab in the focused workspace (strict per-tab tracking):
+  // If the active open chat tab has no recorded native session/turns yet (brand-new empty chat),
+  // stay on 0-token 'empty-chat' instead of leaking a sibling tab or another workspace.
+  if (opts.activeTabOrcaSessionId) {
+    const tabCandidates = [
+      ...(opts.activeTabNativeIds || []),
+      opts.activeTabOrcaSessionId
+    ]
+    for (const id of tabCandidates) {
+      const matched = sessions.find((s) => matchesSessionId(s, id))
+      if (matched) {
+        return {
+          session: matched,
+          followMode: matched.running ? 'workspace-active' : 'focused-session'
+        }
+      }
+    }
+    return { session: null, followMode: 'empty-chat' }
+  }
+
+  // 3. Exact session mapped to this workspaceId in Orca's agent-session-domain.db (e.g. terminal tab or legacy Orca)
   if (opts.exactWorkspaceNativeIds?.length) {
     for (const id of opts.exactWorkspaceNativeIds) {
       const matched = sessions.find((s) => matchesSessionId(s, id))
@@ -218,7 +253,7 @@ export function pickActiveSession(
 
   const matchesFocus = (s: SessionMetrics): boolean => isSessionInFocusedWorkspace(s, opts)
 
-  // 3. Most recent agent.status.changed event inside the focused workspace
+  // 4. Most recent agent.status.changed event inside the focused workspace
   if (opts.lastEventSessionId) {
     const eventMatch = sessions.find(
       (s) => matchesSessionId(s, opts.lastEventSessionId!) && matchesFocus(s)
@@ -226,21 +261,25 @@ export function pickActiveSession(
     if (eventMatch) return { session: eventMatch, followMode: 'workspace-active' }
   }
 
-  // 4. Running session in the focused workspace
+  // 5. Running session in the focused workspace
   const focusedRunning = sessions.find((s) => s.running && matchesFocus(s))
   if (focusedRunning) return { session: focusedRunning, followMode: 'workspace-active' }
 
-  // 5. Most recent session in the focused workspace (beats background running in other workspaces)
+  // 6. Most recent session in the focused workspace (beats background running in other workspaces)
   const focusedRecent = sessions.find((s) => matchesFocus(s))
   if (focusedRecent) return { session: focusedRecent, followMode: 'workspace-recent' }
 
-  // 6. Strict per-workspace isolation: if this workspace is known (or shares a folder path with sibling conversations)
-  // and has no recorded turns yet, show 0 tokens for THIS conversation instead of borrowing another conversation's metrics.
+  // 7. Focused workspace has no matching sessions yet: never leak another workspace's metrics.
+  if (opts.hasFocusedWorkspace) {
+    return { session: null, followMode: 'empty-chat' }
+  }
+
+  // 8. Strict per-workspace isolation (shared-path sibling worktrees without explicit focus flag)
   if (opts.strictWorkspaceIsolation) {
     return { session: null, followMode: 'workspace-empty' }
   }
 
-  // 7. Fallback when no workspace is focused or standalone workspace has no local sessions yet
+  // 9. Fallback ONLY when no workspace is focused (e.g. Orca dashboard / settings)
   const anyRunning = sessions.find((s) => s.running)
   if (anyRunning) return { session: anyRunning, followMode: 'global-fallback' }
 

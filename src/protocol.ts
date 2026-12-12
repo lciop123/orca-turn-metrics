@@ -26,6 +26,7 @@ export type FollowMode =
   | 'focused-session'
   | 'workspace-active'
   | 'workspace-recent'
+  | 'empty-chat'
   | 'workspace-empty'
   | 'global-fallback'
 

@@ -2447,7 +2447,10 @@ function render(state, opts = {}) {
 
   const modeEl = el('modeBadge')
   const modeText = d.followMode[state.followMode] || ''
+  const isEmptyChat =
+    !s && (state.followMode === 'empty-chat' || state.followMode === 'workspace-empty')
   setTextIfChanged(modeEl, modeText)
+  if (modeEl) modeEl.classList.toggle('neutral', isEmptyChat)
   setStylePropIfChanged(modeEl, 'display', !IS_POPOVER && modeText ? 'inline-block' : 'none')
   setStylePropIfChanged(el('followBtn'), 'display', state.pinnedKey ? 'inline-block' : 'none')
   el('prefixChk').checked = Boolean(state.config?.showAgentPrefix)
@@ -2560,17 +2563,24 @@ function render(state, opts = {}) {
 
     renderTurns(s, d)
   } else {
-    setTextIfChanged(pill, '--')
-    setClassIfChanged(pill, 'agent-pill src-default')
-    setTextIfChanged(el('modelName'), '--')
-    setTextIfChanged(el('updatedAt'), '--')
-    setTextIfChanged(
-      el('sessionTitle'),
-      state.followMode === 'workspace-empty'
-        ? I18N.formatEmptyWorkspaceTitle(state.focusedWorkspace?.name, lang)
-        : d.noRecentSession
-    )
-    setTextIfChanged(el('sessionCwd'), '')
+    if (isEmptyChat) {
+      const wsName = state.focusedWorkspace?.name || ''
+      const wsBranch = state.focusedWorkspace?.branch || ''
+      const wsSub = wsName ? (wsBranch ? `${wsName} (${wsBranch})` : wsName) : ''
+      setTextIfChanged(pill, d.newChatPill)
+      setClassIfChanged(pill, 'agent-pill src-default')
+      setTextIfChanged(el('modelName'), '')
+      setTextIfChanged(el('updatedAt'), '')
+      setTextIfChanged(el('sessionTitle'), d.newChatEmptyTitle)
+      setTextIfChanged(el('sessionCwd'), wsSub)
+    } else {
+      setTextIfChanged(pill, '--')
+      setClassIfChanged(pill, 'agent-pill src-default')
+      setTextIfChanged(el('modelName'), '--')
+      setTextIfChanged(el('updatedAt'), '--')
+      setTextIfChanged(el('sessionTitle'), d.noRecentSession)
+      setTextIfChanged(el('sessionCwd'), '')
+    }
     tweener.setNumber('sInput', el('sInput'), 0, () => '0', { immediate: true })
     tweener.setNumber('sCached', el('sCached'), 0, () => '0', { immediate: true })
     tweener.setNumber('sOutput', el('sOutput'), 0, () => '0', { immediate: true })

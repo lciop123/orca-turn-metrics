@@ -569,6 +569,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         const { session: active, followMode } = pickActiveSession(sessions, {
           pinnedKey,
           ...focusScopeOpts,
+          hasFocusedWorkspace: Boolean(focusedWorkspace?.id || focusedWorkspace?.path),
+          activeTabOrcaSessionId: domainMatch.activeTabOrcaSessionId,
+          activeTabNativeIds: domainMatch.activeTabNativeIds,
           focusedHint,
           terminalSessionMap,
           lastEventSessionId

@@ -31,6 +31,10 @@ export interface WorkspaceDomainMatch {
   orcaSessionIds: string[]
   /** Normalized native IDs known to belong to OTHER workspaces (never borrow these via cwd). */
   otherWorkspaceNativeIds: Set<string>
+  /** Currently active open Orca structured chat tab's session ID in this workspace (null if none or on a terminal/file tab). */
+  activeTabOrcaSessionId: string | null
+  /** Normalized native session IDs belonging strictly to the active chat tab (empty array when the active tab is a brand-new empty chat). */
+  activeTabNativeIds: string[]
 }
 
 export function normalizeNativeIdVariants(raw?: string | null): string[] {
@@ -236,10 +240,12 @@ function readProfileTabHints(appRoot: string): {
         const tabGroupsByWs = new Map<string, Array<{ id?: string; activeTabId?: string | null }>>()
         const activeGroupByWs = new Map<string, string>()
         const activeTabIdByWs = new Map<string, string>()
+        const activeTabTypeByWs = new Map<string, string>()
         const unifiedTabsByWs = new Map<
           string,
           Array<{ id?: string; entityId?: string; lastFocusedAt?: number }>
         >()
+        const nonChatActiveWsKeys = new Set<string>()
 
         let loadedPartitionedWorkspaceSession = false
         if (hasPartsTable) {
@@ -269,6 +275,9 @@ function readProfileTabHints(appRoot: string): {
                 } else if (kind === 'activeTabIdByWorktree') {
                   const tid = JSON.parse(row.payload) as unknown
                   if (typeof tid === 'string' && tid.trim()) activeTabIdByWs.set(wsId, tid.trim())
+                } else if (kind === 'activeTabTypeByWorktree') {
+                  const ttype = JSON.parse(row.payload) as unknown
+                  if (typeof ttype === 'string' && ttype.trim()) activeTabTypeByWs.set(wsId, ttype.trim())
                 } else if (kind === 'unifiedTabs') {
                   const tabs = JSON.parse(row.payload) as unknown
                   if (Array.isArray(tabs)) {
@@ -294,6 +303,7 @@ function readProfileTabHints(appRoot: string): {
               tabGroups?: Record<string, Array<{ id?: string; activeTabId?: string | null }>>
               activeGroupIdByWorktree?: Record<string, string | null>
               activeTabIdByWorktree?: Record<string, string | null>
+              activeTabTypeByWorktree?: Record<string, string | null>
               unifiedTabs?: Record<
                 string,
                 Array<{ id?: string; entityId?: string; lastFocusedAt?: number }>
@@ -308,6 +318,9 @@ function readProfileTabHints(appRoot: string): {
             for (const [wsId, tid] of Object.entries(ws.activeTabIdByWorktree || {})) {
               if (typeof tid === 'string' && tid.trim()) activeTabIdByWs.set(wsId, tid.trim())
             }
+            for (const [wsId, ttype] of Object.entries(ws.activeTabTypeByWorktree || {})) {
+              if (typeof ttype === 'string' && ttype.trim()) activeTabTypeByWs.set(wsId, ttype.trim())
+            }
             for (const [wsId, tabs] of Object.entries(ws.unifiedTabs || {})) {
               if (Array.isArray(tabs)) unifiedTabsByWs.set(wsId, tabs)
             }
@@ -317,19 +330,37 @@ function readProfileTabHints(appRoot: string): {
         const allWsIds = new Set<string>([
           ...tabGroupsByWs.keys(),
           ...activeTabIdByWs.keys(),
+          ...activeTabTypeByWs.keys(),
           ...unifiedTabsByWs.keys()
         ])
         for (const wsId of allWsIds) {
           let orcaSid: string | null = null
           const groups = tabGroupsByWs.get(wsId)
-          if (groups?.length) {
-            const activeGroupId = activeGroupByWs.get(wsId)
-            const grp = (activeGroupId ? groups.find((g) => g?.id === activeGroupId) : null) || groups[0]
-            orcaSid = extractOrcaSessionIdFromTabId(grp?.activeTabId)
+          const activeGroupId = activeGroupByWs.get(wsId)
+          const grp = groups?.length
+            ? (activeGroupId ? groups.find((g) => g?.id === activeGroupId) : null) || groups[0]
+            : null
+          const explicitTabId =
+            (typeof grp?.activeTabId === 'string' && grp.activeTabId.trim()) ||
+            activeTabIdByWs.get(wsId) ||
+            ''
+          const tabType = (activeTabTypeByWs.get(wsId) || '').toLowerCase()
+
+          if (explicitTabId) {
+            orcaSid = extractOrcaSessionIdFromTabId(explicitTabId)
+            // If the active tab is explicitly a non-chat tab (e.g. terminal/file), do NOT treat a chat tab as active.
+            if (!orcaSid) {
+              for (const k of workspaceLookupKeys(wsId)) nonChatActiveWsKeys.add(k)
+              for (const a of aliasKeysByCanonical.get(wsId.toLowerCase()) || []) {
+                for (const k of workspaceLookupKeys(a)) nonChatActiveWsKeys.add(k)
+              }
+              continue
+            }
+          } else if (tabType && tabType !== 'agent-session') {
+            for (const k of workspaceLookupKeys(wsId)) nonChatActiveWsKeys.add(k)
+            continue
           }
-          if (!orcaSid) {
-            orcaSid = extractOrcaSessionIdFromTabId(activeTabIdByWs.get(wsId))
-          }
+
           if (!orcaSid) {
             const utabs = unifiedTabsByWs.get(wsId)
             if (utabs?.length) {
@@ -374,6 +405,7 @@ function readProfileTabHints(appRoot: string): {
                 const wsId = folderWsId.toLowerCase().startsWith('folder:')
                   ? folderWsId
                   : `folder:${folderWsId}`
+                if (workspaceLookupKeys(wsId).some((k) => nonChatActiveWsKeys.has(k))) continue
                 recordActiveSession(wsId, chatSid, false)
               }
             }
@@ -570,7 +602,9 @@ export function resolveWorkspaceDomainMatch(
       hasWorkspaceRecord: false,
       nativeIds,
       orcaSessionIds,
-      otherWorkspaceNativeIds
+      otherWorkspaceNativeIds,
+      activeTabOrcaSessionId: null,
+      activeTabNativeIds: []
     }
   }
 
@@ -590,10 +624,36 @@ export function resolveWorkspaceDomainMatch(
     }
   }
 
-  const activeOrcaId = lookupKeys
-    .map((k) => index.activeOrcaSessionByWorkspaceKey.get(k))
-    .find(Boolean)
-  sortWorkspaceRecords(matchedRecords, activeOrcaId, index.openTabSessionIds)
+  const rawActiveOrcaId =
+    lookupKeys.map((k) => index.activeOrcaSessionByWorkspaceKey.get(k)).find(Boolean) || null
+  sortWorkspaceRecords(matchedRecords, rawActiveOrcaId || undefined, index.openTabSessionIds)
+
+  const openTabs = index.openTabSessionIds
+  const hasOpenTabInWs =
+    Boolean(openTabs?.size) &&
+    matchedRecords.some((r) => openTabs!.has(r.orcaSessionId.toLowerCase()))
+  const activeTabOrcaSessionId =
+    rawActiveOrcaId && (!hasOpenTabInWs || openTabs!.has(rawActiveOrcaId))
+      ? rawActiveOrcaId
+      : null
+
+  const activeTabNativeIds: string[] = []
+  if (activeTabOrcaSessionId) {
+    const activeRec = matchedRecords.find(
+      (r) => r.orcaSessionId.toLowerCase() === activeTabOrcaSessionId
+    )
+    if (activeRec) {
+      const seenActive = new Set<string>()
+      for (const nid of activeRec.nativeIds) {
+        for (const variant of normalizeNativeIdVariants(nid)) {
+          if (!seenActive.has(variant)) {
+            seenActive.add(variant)
+            activeTabNativeIds.push(variant)
+          }
+        }
+      }
+    }
+  }
 
   const ownNativeSet = new Set<string>()
   for (const r of matchedRecords) {
@@ -615,9 +675,11 @@ export function resolveWorkspaceDomainMatch(
   }
 
   return {
-    hasWorkspaceRecord: matchedRecords.length > 0 || Boolean(activeOrcaId),
+    hasWorkspaceRecord: matchedRecords.length > 0 || Boolean(activeTabOrcaSessionId),
     nativeIds,
     orcaSessionIds,
-    otherWorkspaceNativeIds
+    otherWorkspaceNativeIds,
+    activeTabOrcaSessionId,
+    activeTabNativeIds
   }
 }

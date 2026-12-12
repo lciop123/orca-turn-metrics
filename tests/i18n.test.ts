@@ -142,6 +142,13 @@ test('status bar and tooltip format cleanly in English and Chinese with zero CJK
   assert.equal(enTipPopover, 'No turns yet (my-ws) · Click to toggle popover')
   assert.doesNotMatch(enTipPopover, CJK_RE)
 
+  const enTipEmptyChat = buildStatusBarTooltip(null, 'session', 'empty-chat', 'sidebar', 'osprey', 'en')
+  assert.equal(enTipEmptyChat, 'New chat (osprey) — send a message to start tracking · Click to toggle panel')
+  assert.doesNotMatch(enTipEmptyChat, CJK_RE)
+
+  const zhTipEmptyChat = buildStatusBarTooltip(null, 'session', 'empty-chat', 'sidebar', 'osprey', 'zh')
+  assert.match(zhTipEmptyChat, /新建对话（osprey），发送首条消息后开始统计/)
+
   const enTipNone = buildStatusBarTooltip(null, 'session', 'global-fallback', 'sidebar', undefined, 'en')
   assert.equal(enTipNone, 'No recent session detected · Click to toggle panel')
   assert.doesNotMatch(enTipNone, CJK_RE)
