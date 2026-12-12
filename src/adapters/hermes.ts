@@ -289,7 +289,8 @@ export function scanHermesDb(
     }))
   }
 
-  const dbMtimeMs = Math.round(mainSt.mtimeMs)
+  const walSt = statSafe(`${dbPath}-wal`)
+  const dbMtimeMs = Math.round(Math.max(mainSt.mtimeMs, walSt?.mtimeMs || 0))
   let db: any
   try {
     const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o: object) => any }

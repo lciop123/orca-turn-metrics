@@ -12,12 +12,14 @@ export interface OrcaDomainSessionRecord {
   adoptedNativeId: string | null
   nativeIds: string[]
   lastActivityAt: number
+  isOpenTab?: boolean
 }
 
 export interface OrcaDomainIndex {
   recordsByWorkspaceKey: Map<string, OrcaDomainSessionRecord[]>
   activeOrcaSessionByWorkspaceKey: Map<string, string>
   workspaceKeyByNativeId: Map<string, string>
+  openTabSessionIds?: Set<string>
 }
 
 export interface WorkspaceDomainMatch {
@@ -58,14 +60,17 @@ export function workspaceLookupKeys(workspaceId?: string | null): string[] {
   const low = trimmed.toLowerCase()
   keys.add(low)
 
+  const stripped = low.startsWith('id:') ? low.slice(3) : low
+  if (stripped && stripped !== low) keys.add(stripped)
+
   // Match `...::workspace:<uuid>` <-> `wt2:local:<uuid>`
-  const wsTail = low.match(/::workspace:([0-9a-f-]{8,})$/i)
+  const wsTail = stripped.match(/::workspace:([0-9a-f-]{8,})$/i)
   if (wsTail?.[1]) keys.add(`wsuuid:${wsTail[1]}`)
 
-  const wt2 = low.match(/^wt2:[^:]+:([0-9a-f-]{8,})$/i)
+  const wt2 = stripped.match(/^wt2:[^:]+:([0-9a-f-]{8,})$/i)
   if (wt2?.[1]) keys.add(`wsuuid:${wt2[1]}`)
 
-  const folder = low.match(/^folder:([0-9a-f-]{8,})$/i)
+  const folder = stripped.match(/^folder:([0-9a-f-]{8,})$/i)
   if (folder?.[1]) keys.add(`folder:${folder[1]}`)
 
   return [...keys]
@@ -78,6 +83,63 @@ function dbSig(dbPath: string): string {
   return `${mainSt.size}:${Math.round(mainSt.mtimeMs)}:${walSt?.size || 0}:${Math.round(walSt?.mtimeMs || 0)}`
 }
 
+function discoverProfileStateDbPaths(appRoot: string): string[] {
+  const out: string[] = []
+  const seen = new Set<string>()
+  const add = (p: string) => {
+    const key = p.replace(/\\/g, '/').toLowerCase()
+    if (seen.has(key)) return
+    if (fs.existsSync(p)) {
+      seen.add(key)
+      out.push(p)
+    }
+  }
+  add(path.join(appRoot, 'profiles', 'local-default', 'profile-state.db'))
+  const profilesDir = path.join(appRoot, 'profiles')
+  if (fs.existsSync(profilesDir)) {
+    try {
+      for (const ent of fs.readdirSync(profilesDir, { withFileTypes: true })) {
+        if (!ent.isDirectory()) continue
+        add(path.join(profilesDir, ent.name, 'profile-state.db'))
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return out
+}
+
+function extractOrcaSessionIdFromTabId(tabId: unknown): string | null {
+  if (typeof tabId !== 'string') return null
+  const m = tabId.trim().match(/^structured-agent-session-([0-9a-f-]{8,})$/i)
+  return m?.[1] ? m[1].toLowerCase() : null
+}
+
+function sortWorkspaceRecords(
+  records: OrcaDomainSessionRecord[],
+  activeOrcaId: string | undefined,
+  openTabSessionIds?: Set<string>
+): void {
+  const hasOpenTab =
+    Boolean(openTabSessionIds?.size) &&
+    records.some((r) => openTabSessionIds!.has(r.orcaSessionId.toLowerCase()))
+  records.sort((a, b) => {
+    const aOpen = hasOpenTab ? (openTabSessionIds!.has(a.orcaSessionId.toLowerCase()) ? 1 : 0) : 0
+    const bOpen = hasOpenTab ? (openTabSessionIds!.has(b.orcaSessionId.toLowerCase()) ? 1 : 0) : 0
+    const aAct =
+      activeOrcaId && a.orcaSessionId.toLowerCase() === activeOrcaId && (!hasOpenTab || aOpen === 1)
+        ? 1
+        : 0
+    const bAct =
+      activeOrcaId && b.orcaSessionId.toLowerCase() === activeOrcaId && (!hasOpenTab || bOpen === 1)
+        ? 1
+        : 0
+    if (aAct !== bAct) return bAct - aAct
+    if (aOpen !== bOpen) return bOpen - aOpen
+    return b.lastActivityAt - a.lastActivityAt
+  })
+}
+
 let cachedIndex: { sig: string; index: OrcaDomainIndex } | null = null
 
 function readProfileTabHints(appRoot: string): {
@@ -87,68 +149,242 @@ function readProfileTabHints(appRoot: string): {
   const aliasKeysByCanonical = new Map<string, string[]>()
   const activeOrcaSessionByWsKey = new Map<string, string>()
 
-  const psPath = path.join(appRoot, 'profiles', 'local-default', 'profile-state.db')
-  if (!fs.existsSync(psPath)) return { aliasKeysByCanonical, activeOrcaSessionByWsKey }
+  const psPaths = discoverProfileStateDbPaths(appRoot)
+  if (!psPaths.length) return { aliasKeysByCanonical, activeOrcaSessionByWsKey }
 
-  try {
-    const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o: object) => any }
-    const db = new DatabaseSync(psPath, { open: true, readOnly: true })
-    try {
-      const aliasRow = db
-        .prepare("SELECT payload FROM profile_state_documents WHERE domain = 'worktreeIdentityAliases'")
-        .get() as { payload?: string } | undefined
-      if (aliasRow?.payload) {
-        const parsed = JSON.parse(aliasRow.payload) as Record<string, unknown>
-        for (const [rawKey, rawAliases] of Object.entries(parsed)) {
-          const canonical = rawKey.replace(/^[^|]+\|/, '')
-          const list: string[] = []
-          if (Array.isArray(rawAliases)) {
-            for (const a of rawAliases) {
-              if (typeof a === 'string' && a.trim()) list.push(a.trim())
-            }
-          }
-          if (canonical && list.length) {
-            aliasKeysByCanonical.set(canonical.toLowerCase(), list)
-          }
-        }
+  const recordActiveSession = (wsId: string, orcaSid: string, overwrite = true) => {
+    const sid = orcaSid.trim().toLowerCase()
+    if (!sid) return
+    const keys = new Set<string>(workspaceLookupKeys(wsId))
+    const aliases = aliasKeysByCanonical.get(wsId.toLowerCase()) || []
+    for (const a of aliases) {
+      for (const k of workspaceLookupKeys(a)) keys.add(k)
+    }
+    for (const k of keys) {
+      if (overwrite || !activeOrcaSessionByWsKey.has(k)) {
+        activeOrcaSessionByWsKey.set(k, sid)
       }
+    }
+  }
 
-      const wsRow = db
-        .prepare("SELECT payload FROM profile_state_documents WHERE domain = 'workspaceSession'")
-        .get() as { payload?: string } | undefined
-      if (wsRow?.payload) {
-        const ws = JSON.parse(wsRow.payload) as {
-          tabGroups?: Record<string, Array<{ activeTabId?: string | null }>>
-          activeGroupIdByWorktree?: Record<string, string | null>
-        }
-        const tabGroups = ws.tabGroups || {}
-        const activeGroups = ws.activeGroupIdByWorktree || {}
-        for (const [wsId, groups] of Object.entries(tabGroups)) {
-          if (!Array.isArray(groups) || !groups.length) continue
-          const activeGroupId = activeGroups[wsId]
-          const grp =
-            (activeGroupId ? groups.find((g: any) => g?.id === activeGroupId) : null) || groups[0]
-          const activeTabId = typeof grp?.activeTabId === 'string' ? grp.activeTabId : ''
-          const m = activeTabId.match(/^structured-agent-session-([0-9a-f-]{8,})$/i)
-          if (m?.[1]) {
-            const orcaSid = m[1].toLowerCase()
-            for (const k of workspaceLookupKeys(wsId)) {
-              activeOrcaSessionByWsKey.set(k, orcaSid)
-            }
-            const aliases = aliasKeysByCanonical.get(wsId.toLowerCase()) || []
-            for (const a of aliases) {
-              for (const k of workspaceLookupKeys(a)) {
-                activeOrcaSessionByWsKey.set(k, orcaSid)
+  for (const psPath of psPaths) {
+    try {
+      const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o: object) => any }
+      const db = new DatabaseSync(psPath, { open: true, readOnly: true })
+      try {
+        const tableRows = db
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .all() as Array<{ name: string }>
+        const tables = new Set(tableRows.map((t) => t.name))
+        const hasPartsTable = tables.has('profile_state_document_parts')
+        const hasDocsTable = tables.has('profile_state_documents')
+
+        // 1. Worktree identity aliases: prefer live partitioned rows over frozen legacy document snapshot.
+        let loadedPartitionedAliases = false
+        if (hasPartsTable) {
+          const partRows = db
+            .prepare(
+              "SELECT part_key, payload FROM profile_state_document_parts WHERE domain = 'worktreeIdentityAliases'"
+            )
+            .all() as Array<{ part_key?: string; payload?: string }>
+          if (partRows.length > 0) {
+            loadedPartitionedAliases = true
+            for (const row of partRows) {
+              if (!row.part_key || !row.payload) continue
+              try {
+                const keyParts = JSON.parse(row.part_key) as unknown
+                const rawKey = Array.isArray(keyParts) && typeof keyParts[0] === 'string' ? keyParts[0] : ''
+                const canonical = rawKey.replace(/^[^|]+\|/, '').trim()
+                const rawAliases = JSON.parse(row.payload) as unknown
+                const list: string[] = []
+                if (Array.isArray(rawAliases)) {
+                  for (const a of rawAliases) {
+                    if (typeof a === 'string' && a.trim()) list.push(a.trim())
+                  }
+                }
+                if (canonical && list.length) {
+                  aliasKeysByCanonical.set(canonical.toLowerCase(), list)
+                }
+              } catch {
+                /* skip malformed part */
               }
             }
           }
         }
+        if (!loadedPartitionedAliases && hasDocsTable) {
+          const aliasRow = db
+            .prepare("SELECT payload FROM profile_state_documents WHERE domain = 'worktreeIdentityAliases'")
+            .get() as { payload?: string } | undefined
+          if (aliasRow?.payload) {
+            const parsed = JSON.parse(aliasRow.payload) as Record<string, unknown>
+            for (const [rawKey, rawAliases] of Object.entries(parsed)) {
+              const canonical = rawKey.replace(/^[^|]+\|/, '').trim()
+              const list: string[] = []
+              if (Array.isArray(rawAliases)) {
+                for (const a of rawAliases) {
+                  if (typeof a === 'string' && a.trim()) list.push(a.trim())
+                }
+              }
+              if (canonical && list.length) {
+                aliasKeysByCanonical.set(canonical.toLowerCase(), list)
+              }
+            }
+          }
+        }
+
+        // 2. Active tab per workspace: prefer live partitioned `workspaceSession` rows over legacy snapshot.
+        const tabGroupsByWs = new Map<string, Array<{ id?: string; activeTabId?: string | null }>>()
+        const activeGroupByWs = new Map<string, string>()
+        const activeTabIdByWs = new Map<string, string>()
+        const unifiedTabsByWs = new Map<
+          string,
+          Array<{ id?: string; entityId?: string; lastFocusedAt?: number }>
+        >()
+
+        let loadedPartitionedWorkspaceSession = false
+        if (hasPartsTable) {
+          const wsParts = db
+            .prepare(
+              "SELECT part_key, payload FROM profile_state_document_parts WHERE domain = 'workspaceSession'"
+            )
+            .all() as Array<{ part_key?: string; payload?: string }>
+          if (wsParts.length > 0) {
+            loadedPartitionedWorkspaceSession = true
+            for (const row of wsParts) {
+              if (!row.part_key || !row.payload) continue
+              try {
+                const keyParts = JSON.parse(row.part_key) as unknown
+                if (!Array.isArray(keyParts) || keyParts.length < 2) continue
+                const kind = keyParts[0]
+                const wsId = typeof keyParts[1] === 'string' ? keyParts[1].trim() : ''
+                if (!wsId) continue
+                if (kind === 'tabGroups') {
+                  const groups = JSON.parse(row.payload) as unknown
+                  if (Array.isArray(groups)) {
+                    tabGroupsByWs.set(wsId, groups as Array<{ id?: string; activeTabId?: string | null }>)
+                  }
+                } else if (kind === 'activeGroupIdByWorktree') {
+                  const gid = JSON.parse(row.payload) as unknown
+                  if (typeof gid === 'string' && gid.trim()) activeGroupByWs.set(wsId, gid.trim())
+                } else if (kind === 'activeTabIdByWorktree') {
+                  const tid = JSON.parse(row.payload) as unknown
+                  if (typeof tid === 'string' && tid.trim()) activeTabIdByWs.set(wsId, tid.trim())
+                } else if (kind === 'unifiedTabs') {
+                  const tabs = JSON.parse(row.payload) as unknown
+                  if (Array.isArray(tabs)) {
+                    unifiedTabsByWs.set(
+                      wsId,
+                      tabs as Array<{ id?: string; entityId?: string; lastFocusedAt?: number }>
+                    )
+                  }
+                }
+              } catch {
+                /* skip malformed part */
+              }
+            }
+          }
+        }
+
+        if (!loadedPartitionedWorkspaceSession && hasDocsTable) {
+          const wsRow = db
+            .prepare("SELECT payload FROM profile_state_documents WHERE domain = 'workspaceSession'")
+            .get() as { payload?: string } | undefined
+          if (wsRow?.payload) {
+            const ws = JSON.parse(wsRow.payload) as {
+              tabGroups?: Record<string, Array<{ id?: string; activeTabId?: string | null }>>
+              activeGroupIdByWorktree?: Record<string, string | null>
+              activeTabIdByWorktree?: Record<string, string | null>
+              unifiedTabs?: Record<
+                string,
+                Array<{ id?: string; entityId?: string; lastFocusedAt?: number }>
+              >
+            }
+            for (const [wsId, groups] of Object.entries(ws.tabGroups || {})) {
+              if (Array.isArray(groups)) tabGroupsByWs.set(wsId, groups)
+            }
+            for (const [wsId, gid] of Object.entries(ws.activeGroupIdByWorktree || {})) {
+              if (typeof gid === 'string' && gid.trim()) activeGroupByWs.set(wsId, gid.trim())
+            }
+            for (const [wsId, tid] of Object.entries(ws.activeTabIdByWorktree || {})) {
+              if (typeof tid === 'string' && tid.trim()) activeTabIdByWs.set(wsId, tid.trim())
+            }
+            for (const [wsId, tabs] of Object.entries(ws.unifiedTabs || {})) {
+              if (Array.isArray(tabs)) unifiedTabsByWs.set(wsId, tabs)
+            }
+          }
+        }
+
+        const allWsIds = new Set<string>([
+          ...tabGroupsByWs.keys(),
+          ...activeTabIdByWs.keys(),
+          ...unifiedTabsByWs.keys()
+        ])
+        for (const wsId of allWsIds) {
+          let orcaSid: string | null = null
+          const groups = tabGroupsByWs.get(wsId)
+          if (groups?.length) {
+            const activeGroupId = activeGroupByWs.get(wsId)
+            const grp = (activeGroupId ? groups.find((g) => g?.id === activeGroupId) : null) || groups[0]
+            orcaSid = extractOrcaSessionIdFromTabId(grp?.activeTabId)
+          }
+          if (!orcaSid) {
+            orcaSid = extractOrcaSessionIdFromTabId(activeTabIdByWs.get(wsId))
+          }
+          if (!orcaSid) {
+            const utabs = unifiedTabsByWs.get(wsId)
+            if (utabs?.length) {
+              const sortedTabs = [...utabs].sort(
+                (a, b) => Number(b?.lastFocusedAt || 0) - Number(a?.lastFocusedAt || 0)
+              )
+              for (const tab of sortedTabs) {
+                const sid =
+                  extractOrcaSessionIdFromTabId(tab?.id) ||
+                  (typeof tab?.id === 'string' &&
+                  tab.id.startsWith('structured-agent-session-') &&
+                  typeof tab.entityId === 'string' &&
+                  tab.entityId.trim()
+                    ? tab.entityId.trim().toLowerCase()
+                    : null)
+                if (sid) {
+                  orcaSid = sid
+                  break
+                }
+              }
+            }
+          }
+          if (orcaSid) recordActiveSession(wsId, orcaSid, true)
+        }
+
+        // 3. Bots primary chat fallback (for bot folder workspaces without an explicit active tab group).
+        if (hasDocsTable) {
+          const botsRow = db
+            .prepare("SELECT payload FROM profile_state_documents WHERE domain = 'bots'")
+            .get() as { payload?: string } | undefined
+          if (botsRow?.payload) {
+            const bots = JSON.parse(botsRow.payload) as unknown
+            if (Array.isArray(bots)) {
+              for (const b of bots) {
+                if (!b || typeof b !== 'object') continue
+                const rec = b as Record<string, unknown>
+                const folderWsId =
+                  typeof rec.folderWorkspaceId === 'string' ? rec.folderWorkspaceId.trim() : ''
+                const chatSid =
+                  typeof rec.chatSessionId === 'string' ? rec.chatSessionId.trim() : ''
+                if (!folderWsId || !chatSid) continue
+                const wsId = folderWsId.toLowerCase().startsWith('folder:')
+                  ? folderWsId
+                  : `folder:${folderWsId}`
+                recordActiveSession(wsId, chatSid, false)
+              }
+            }
+          }
+        }
+      } finally {
+        db.close()
       }
-    } finally {
-      db.close()
+    } catch {
+      /* best-effort profile-state read */
     }
-  } catch {
-    /* best-effort profile-state read */
   }
 
   return { aliasKeysByCanonical, activeOrcaSessionByWsKey }
@@ -158,8 +394,15 @@ export function loadOrcaDomainIndex(homeDir = defaultHomeDir()): OrcaDomainIndex
   const roots = orcaAppDataRoots(homeDir)
   const sigParts: string[] = []
   for (const r of roots) {
-    sigParts.push(dbSig(path.join(r, 'agent-session-domain.db')))
-    sigParts.push(dbSig(path.join(r, 'profiles', 'local-default', 'profile-state.db')))
+    const domPath = path.join(r, 'agent-session-domain.db')
+    sigParts.push(`${domPath}:${dbSig(domPath)}`)
+    const psPaths = discoverProfileStateDbPaths(r)
+    if (psPaths.length) {
+      for (const ps of psPaths) sigParts.push(`${ps}:${dbSig(ps)}`)
+    } else {
+      const defPs = path.join(r, 'profiles', 'local-default', 'profile-state.db')
+      sigParts.push(`${defPs}:${dbSig(defPs)}`)
+    }
   }
   const sig = sigParts.join('|')
   if (cachedIndex && cachedIndex.sig === sig) return cachedIndex.index
@@ -167,6 +410,7 @@ export function loadOrcaDomainIndex(homeDir = defaultHomeDir()): OrcaDomainIndex
   const recordsByWorkspaceKey = new Map<string, OrcaDomainSessionRecord[]>()
   const activeOrcaSessionByWorkspaceKey = new Map<string, string>()
   const workspaceKeyByNativeId = new Map<string, string>()
+  const openTabSessionIds = new Set<string>()
 
   const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o: object) => any }
 
@@ -182,6 +426,22 @@ export function loadOrcaDomainIndex(homeDir = defaultHomeDir()): OrcaDomainIndex
     try {
       const db = new DatabaseSync(domPath, { open: true, readOnly: true })
       try {
+        const hasOpenTabsTable = Boolean(
+          db
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'agent_session_tabs'")
+            .get()
+        )
+        if (hasOpenTabsTable) {
+          const openRows = db
+            .prepare('SELECT session_id FROM agent_session_tabs')
+            .all() as Array<{ session_id?: string | null }>
+          for (const orow of openRows) {
+            if (typeof orow.session_id === 'string' && orow.session_id.trim()) {
+              openTabSessionIds.add(orow.session_id.trim().toLowerCase())
+            }
+          }
+        }
+
         const rows = db
           .prepare(
             `SELECT
@@ -250,7 +510,8 @@ export function loadOrcaDomainIndex(homeDir = defaultHomeDir()): OrcaDomainIndex
             provider,
             adoptedNativeId: row.adopted_native_id,
             nativeIds: orderedNativeIds,
-            lastActivityAt
+            lastActivityAt,
+            isOpenTab: openTabSessionIds.size > 0 ? openTabSessionIds.has(row.session_id.toLowerCase()) : undefined
           }
 
           const allKeys = new Set<string>(workspaceLookupKeys(wsId))
@@ -280,21 +541,17 @@ export function loadOrcaDomainIndex(homeDir = defaultHomeDir()): OrcaDomainIndex
     }
   }
 
-  // Sort records in each workspace by activeTab preference then lastActivityAt DESC
+  // Sort records in each workspace by active open tab, open tab, then lastActivityAt DESC
   for (const [k, list] of recordsByWorkspaceKey) {
     const activeOrcaId = activeOrcaSessionByWorkspaceKey.get(k)
-    list.sort((a, b) => {
-      const aAct = activeOrcaId && a.orcaSessionId.toLowerCase() === activeOrcaId ? 1 : 0
-      const bAct = activeOrcaId && b.orcaSessionId.toLowerCase() === activeOrcaId ? 1 : 0
-      if (aAct !== bAct) return bAct - aAct
-      return b.lastActivityAt - a.lastActivityAt
-    })
+    sortWorkspaceRecords(list, activeOrcaId, openTabSessionIds)
   }
 
   const index: OrcaDomainIndex = {
     recordsByWorkspaceKey,
     activeOrcaSessionByWorkspaceKey,
-    workspaceKeyByNativeId
+    workspaceKeyByNativeId,
+    openTabSessionIds
   }
   cachedIndex = { sig, index }
   return index
@@ -336,12 +593,7 @@ export function resolveWorkspaceDomainMatch(
   const activeOrcaId = lookupKeys
     .map((k) => index.activeOrcaSessionByWorkspaceKey.get(k))
     .find(Boolean)
-  matchedRecords.sort((a, b) => {
-    const aAct = activeOrcaId && a.orcaSessionId.toLowerCase() === activeOrcaId ? 1 : 0
-    const bAct = activeOrcaId && b.orcaSessionId.toLowerCase() === activeOrcaId ? 1 : 0
-    if (aAct !== bAct) return bAct - aAct
-    return b.lastActivityAt - a.lastActivityAt
-  })
+  sortWorkspaceRecords(matchedRecords, activeOrcaId, index.openTabSessionIds)
 
   const ownNativeSet = new Set<string>()
   for (const r of matchedRecords) {

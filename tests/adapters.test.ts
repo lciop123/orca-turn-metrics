@@ -4,8 +4,10 @@ import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { parseAntigravityFile, scanAntigravitySessions } from '../src/adapters/antigravity.ts'
 import { parseClaudeFile } from '../src/adapters/claude.ts'
 import { parseCodexFile } from '../src/adapters/codex.ts'
+import { orcaAppDataRoots } from '../src/adapters/common.ts'
 import { parseGeminiFile } from '../src/adapters/gemini.ts'
 import {
   discoverHermesSources,
@@ -14,8 +16,10 @@ import {
   scanHermesSessions
 } from '../src/adapters/hermes.ts'
 import { collectAllSessions } from '../src/adapters/index.ts'
+import { scanOpenCodeSessions } from '../src/adapters/opencode.ts'
 import { parsePiFile } from '../src/adapters/pi.ts'
 import {
+  loadOrcaDomainIndex,
   normalizeNativeIdVariants,
   resolveWorkspaceDomainMatch,
   workspaceLookupKeys,
@@ -786,4 +790,471 @@ test('resolveWorkspaceDomainMatch resolves workspace aliases and pi paths cleanl
   assert.equal(mBAlias.hasWorkspaceRecord, true)
   assert.ok(mBAlias.nativeIds.includes('2026-12-01_pi-session-1'))
   assert.ok(mBAlias.otherWorkspaceNativeIds.has('native-a-12345678'))
+})
+
+test('live partitioned profile_state_document_parts overrides stale legacy workspaceSession for bot folder', () => {
+  const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o?: object) => any }
+  withTempDir((home) => {
+    const orcaRoot = orcaAppDataRoots(home)[0]
+    const profileDir = path.join(orcaRoot, 'profiles', 'local-default')
+    fs.mkdirSync(profileDir, { recursive: true })
+
+    const wsId = 'folder:d7eef2db-bfc6-41b9-a4c0-5da327a840d7'
+    const repoWsCanonical = 'repo-1::C:/Users/Test/orca/workspaces/proj/quahog'
+    const repoWsAlias = 'wt2:local:634ebb8a-7aae-4fcf-95e5-3c92c0bad87d'
+    const oldOpenCodeOrcaId = 'b4713f15-35ca-4c9d-a3fb-727b25bcba6b'
+    const oldOpenCodeNativeId = 'ses_ded96b4fcffeCMU6Z9o2WDaZ0b'
+    const freshAgyOrcaId = 'd3e42538-a338-499a-896c-2a7d2bef305b'
+    const freshAgyNativeId = '67984802-8d4d-402b-ac81-ff41ac50b06e'
+    const quahogOrcaId = '34313efa-be3a-4aab-b81f-47abe9c1773f'
+    const quahogNativeId = '5728fb25-2f06-43ba-85b5-dfa4a0ae8cca'
+
+    const nowMs = Date.now()
+    const twoDaysAgo = nowMs - 2 * 86_400_000
+    const oneMinAgo = nowMs - 60_000
+
+    // 1. Seed agent-session-domain.db with 2-day-old OpenCode session + 1-min-old Antigravity session
+    const domDb = new DatabaseSync(path.join(orcaRoot, 'agent-session-domain.db'))
+    domDb.exec(`
+      CREATE TABLE agent_session_records (
+        session_id TEXT PRIMARY KEY,
+        adopted_native_id TEXT,
+        record_json TEXT NOT NULL
+      );
+      CREATE TABLE journal_chat_state (
+        session_id TEXT PRIMARY KEY,
+        workspace_id TEXT,
+        last_activity_at INTEGER
+      );
+      CREATE TABLE agent_session_tabs (
+        tab_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        position INTEGER NOT NULL
+      );
+    `)
+    const insRec = domDb.prepare(
+      'INSERT INTO agent_session_records (session_id, adopted_native_id, record_json) VALUES (?, ?, ?)'
+    )
+    const insJournal = domDb.prepare(
+      'INSERT INTO journal_chat_state (session_id, workspace_id, last_activity_at) VALUES (?, ?, ?)'
+    )
+    insRec.run(
+      oldOpenCodeOrcaId,
+      oldOpenCodeNativeId,
+      JSON.stringify({
+        provider: 'opencode',
+        updatedAt: twoDaysAgo,
+        location: { workspaceId: wsId }
+      })
+    )
+    insJournal.run(oldOpenCodeOrcaId, wsId, twoDaysAgo)
+    insRec.run(
+      freshAgyOrcaId,
+      freshAgyNativeId,
+      JSON.stringify({
+        provider: 'antigravity',
+        updatedAt: oneMinAgo,
+        location: { workspaceId: wsId }
+      })
+    )
+    insJournal.run(freshAgyOrcaId, wsId, oneMinAgo)
+    insRec.run(
+      quahogOrcaId,
+      quahogNativeId,
+      JSON.stringify({
+        provider: 'antigravity',
+        updatedAt: oneMinAgo,
+        location: { workspaceId: repoWsCanonical }
+      })
+    )
+    insJournal.run(quahogOrcaId, repoWsCanonical, oneMinAgo)
+    // Only the new Antigravity session tab is currently open (old OpenCode tab was closed)
+    domDb
+      .prepare('INSERT INTO agent_session_tabs (tab_id, session_id, position) VALUES (?, ?, ?)')
+      .run(`structured-agent-session-${freshAgyOrcaId}`, freshAgyOrcaId, 1)
+    domDb.close()
+
+    // 2. Seed profile-state.db with STALE legacy profile_state_documents AND LIVE profile_state_document_parts
+    const psDb = new DatabaseSync(path.join(profileDir, 'profile-state.db'))
+    psDb.exec(`
+      CREATE TABLE profile_state_documents (
+        domain TEXT PRIMARY KEY,
+        payload TEXT NOT NULL
+      );
+      CREATE TABLE profile_state_document_parts (
+        domain TEXT NOT NULL,
+        part_key TEXT NOT NULL,
+        ordinal INTEGER NOT NULL DEFAULT 0,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (domain, part_key)
+      );
+    `)
+    // Stale legacy document points to 2-day-old OpenCode session!
+    psDb.prepare('INSERT INTO profile_state_documents (domain, payload) VALUES (?, ?)').run(
+      'workspaceSession',
+      JSON.stringify({
+        tabGroups: {
+          [wsId]: [
+            {
+              id: `headless-terminals:${wsId}`,
+              activeTabId: `structured-agent-session-${oldOpenCodeOrcaId}`
+            }
+          ]
+        },
+        activeGroupIdByWorktree: { [wsId]: `headless-terminals:${wsId}` }
+      })
+    )
+    // Live partitioned parts point to fresh Antigravity session + new worktree alias!
+    const insPart = psDb.prepare(
+      'INSERT INTO profile_state_document_parts (domain, part_key, ordinal, payload) VALUES (?, ?, 0, ?)'
+    )
+    insPart.run(
+      'workspaceSession',
+      JSON.stringify(['tabGroups', wsId]),
+      JSON.stringify([
+        {
+          id: `headless-terminals:${wsId}`,
+          activeTabId: `structured-agent-session-${freshAgyOrcaId}`
+        }
+      ])
+    )
+    insPart.run(
+      'workspaceSession',
+      JSON.stringify(['activeGroupIdByWorktree', wsId]),
+      JSON.stringify(`headless-terminals:${wsId}`)
+    )
+    insPart.run(
+      'worktreeIdentityAliases',
+      JSON.stringify([`local|${repoWsCanonical}`]),
+      JSON.stringify([repoWsAlias])
+    )
+    psDb.close()
+
+    // 3. Create brand-new text-only Antigravity transcript (listing chat-scratch BEFORE real bot cwd)
+    const agyLogsDir = path.join(
+      orcaRoot,
+      'agy-sessions',
+      'd68497dcaf21d3c8f5a9dd50d40501d8',
+      'brain',
+      freshAgyNativeId,
+      '.system_generated',
+      'logs'
+    )
+    fs.mkdirSync(agyLogsDir, { recursive: true })
+    const agyTranscript = path.join(agyLogsDir, 'transcript_full.jsonl')
+    fs.writeFileSync(
+      agyTranscript,
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          created_at: new Date(oneMinAgo - 15_000).toISOString(),
+          content:
+            'Active Workspaces:\n- C:/Users/Test/AppData/Roaming/orca/chat-scratch/d68497dc\n- C:/Users/Test/.orca/bots/on-call-handoff\nCommand Working Directory: C:/Users/Test/.orca/bots/on-call-handoff\n<USER_REQUEST>\n你好\n</USER_REQUEST>'
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-medium',
+          input_tokens: 32456,
+          output_tokens: 944,
+          cache_read_tokens: 0,
+          created_at: new Date(oneMinAgo).toISOString()
+        })
+      ].join('\n'),
+      'utf8'
+    )
+
+    // 4. Create older 2-day-old OpenCode DB session in the same bot folder
+    const ocDbPath = path.join(home, 'opencode.db')
+    const ocDb = new DatabaseSync(ocDbPath)
+    ocDb.exec(`
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY,
+        directory TEXT,
+        title TEXT,
+        model TEXT,
+        time_updated INTEGER,
+        time_busy INTEGER,
+        time_idle INTEGER
+      );
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        type TEXT,
+        time_created INTEGER,
+        time_updated INTEGER,
+        data TEXT
+      );
+    `)
+    ocDb
+      .prepare(
+        'INSERT INTO session (id, directory, title, model, time_updated, time_busy, time_idle) VALUES (?, ?, ?, ?, ?, NULL, ?)'
+      )
+      .run(
+        oldOpenCodeNativeId,
+        'C:/Users/Test/.orca/bots/on-call-handoff',
+        'On-call handoff setup',
+        'glm-5.3',
+        twoDaysAgo,
+        twoDaysAgo
+      )
+    ocDb
+      .prepare('INSERT INTO message (id, session_id, type, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)')
+      .run('m1', oldOpenCodeNativeId, 'user', twoDaysAgo - 5000, twoDaysAgo - 5000, JSON.stringify({ role: 'user' }))
+    ocDb
+      .prepare('INSERT INTO message (id, session_id, type, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(
+        'm2',
+        oldOpenCodeNativeId,
+        'assistant',
+        twoDaysAgo - 4000,
+        twoDaysAgo,
+        JSON.stringify({
+          role: 'assistant',
+          modelID: 'glm-5.3',
+          tokens: { input: 69900, output: 1200, cache: { read: 97300, write: 0 } },
+          time: { created: twoDaysAgo - 4000, completed: twoDaysAgo }
+        })
+      )
+    ocDb.close()
+
+    const idx = loadOrcaDomainIndex(home)
+    const match = resolveWorkspaceDomainMatch(wsId, idx)
+    assert.equal(match.hasWorkspaceRecord, true)
+    assert.equal(match.nativeIds[0], freshAgyNativeId)
+    assert.equal(match.orcaSessionIds[0], freshAgyOrcaId)
+
+    // Partitioned worktreeIdentityAliases must also resolve wt2:local:... alias
+    const quahogMatch = resolveWorkspaceDomainMatch(repoWsAlias, idx)
+    assert.equal(quahogMatch.hasWorkspaceRecord, true)
+    assert.equal(quahogMatch.nativeIds[0], quahogNativeId)
+
+    const agySessions = scanAntigravitySessions(home, 24, match.nativeIds)
+    const ocSessions = scanOpenCodeSessions(home, ocDbPath, 24)
+    assert.equal(agySessions.length, 1)
+    assert.equal(agySessions[0].cwd, 'C:/Users/Test/.orca/bots/on-call-handoff')
+    assert.equal(ocSessions.length, 1)
+
+    const all = [...agySessions, ...ocSessions].sort((a, b) => b.updatedAt - a.updatedAt)
+    const picked = pickActiveSession(all, {
+      pinnedKey: null,
+      focusedPath: 'C:/Users/Test/.orca/bots/on-call-handoff',
+      workspaceSessionPrefixes: new Set(),
+      exactWorkspaceNativeIds: match.nativeIds,
+      otherWorkspaceNativeIds: match.otherWorkspaceNativeIds,
+      strictWorkspaceIsolation: true
+    })
+    assert.equal(picked.session?.source, 'antigravity')
+    assert.equal(picked.session?.sessionId, freshAgyNativeId)
+    assert.equal(picked.session?.model, 'gemini-4-neon-medium')
+  })
+})
+
+test('closed stale legacy activeTabId yields to open tab and bots domain fallback works', () => {
+  const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o?: object) => any }
+  withTempDir((home) => {
+    const orcaRoot = orcaAppDataRoots(home)[0]
+    const profileDir = path.join(orcaRoot, 'profiles', 'local-default')
+    fs.mkdirSync(profileDir, { recursive: true })
+
+    const ws1 = 'folder:11111111-2222-3333-4444-555555555555'
+    const ws2 = 'folder:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+    const closedOldOrca = '10000000-0000-0000-0000-000000000001'
+    const openNewOrca = '20000000-0000-0000-0000-000000000002'
+    const botChatOrca = '30000000-0000-0000-0000-000000000003'
+    const botOtherOrca = '40000000-0000-0000-0000-000000000004'
+
+    const domDb = new DatabaseSync(path.join(orcaRoot, 'agent-session-domain.db'))
+    domDb.exec(`
+      CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, adopted_native_id TEXT, record_json TEXT NOT NULL);
+      CREATE TABLE journal_chat_state (session_id TEXT PRIMARY KEY, workspace_id TEXT, last_activity_at INTEGER);
+      CREATE TABLE agent_session_tabs (tab_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, position INTEGER NOT NULL);
+    `)
+    const insR = domDb.prepare('INSERT INTO agent_session_records VALUES (?, ?, ?)')
+    const insJ = domDb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?)')
+    insR.run(closedOldOrca, 'native-closed-old', JSON.stringify({ provider: 'opencode', updatedAt: 1000, location: { workspaceId: ws1 } }))
+    insJ.run(closedOldOrca, ws1, 1000)
+    insR.run(openNewOrca, 'native-open-new', JSON.stringify({ provider: 'antigravity', updatedAt: 2000, location: { workspaceId: ws1 } }))
+    insJ.run(openNewOrca, ws1, 2000)
+    insR.run(botChatOrca, 'native-bot-chat', JSON.stringify({ provider: 'antigravity', updatedAt: 1500, location: { workspaceId: ws2 } }))
+    insJ.run(botChatOrca, ws2, 1500)
+    insR.run(botOtherOrca, 'native-bot-other', JSON.stringify({ provider: 'opencode', updatedAt: 1800, location: { workspaceId: ws2 } }))
+    insJ.run(botOtherOrca, ws2, 1800)
+    domDb.prepare('INSERT INTO agent_session_tabs VALUES (?, ?, 1)').run(`structured-agent-session-${openNewOrca}`, openNewOrca)
+    domDb.close()
+
+    // Legacy profile_state_documents only (no parts table): stale closed tab in ws1 + bots fallback in ws2
+    const psDb = new DatabaseSync(path.join(profileDir, 'profile-state.db'))
+    psDb.exec('CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT NOT NULL);')
+    psDb.prepare('INSERT INTO profile_state_documents VALUES (?, ?)').run(
+      'workspaceSession',
+      JSON.stringify({
+        tabGroups: {
+          [ws1]: [{ id: 'g1', activeTabId: `structured-agent-session-${closedOldOrca}` }]
+        }
+      })
+    )
+    psDb.prepare('INSERT INTO profile_state_documents VALUES (?, ?)').run(
+      'bots',
+      JSON.stringify([
+        {
+          id: 'bot-1',
+          folderWorkspaceId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+          chatSessionId: botChatOrca
+        }
+      ])
+    )
+    psDb.close()
+
+    const idx = loadOrcaDomainIndex(home)
+    const m1 = resolveWorkspaceDomainMatch(ws1, idx)
+    assert.equal(m1.nativeIds[0], 'native-open-new')
+
+    const m2 = resolveWorkspaceDomainMatch(`id:${ws2}`, idx)
+    assert.equal(m2.nativeIds[0], 'native-bot-chat')
+  })
+})
+
+test('SQLite WAL writes invalidate OpenCode and Antigravity adapter caches without main .db mtime change', () => {
+  const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o?: object) => any }
+  withTempDir((dir) => {
+    const nowMs = Date.now()
+    const ocDbPath = path.join(dir, 'opencode.db')
+    const writer = new DatabaseSync(ocDbPath)
+    writer.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA wal_autocheckpoint = 0;
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY,
+        directory TEXT,
+        title TEXT,
+        model TEXT,
+        time_updated INTEGER,
+        time_busy INTEGER,
+        time_idle INTEGER
+      );
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        type TEXT,
+        time_created INTEGER,
+        time_updated INTEGER,
+        data TEXT
+      );
+    `)
+    writer
+      .prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, NULL, ?)')
+      .run('ses_wal_1', dir, 'First turn', 'glm-5.3', nowMs - 20_000, nowMs - 20_000)
+    writer
+      .prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)')
+      .run('u1', 'ses_wal_1', 'user', nowMs - 22_000, nowMs - 22_000, JSON.stringify({ role: 'user' }))
+    writer
+      .prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)')
+      .run(
+        'a1',
+        'ses_wal_1',
+        'assistant',
+        nowMs - 21_000,
+        nowMs - 20_000,
+        JSON.stringify({
+          role: 'assistant',
+          modelID: 'glm-5.3',
+          tokens: { input: 1000, output: 200, cache: { read: 0, write: 0 } },
+          time: { created: nowMs - 21_000, completed: nowMs - 20_000 }
+        })
+      )
+    writer.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+
+    const firstScan = scanOpenCodeSessions(dir, ocDbPath, 8)
+    assert.equal(firstScan.length, 1)
+    assert.equal(firstScan[0].totals.totalTokens, 1200)
+
+    const mainBefore = fs.statSync(ocDbPath)
+    // Write a new message strictly into -wal (autocheckpoint is disabled)
+    writer
+      .prepare('UPDATE session SET time_updated = ? WHERE id = ?')
+      .run(nowMs - 10_000, 'ses_wal_1')
+    writer
+      .prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)')
+      .run('u2', 'ses_wal_1', 'user', nowMs - 12_000, nowMs - 12_000, JSON.stringify({ role: 'user' }))
+    writer
+      .prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)')
+      .run(
+        'a2',
+        'ses_wal_1',
+        'assistant',
+        nowMs - 11_000,
+        nowMs - 10_000,
+        JSON.stringify({
+          role: 'assistant',
+          modelID: 'glm-5.3',
+          tokens: { input: 500, output: 300, cache: { read: 1000, write: 0 } },
+          time: { created: nowMs - 11_000, completed: nowMs - 10_000 }
+        })
+      )
+    const walStat = fs.statSync(`${ocDbPath}-wal`)
+    assert.ok(walStat.size > 0, 'WAL file must hold uncheckpointed write')
+    const mainAfter = fs.statSync(ocDbPath)
+    assert.equal(mainAfter.size, mainBefore.size)
+
+    const secondScan = scanOpenCodeSessions(dir, ocDbPath, 8)
+    assert.equal(secondScan.length, 1)
+    assert.equal(secondScan[0].totals.totalTokens, 3000)
+    writer.close()
+
+    // Antigravity DB WAL invalidation: updating trajectory_metadata_blob in -wal must refresh cwd
+    const convId = '99999999-aaaa-bbbb-cccc-dddddddddddd'
+    const agyBase = path.join(dir, 'agy-root')
+    const convDir = path.join(agyBase, 'conversations')
+    const logsDir = path.join(agyBase, 'brain', convId, '.system_generated', 'logs')
+    fs.mkdirSync(convDir, { recursive: true })
+    fs.mkdirSync(logsDir, { recursive: true })
+    const transcriptPath = path.join(logsDir, 'transcript_full.jsonl')
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: new Date(nowMs - 10_000).toISOString() }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-medium',
+          input_tokens: 4000,
+          output_tokens: 200,
+          cache_read_tokens: 0,
+          created_at: new Date(nowMs - 9_000).toISOString()
+        })
+      ].join('\n'),
+      'utf8'
+    )
+    const agyDbPath = path.join(convDir, `${convId}.db`)
+    const agyWriter = new DatabaseSync(agyDbPath)
+    agyWriter.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA wal_autocheckpoint = 0;
+      CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+    `)
+    agyWriter
+      .prepare('INSERT INTO trajectory_metadata_blob VALUES (?, ?)')
+      .run('main', Buffer.from('file:///C:/Users/Test/AppData/Roaming/orca/chat-scratch/abc', 'utf8'))
+    agyWriter.exec('PRAGMA wal_checkpoint(TRUNCATE);')
+
+    const agy1 = parseAntigravityFile(transcriptPath, nowMs - 9_000)
+    assert.equal(agy1?.cwd, 'C:/Users/Test/AppData/Roaming/orca/chat-scratch/abc')
+
+    // Now update metadata in WAL ONLY to include real workspace path after chat-scratch
+    agyWriter
+      .prepare('UPDATE trajectory_metadata_blob SET data = ? WHERE id = ?')
+      .run(
+        Buffer.from(
+          'file:///C:/Users/Test/AppData/Roaming/orca/chat-scratch/abc\0file:///C:/Users/Test/.orca/bots/on-call-handoff',
+          'utf8'
+        ),
+        'main'
+      )
+    const agy2 = parseAntigravityFile(transcriptPath, nowMs - 9_000)
+    assert.equal(agy2?.cwd, 'C:/Users/Test/.orca/bots/on-call-handoff')
+    agyWriter.close()
+  })
 })

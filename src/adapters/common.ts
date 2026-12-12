@@ -32,13 +32,19 @@ export function defaultHomeDir(): string {
 
 export function orcaAppDataRoots(homeDir = defaultHomeDir()): string[] {
   const roots: string[] = []
+  const isDefaultHome = normFsPath(homeDir) === normFsPath(defaultHomeDir())
   if (process.platform === 'win32') {
-    const appData = process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming')
+    const appData = isDefaultHome
+      ? process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming')
+      : path.join(homeDir, 'AppData', 'Roaming')
     roots.push(path.join(appData, 'orca'))
   } else if (process.platform === 'darwin') {
     roots.push(path.join(homeDir, 'Library', 'Application Support', 'orca'))
   } else {
-    roots.push(path.join(process.env.XDG_CONFIG_HOME || path.join(homeDir, '.config'), 'orca'))
+    const xdg = isDefaultHome
+      ? process.env.XDG_CONFIG_HOME || path.join(homeDir, '.config')
+      : path.join(homeDir, '.config')
+    roots.push(path.join(xdg, 'orca'))
   }
   return [...new Set(roots)]
 }

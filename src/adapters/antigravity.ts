@@ -78,8 +78,13 @@ function parseStepMetadata(buf: Uint8Array): StepTiming {
   return { startMs, firstMs, endMs, ttftMs, genMs, durMs }
 }
 
-const dbMemo = new Map<string, { sig: number; info: AgyDbInfo }>()
+const dbMemo = new Map<string, { sig: string; info: AgyDbInfo }>()
 const req = createRequire(import.meta.url)
+
+function isOrcaScratchPath(p: string): boolean {
+  const low = p.replace(/\\/g, '/').toLowerCase()
+  return low.includes('/orca/chat-scratch/') || low.includes('/orca/acp-tool-free/')
+}
 
 function readAntigravityDb(transcriptPath: string, convId: string): AgyDbInfo {
   const timings = new Map<number, StepTiming>()
@@ -88,8 +93,8 @@ function readAntigravityDb(transcriptPath: string, convId: string): AgyDbInfo {
   try {
     const dbStat = fs.statSync(dbPath)
     const walPath = `${dbPath}-wal`
-    const walMtime = fs.existsSync(walPath) ? fs.statSync(walPath).mtimeMs : 0
-    const sig = Math.round(dbStat.mtimeMs + walMtime)
+    const walStat = statSafe(walPath)
+    const sig = `${dbStat.size}:${Math.round(dbStat.mtimeMs)}:${walStat?.size || 0}:${Math.round(walStat?.mtimeMs || 0)}`
     const hit = dbMemo.get(dbPath)
     if (hit && hit.sig === sig) return hit.info
 
@@ -102,16 +107,27 @@ function readAntigravityDb(transcriptPath: string, convId: string): AgyDbInfo {
         | undefined
       if (meta?.data) {
         const str = Buffer.from(meta.data).toString('utf8')
-        const m = str.match(/file:\/\/(\/(?:[A-Za-z]:)?[^\x00-\x1f"<>|]+)/)
-        if (m?.[1]) {
+        const matches = [...str.matchAll(/file:\/\/(\/(?:[A-Za-z]:)?[^\x00-\x1f"<>|]+)/g)]
+        let fallbackCwd: string | undefined
+        for (const m of matches) {
+          if (!m[1]) continue
           let decoded = m[1].replace(/^\/([A-Za-z]:)/, '$1').trim()
+          // Trim trailing protobuf delimiters if two file:// URIs appeared back-to-back
+          const colonFileIdx = decoded.indexOf(':Xfile://')
+          if (colonFileIdx > 0) decoded = decoded.slice(0, colonFileIdx)
           try {
             if (/%[0-9a-f]{2}/i.test(decoded)) decoded = decodeURIComponent(decoded)
           } catch {
             /* ignore */
           }
-          cwd = decoded
+          if (!decoded) continue
+          if (!fallbackCwd) fallbackCwd = decoded
+          if (!isOrcaScratchPath(decoded)) {
+            cwd = decoded
+            break
+          }
         }
+        if (!cwd && fallbackCwd) cwd = fallbackCwd
       }
       const rows = db.prepare('SELECT idx, metadata FROM steps').all() as {
         idx: number
@@ -133,10 +149,20 @@ function readAntigravityDb(transcriptPath: string, convId: string): AgyDbInfo {
 }
 
 function extractWorkspaceFromText(text: string): string | undefined {
-  const m1 = text.match(/Active Workspaces:\s*\n-\s*([^\r\n"<]+)/)
-  if (m1?.[1]) return m1[1].trim()
-  const m2 = text.match(/Command Working Directory:\s*([^\r\n"<]+)/)
-  return m2?.[1]?.trim()
+  const mCmd = text.match(/Command Working Directory:\s*([^\r\n"<]+)/)
+  if (mCmd?.[1]?.trim() && !isOrcaScratchPath(mCmd[1].trim())) return mCmd[1].trim()
+
+  const wsBlock = text.match(/Active Workspaces:\s*\n((?:\s*-\s*[^\r\n"<]+\n?)+)/)
+  if (wsBlock?.[1]) {
+    const entries = wsBlock[1]
+      .split('\n')
+      .map((l) => l.replace(/^\s*-\s*/, '').trim())
+      .filter(Boolean)
+    const primary = entries.find((e) => !isOrcaScratchPath(e))
+    if (primary) return primary
+    if (entries[0]) return entries[0]
+  }
+  return mCmd?.[1]?.trim()
 }
 
 function extractRequestTitle(text: string): string | undefined {
@@ -189,7 +215,7 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   const st = statSafe(filePath)
   if (!st) return null
 
-  const sig = `${st.size}:${Math.round(st.mtimeMs)}:${Math.round(dbSt?.mtimeMs || 0)}:${Math.round(walSt?.mtimeMs || 0)}`
+  const sig = `${st.size}:${Math.round(st.mtimeMs)}:${dbSt?.size || 0}:${Math.round(dbSt?.mtimeMs || 0)}:${walSt?.size || 0}:${Math.round(walSt?.mtimeMs || 0)}`
   const cached = sessionCache.get(filePath)
   if (cached && cached.sig === sig) {
     return cached.session
