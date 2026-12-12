@@ -635,7 +635,20 @@ body {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px 8px;
+}
+
+.controls-right {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.cache-alert-btn {
+  white-space: nowrap;
+  font-size: 10.5px;
+  padding: 2px 7px;
 }
 
 .seg-ctrl {

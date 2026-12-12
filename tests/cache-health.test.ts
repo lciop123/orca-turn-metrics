@@ -92,11 +92,22 @@ test('computeCacheHealth evaluates all freshness states, TTL boundaries, reasoni
   const t0 = 1_700_000_000_000
   const s = makeSession({ updatedAt: t0 })
 
-  // 1. Disabled when cacheTtlMinutes = 0 or sub-ms float that rounds to 0ms
+  // 1. Disabled when cacheTtlMinutes = 0, enableCacheExpiryWarning = false, or sub-ms float that rounds to 0ms
   const disabled = computeCacheHealth(s, { nowMs: t0 + 600_000, cacheTtlMinutes: 0, compactRecommendK: 50 })
   assert.equal(disabled.enabled, false)
   assert.equal(disabled.status, 'disabled')
   assert.equal(disabled.suggestCompact, false)
+
+  const toggledOff = computeCacheHealth(s, {
+    nowMs: t0 + 600_000,
+    enableCacheExpiryWarning: false,
+    cacheTtlMinutes: 5,
+    compactRecommendK: 50
+  })
+  assert.equal(toggledOff.enabled, false)
+  assert.equal(toggledOff.status, 'disabled')
+  assert.equal(toggledOff.remainingMs, 0)
+  assert.equal(toggledOff.suggestCompact, false)
 
   const tinyTtl = computeCacheHealth(s, { nowMs: t0, cacheTtlMinutes: 1e-7, compactRecommendK: 50 })
   assert.equal(tinyTtl.ttlMs, 0)
@@ -856,8 +867,185 @@ test('Live Session UI patches Cache Freshness card in place across warm -> expir
     const off = computeCacheHealth(sess, { nowMs: t0 + 12 * 60_000, cacheTtlMinutes: 0, compactRecommendK: 50 })
     ui.renderCacheHealth(off)
     assert.equal(getEl('cacheHealthCard').style.display, 'none')
+
+    // 5. Disabling enableCacheExpiryWarning hides card, hides turn cache-miss badges, and updates toggle button
+    const toggledOffHealth = computeCacheHealth(sess, {
+      nowMs: t0 + 12 * 60_000,
+      enableCacheExpiryWarning: false,
+      cacheTtlMinutes: 5,
+      compactRecommendK: 50
+    })
+    ui.render(
+      {
+        updatedAt: t0 + 12 * 60_000,
+        focusedWorkspace: null,
+        config: {
+          clickOpenMode: 'sidebar',
+          defaultPanelTab: 'live',
+          popoverAutoClose: true,
+          tokenScope: 'session',
+          panelTheme: 'dark',
+          language: 'en',
+          showAgentPrefix: false,
+          pollIntervalSec: 3,
+          enableCacheExpiryWarning: false,
+          cacheTtlMinutes: 5,
+          compactRecommendK: 50,
+          opencodeDbPath: '',
+          piSessionsPath: '',
+          hermesStatePath: '',
+          enabledSources: {
+            antigravity: true,
+            claude: true,
+            codex: true,
+            opencode: true,
+            gemini: true,
+            pi: true,
+            hermes: true
+          }
+        },
+        resolvedLanguage: 'en',
+        selectedKey: sess.key,
+        pinnedKey: null,
+        followMode: 'workspace-recent',
+        active: sess,
+        cacheHealth: toggledOffHealth,
+        sessions: [sess],
+        statusBarText: formatStatusBarText(sess, 'session', false, 'en', toggledOffHealth),
+        statusBarTone: 'neutral'
+      },
+      { immediate: true }
+    )
+    assert.equal(getEl('cacheHealthCard').style.display, 'none')
+    assert.equal(getEl('turnMissSummary').style.display, 'none')
+    assert.equal(getEl('turnList').children[0]._refs.coldBadge.style.display, 'none')
+    assert.equal(getEl('cacheAlertToggleBtn').textContent, 'Cache Alert: Off')
+    assert.equal(getEl('cacheAlertToggleBtn').classList.contains('on'), false)
   } finally {
     ui.disposePanel()
+  }
+})
+
+test('worker setCacheExpiryWarningEnabled RPC and settings.onDidChange toggle status bar, tooltip, and panel state cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-toggle-rpc-'))
+  const realNow = Date.now()
+  const turnTs = realNow - 10 * 60_000 // 10m ago -> cold when enabled
+  const piFile = path.join(tmpDir, 'sess-toggle.jsonl')
+  fs.writeFileSync(
+    piFile,
+    [
+      JSON.stringify({ type: 'session', cwd: tmpDir }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: new Date(turnTs - 2000).toISOString(),
+        message: { role: 'user', content: 'Toggle test', timestamp: turnTs - 2000 }
+      }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: new Date(turnTs).toISOString(),
+        message: {
+          role: 'assistant',
+          model: 'claude-sonnet-4-5',
+          timestamp: turnTs,
+          durationMs: 2000,
+          usage: { input: 2000, cacheRead: 58_000, cacheWrite: 0, output: 1000, reasoning: 0 }
+        }
+      })
+    ].join('\n') + '\n',
+    'utf8'
+  )
+  fs.utimesSync(piFile, turnTs / 1000, turnTs / 1000)
+
+  const settingsStore: Record<string, unknown> = {
+    language: 'en',
+    enableCacheExpiryWarning: true,
+    cacheTtlMinutes: 5,
+    compactRecommendK: 50,
+    piSessionsPath: tmpDir,
+    enableAntigravity: false,
+    enableClaude: false,
+    enableCodex: false,
+    enableOpenCode: false,
+    enableGemini: false,
+    enablePi: true,
+    enableHermes: false
+  }
+  const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const settingsListeners: Array<() => void> = []
+  const statusUpdates: Array<{ text: string; tone: string; tooltip: string }> = []
+
+  const mockOrca: any = {
+    api: { major: 1, minor: 10 },
+    settings: {
+      get: async () => ({ ...settingsStore }),
+      set: async (k: string, v: unknown) => {
+        settingsStore[k] = v
+      },
+      onDidChange: (fn: () => void) => {
+        settingsListeners.push(fn)
+        return { dispose() {} }
+      }
+    },
+    panels: {
+      handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+        rpcHandlers.set(name, fn)
+        return { dispose() {} }
+      },
+      post: () => undefined
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    host: {
+      has: (method: string) => method === 'statusBar.update',
+      call: async (method: string, params: any) => {
+        if (method === 'statusBar.update') {
+          statusUpdates.push({ text: params.text, tone: params.tone, tooltip: params.tooltip })
+        }
+        return { ok: true }
+      }
+    },
+    log: () => undefined
+  }
+
+  activate(mockOrca)
+  try {
+    const getState = rpcHandlers.get('getState')!
+    const setToggle = rpcHandlers.get('setCacheExpiryWarningEnabled')!
+    assert.ok(setToggle)
+
+    const initial = (await getState(undefined)) as MetricsStatePayload
+    assert.equal(initial.config.enableCacheExpiryWarning, true)
+    assert.equal(initial.cacheHealth.status, 'cold')
+    assert.match(initial.statusBarText, /⚠Cold/)
+    assert.match(statusUpdates[statusUpdates.length - 1].tooltip, /Cache likely expired/)
+
+    // Turn OFF via RPC -> persists to settings and immediately restores clean status bar & tooltip
+    const offState = (await setToggle({ enabled: false })) as MetricsStatePayload
+    assert.equal(settingsStore.enableCacheExpiryWarning, false)
+    assert.equal(offState.config.enableCacheExpiryWarning, false)
+    assert.equal(offState.cacheHealth.enabled, false)
+    assert.equal(offState.cacheHealth.status, 'disabled')
+    assert.match(offState.statusBarText, /% cache/)
+    assert.doesNotMatch(offState.statusBarText, /⚠Cold/)
+    const barOff = statusUpdates[statusUpdates.length - 1]
+    assert.doesNotMatch(barOff.text, /⚠Cold/)
+    assert.doesNotMatch(barOff.tooltip, /Cache likely expired|Cache warm|Cache expiring/)
+    assert.doesNotMatch(barOff.text, CJK_RE)
+    assert.doesNotMatch(barOff.tooltip, CJK_RE)
+    assert.ok(barOff.text.length <= STATUS_BAR_TEXT_MAX_LEN)
+    assert.ok(barOff.tooltip.length <= STATUS_BAR_TOOLTIP_MAX_LEN)
+
+    // Turn back ON via Orca Settings (settings.onDidChange) -> immediately re-enables cold warning
+    settingsStore.enableCacheExpiryWarning = true
+    for (const fn of settingsListeners) fn()
+    await new Promise((r) => setTimeout(r, 30))
+    const barBackOn = statusUpdates[statusUpdates.length - 1]
+    assert.match(barBackOn.text, /⚠Cold/)
+    assert.match(barBackOn.tooltip, /Cache likely expired/)
+    assert.equal(barBackOn.tone, 'warning')
+  } finally {
+    deactivate()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
 

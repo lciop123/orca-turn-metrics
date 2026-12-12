@@ -74,6 +74,7 @@ function defaultConfig(): PluginConfig {
     language: 'auto',
     showAgentPrefix: false,
     pollIntervalSec: 3,
+    enableCacheExpiryWarning: true,
     cacheTtlMinutes: 5,
     compactRecommendK: 50,
     opencodeDbPath: '',
@@ -206,6 +207,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         language: normalizeLanguage(s.language),
         showAgentPrefix: Boolean(s.showAgentPrefix),
         pollIntervalSec: normalizePollSec(s.pollIntervalSec),
+        enableCacheExpiryWarning: s.enableCacheExpiryWarning !== false,
         cacheTtlMinutes: normalizeCacheTtlMinutes(s.cacheTtlMinutes),
         compactRecommendK: normalizeCompactRecommendK(s.compactRecommendK),
         opencodeDbPath: typeof s.opencodeDbPath === 'string' ? s.opencodeDbPath : '',
@@ -453,6 +455,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const resolvedLanguage = getResolvedLanguage()
     const cacheHealth = computeCacheHealth(lastState.active, {
       nowMs,
+      enableCacheExpiryWarning: config.enableCacheExpiryWarning,
       cacheTtlMinutes: config.cacheTtlMinutes,
       compactRecommendK: config.compactRecommendK
     })
@@ -539,6 +542,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const resolvedLanguage = getResolvedLanguage()
         const cacheHealth = computeCacheHealth(active, {
           nowMs,
+          enableCacheExpiryWarning: liveConfig.enableCacheExpiryWarning,
           cacheTtlMinutes: liveConfig.cacheTtlMinutes,
           compactRecommendK: liveConfig.compactRecommendK
         })
@@ -670,6 +674,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const nowMs = Date.now()
     const cacheHealth = computeCacheHealth(state.active, {
       nowMs,
+      enableCacheExpiryWarning: state.config.enableCacheExpiryWarning,
       cacheTtlMinutes: state.config.cacheTtlMinutes,
       compactRecommendK: state.config.compactRecommendK
     })
@@ -724,6 +729,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             const resolvedLanguage = getResolvedLanguage()
             const cacheHealth = computeCacheHealth(pinned, {
               nowMs,
+              enableCacheExpiryWarning: config.enableCacheExpiryWarning,
               cacheTtlMinutes: config.cacheTtlMinutes,
               compactRecommendK: config.compactRecommendK
             })
@@ -794,6 +800,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         await orca.settings.set('clickOpenMode', next).catch(() => undefined)
         return cleanJson(immediate || (await refresh()))
       }
+      case 'setCacheExpiryWarningEnabled': {
+        await initialSettingsReady
+        const next = Boolean(rec.enabled)
+        config = { ...config, enableCacheExpiryWarning: next }
+        const immediate = applyConfigToLastState()
+        await orca.settings.set('enableCacheExpiryWarning', next).catch(() => undefined)
+        return cleanJson(immediate || (await refresh()))
+      }
       case 'togglePopover':
         return popover.toggle()
       case 'panelPong': {
@@ -860,6 +874,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     'setLanguage',
     'togglePrefix',
     'setClickOpenMode',
+    'setCacheExpiryWarningEnabled',
     'togglePopover',
     'panelPong',
     'reportHostTheme',

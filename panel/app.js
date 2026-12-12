@@ -548,6 +548,7 @@ let initialTabApplied = false
 let popoverAutoClose = true
 let popoverPinned = false
 let currentClickMode = 'sidebar'
+let currentCacheAlertEnabled = true
 let lastState = null
 let lastHistory = null
 let selectedHeatmapDay = null
@@ -760,6 +761,17 @@ function applyStaticTranslations() {
     const isPop = currentClickMode === 'popover'
     setTextIfChanged(modeBtn, isPop ? d.popoverModeOn : d.popoverModeOff)
     setTitleIfChanged(modeBtn, d.popoverModeTitle)
+  }
+
+  const cacheAlertBtn = el('cacheAlertToggleBtn')
+  if (cacheAlertBtn) {
+    setTextIfChanged(cacheAlertBtn, currentCacheAlertEnabled ? d.cacheAlertOn : d.cacheAlertOff)
+    setTitleIfChanged(
+      cacheAlertBtn,
+      currentCacheAlertEnabled ? d.cacheAlertOnTitle : d.cacheAlertOffTitle
+    )
+    setAttrIfChanged(cacheAlertBtn, 'aria-pressed', currentCacheAlertEnabled ? 'true' : 'false')
+    cacheAlertBtn.classList.toggle('on', currentCacheAlertEnabled)
   }
 
   const launchBtn = el('launchPopoverBtn')
@@ -2097,6 +2109,13 @@ function createTurnRowEl() {
   return row
 }
 
+function isCacheExpiryWarningActive(cfg) {
+  if (!cfg) return true
+  if (cfg.enableCacheExpiryWarning === false) return false
+  if (typeof cfg.cacheTtlMinutes === 'number' && cfg.cacheTtlMinutes <= 0) return false
+  return true
+}
+
 function renderTurns(session, d) {
   const turnList = el('turnList')
   const missSummaryEl = el('turnMissSummary')
@@ -2106,16 +2125,19 @@ function renderTurns(session, d) {
     return
   }
 
+  const showCacheMisses = isCacheExpiryWarningActive(lastState?.config)
   let missCount = 0
   let missTotal = 0
-  for (const t of session.turns) {
-    if (t.cacheExpiredTokens && t.cacheExpiredTokens > 0) {
-      missCount += 1
-      missTotal += t.cacheExpiredTokens
+  if (showCacheMisses) {
+    for (const t of session.turns) {
+      if (t.cacheExpiredTokens && t.cacheExpiredTokens > 0) {
+        missCount += 1
+        missTotal += t.cacheExpiredTokens
+      }
     }
   }
   if (missSummaryEl) {
-    if (missCount > 0) {
+    if (showCacheMisses && missCount > 0) {
       const totalStr = fmtTokens(missTotal)
       setStylePropIfChanged(missSummaryEl, 'display', 'inline-flex')
       setTextIfChanged(missSummaryEl, I18N.formatTurnMissSummary(missCount, totalStr, activeLang))
@@ -2138,7 +2160,7 @@ function renderTurns(session, d) {
       const total = t.input + t.cached + t.cacheWrite + t.output
       const cp = calcCachePct(t.input, t.cached, t.cacheWrite)
       const isLiveTurn = Boolean(t.live || (session.running && idx === 0))
-      const hasColdMiss = Boolean(t.cacheExpiredTokens && t.cacheExpiredTokens > 0)
+      const hasColdMiss = Boolean(showCacheMisses && t.cacheExpiredTokens && t.cacheExpiredTokens > 0)
 
       row.classList.toggle('is-live', isLiveTurn)
       row.classList.toggle('has-cache-miss', hasColdMiss)
@@ -2260,6 +2282,7 @@ function renderSessions(sessions, selectedKey, d) {
 function syncModeButtons(cfg) {
   currentClickMode = cfg?.clickOpenMode === 'popover' ? 'popover' : 'sidebar'
   popoverAutoClose = cfg?.popoverAutoClose !== false
+  currentCacheAlertEnabled = cfg?.enableCacheExpiryWarning !== false
   const d = I18N.dict(activeLang)
 
   const modeBtn = el('popoverModeBtn')
@@ -2268,6 +2291,17 @@ function syncModeButtons(cfg) {
     setTextIfChanged(modeBtn, isPop ? d.popoverModeOn : d.popoverModeOff)
     setTitleIfChanged(modeBtn, d.popoverModeTitle)
     modeBtn.classList.toggle('on', isPop)
+  }
+
+  const cacheAlertBtn = el('cacheAlertToggleBtn')
+  if (cacheAlertBtn) {
+    setTextIfChanged(cacheAlertBtn, currentCacheAlertEnabled ? d.cacheAlertOn : d.cacheAlertOff)
+    setTitleIfChanged(
+      cacheAlertBtn,
+      currentCacheAlertEnabled ? d.cacheAlertOnTitle : d.cacheAlertOffTitle
+    )
+    setAttrIfChanged(cacheAlertBtn, 'aria-pressed', currentCacheAlertEnabled ? 'true' : 'false')
+    cacheAlertBtn.classList.toggle('on', currentCacheAlertEnabled)
   }
 }
 
@@ -2811,6 +2845,16 @@ async function init() {
     if (!bridge.canRequest()) return
     render(await bridge.request('togglePrefix', { show: ev.target.checked }))
   })
+
+  const cacheAlertBtn = el('cacheAlertToggleBtn')
+  if (cacheAlertBtn) {
+    cacheAlertBtn.addEventListener('click', async () => {
+      if (!bridge.canRequest()) return
+      const nextEnabled = !currentCacheAlertEnabled
+      const next = await bridge.request('setCacheExpiryWarningEnabled', { enabled: nextEnabled })
+      if (next) render(next, { immediate: true })
+    })
+  }
 
   // Delegated session pinning (zero per-render listener churn)
   el('sessList').addEventListener('click', async (ev) => {

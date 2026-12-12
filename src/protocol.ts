@@ -141,6 +141,7 @@ export interface PluginConfig {
   language: LanguagePreference
   showAgentPrefix: boolean
   pollIntervalSec: number
+  enableCacheExpiryWarning: boolean
   cacheTtlMinutes: number
   compactRecommendK: number
   opencodeDbPath: string

@@ -140,7 +140,11 @@
       cacheRunning: '正在对话 · 缓存热',
       cacheAdviceCompact: '上下文较大，建议先执行 /compact 压缩或新开会话，省额度',
       cacheEstimateNoteTitle: '上下文 token 量来自本机真实日志；缓存保鲜时长与费用为按设定时间和模型公开单价估算，仅供参考。',
-      cacheHeroCold: '⚠缓存已过'
+      cacheHeroCold: '⚠缓存已过',
+      cacheAlertOn: '缓存预警: 开',
+      cacheAlertOff: '缓存预警: 关',
+      cacheAlertOnTitle: '缓存过期预警已开启（点击关闭，恢复精简视图）',
+      cacheAlertOffTitle: '缓存过期预警已关闭（点击开启保鲜倒计时与重算提示）'
     },
     en: {
       htmlLang: 'en',
@@ -249,7 +253,11 @@
       cacheRunning: 'Active · Cache Hot',
       cacheAdviceCompact: 'Large context — run /compact or start a new chat first to save quota',
       cacheEstimateNoteTitle: 'Context tokens come from local session logs; cache window and cost are estimates based on configured window and public model pricing.',
-      cacheHeroCold: '⚠Cold'
+      cacheHeroCold: '⚠Cold',
+      cacheAlertOn: 'Cache Alert: On',
+      cacheAlertOff: 'Cache Alert: Off',
+      cacheAlertOnTitle: 'Cache expiry warning is On (click to turn off)',
+      cacheAlertOffTitle: 'Cache expiry warning is Off (click to turn on)'
     }
   }
 

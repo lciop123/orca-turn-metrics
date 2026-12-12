@@ -211,17 +211,20 @@
         </div>
       </section>
 
-      <!-- Scope toggle & status bar prefix -->
+      <!-- Scope toggle, cache warning toggle & status bar prefix -->
       <section class="controls">
         <div class="seg-ctrl" id="scopeCtrl">
           <button data-scope="session" data-i18n="scopeSession" class="on">Session</button>
           <button data-scope="turn" data-i18n="scopeTurn">Last Turn</button>
           <button data-scope="context" data-i18n="scopeContext">Context</button>
         </div>
-        <label class="chk">
-          <input type="checkbox" id="prefixChk">
-          <span data-i18n="prefixLabel">Agent prefix in status bar</span>
-        </label>
+        <div class="controls-right">
+          <button class="btn-icon toggle-pill cache-alert-btn on" id="cacheAlertToggleBtn" type="button" title="Cache expiry warning is On (click to turn off)">Cache Alert: On</button>
+          <label class="chk">
+            <input type="checkbox" id="prefixChk">
+            <span data-i18n="prefixLabel">Agent prefix in status bar</span>
+          </label>
+        </div>
       </section>
 
       <!-- Active session summary -->

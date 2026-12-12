@@ -11,6 +11,7 @@ export type { CacheFreshnessStatus, CacheHealthInfo }
 
 export interface ComputeCacheHealthOptions {
   nowMs?: number
+  enableCacheExpiryWarning?: boolean
   cacheTtlMinutes: number
   compactRecommendK: number
 }
@@ -62,8 +63,9 @@ export function computeCacheHealth(
       ? Math.max(0, opts.compactRecommendK)
       : 0
 
+  const featureEnabled = opts.enableCacheExpiryWarning !== false
   const ttlMs = Math.round(cacheTtlMinutes * 60_000)
-  const enabled = ttlMs > 0
+  const enabled = featureEnabled && ttlMs > 0
   const coldResendTokens = computeColdResendTokens(session)
   const lastActivityAt = session ? session.latestTurn?.endedAt || session.updatedAt || 0 : 0
   const idleMs = lastActivityAt > 0 ? Math.max(0, nowMs - lastActivityAt) : 0
