@@ -811,11 +811,124 @@ body {
   background: var(--danger-dot);
 }
 
-.ch-ttl {
+.ch-config-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--stat-bg);
+  color: var(--muted);
   font-size: 10.5px;
+  font-weight: 500;
   font-variant-numeric: tabular-nums;
+  line-height: 1.35;
   white-space: nowrap;
-  cursor: help;
+  max-width: 100%;
+  cursor: pointer;
+  transition: border-color 150ms ease, color 150ms ease, background-color 150ms ease;
+}
+
+.ch-config-btn:hover,
+.ch-config-btn.on {
+  border-color: var(--accent-border);
+  color: var(--text);
+  background: var(--accent-soft);
+}
+
+.ch-gear {
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.85;
+}
+
+.ch-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-top: 2px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--stat-bg);
+  border: 1px solid var(--border);
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ch-editor-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+@media (max-width: 280px) {
+  .ch-editor-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.ch-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ch-field-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ch-input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 7px;
+  border-radius: 5px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  outline: none;
+  transition: border-color 140ms ease;
+}
+
+.ch-input:focus {
+  border-color: var(--accent);
+}
+
+.ch-editor-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.ch-editor-hint {
+  font-size: 10px;
+  line-height: 1.35;
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.ch-editor-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ch-editor-btn {
+  padding: 2px 8px;
+  font-size: 10.5px;
 }
 
 .ch-metrics {
@@ -1911,6 +2024,8 @@ html.popover-mode .model-list {
   .seg-ctrl button,
   .card,
   .ch-pill,
+  .ch-config-btn,
+  .ch-input,
   .ch-advice,
   .badge,
   .turn-row,

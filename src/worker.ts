@@ -5,7 +5,11 @@ import { fileURLToPath } from 'node:url'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { collectAllSessions } from './adapters/index.ts'
 import { defaultHomeDir, normFsPath } from './adapters/common.ts'
-import { computeCacheHealth } from './cache-health.ts'
+import {
+  DEFAULT_CACHE_TTL_MINUTES,
+  DEFAULT_COMPACT_RECOMMEND_K,
+  computeCacheHealth
+} from './cache-health.ts'
 import {
   buildUsageHistory,
   normalizeHistoryRange,
@@ -85,8 +89,8 @@ function defaultConfig(): PluginConfig {
     showAgentPrefix: false,
     pollIntervalSec: 3,
     enableCacheExpiryWarning: true,
-    cacheTtlMinutes: 5,
-    compactRecommendK: 50,
+    cacheTtlMinutes: DEFAULT_CACHE_TTL_MINUTES,
+    compactRecommendK: DEFAULT_COMPACT_RECOMMEND_K,
     opencodeDbPath: '',
     piSessionsPath: '',
     hermesStatePath: '',
@@ -131,16 +135,16 @@ function normalizePollSec(v: unknown): number {
 }
 
 export function normalizeCacheTtlMinutes(v: unknown): number {
-  if (v == null || (typeof v === 'string' && v.trim() === '')) return 5
+  if (v == null || (typeof v === 'string' && v.trim() === '')) return DEFAULT_CACHE_TTL_MINUTES
   const n = Number(v)
-  if (!Number.isFinite(n)) return 5
+  if (!Number.isFinite(n)) return DEFAULT_CACHE_TTL_MINUTES
   return Math.min(1440, Math.max(0, Math.round(n)))
 }
 
 export function normalizeCompactRecommendK(v: unknown): number {
-  if (v == null || (typeof v === 'string' && v.trim() === '')) return 50
+  if (v == null || (typeof v === 'string' && v.trim() === '')) return DEFAULT_COMPACT_RECOMMEND_K
   const n = Number(v)
-  if (!Number.isFinite(n)) return 50
+  if (!Number.isFinite(n)) return DEFAULT_COMPACT_RECOMMEND_K
   return Math.min(2000, Math.max(0, Math.round(n)))
 }
 
@@ -844,6 +848,28 @@ export default function activate(orca: OrcaWorkerApi): void {
         await orca.settings.set('enableCacheExpiryWarning', next).catch(() => undefined)
         return cleanJson(immediate || (await refresh()))
       }
+      case 'setCacheExpiryConfig': {
+        await initialSettingsReady
+        const nextTtl =
+          rec.cacheTtlMinutes !== undefined
+            ? normalizeCacheTtlMinutes(rec.cacheTtlMinutes)
+            : config.cacheTtlMinutes
+        const nextCompact =
+          rec.compactRecommendK !== undefined
+            ? normalizeCompactRecommendK(rec.compactRecommendK)
+            : config.compactRecommendK
+        config = {
+          ...config,
+          cacheTtlMinutes: nextTtl,
+          compactRecommendK: nextCompact
+        }
+        const immediate = applyConfigToLastState()
+        await Promise.all([
+          orca.settings.set('cacheTtlMinutes', nextTtl).catch(() => undefined),
+          orca.settings.set('compactRecommendK', nextCompact).catch(() => undefined)
+        ])
+        return cleanJson(immediate || (await refresh()))
+      }
       case 'togglePopover':
         return popover.toggle()
       case 'panelPong': {
@@ -911,6 +937,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     'togglePrefix',
     'setClickOpenMode',
     'setCacheExpiryWarningEnabled',
+    'setCacheExpiryConfig',
     'togglePopover',
     'panelPong',
     'reportHostTheme',

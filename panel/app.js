@@ -569,6 +569,7 @@ let cacheHealthBase = null
 let cacheHealthClockOffset = 0
 let lastCacheHealthSyncAt = 0
 let cacheHealthTimer = null
+let chConfigOpen = false
 const cleanupCallbacks = []
 const pageMountedAt = Date.now()
 
@@ -773,6 +774,11 @@ function applyStaticTranslations() {
     setAttrIfChanged(cacheAlertBtn, 'aria-pressed', currentCacheAlertEnabled ? 'true' : 'false')
     cacheAlertBtn.classList.toggle('on', currentCacheAlertEnabled)
   }
+
+  const compactInput = el('chCompactInput')
+  if (compactInput) setAttrIfChanged(compactInput, 'placeholder', d.chFieldThresholdPlaceholder)
+  const ttlInput = el('chTtlInput')
+  if (ttlInput) setAttrIfChanged(ttlInput, 'placeholder', d.chFieldWindowPlaceholder)
 
   const launchBtn = el('launchPopoverBtn')
   if (launchBtn) {
@@ -1915,7 +1921,10 @@ function computeClientCacheHealth(base, nowMs) {
   }
 
   const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now() - cacheHealthClockOffset
-  const ttlMs = base.ttlMs > 0 ? base.ttlMs : Math.round((base.cacheTtlMinutes || 0) * 60_000)
+  const ttlMs =
+    base.ttlMs > 0
+      ? base.ttlMs
+      : Math.round((base.effectiveTtlMinutes || base.cacheTtlMinutes || 5) * 60_000)
   const idleMs = Math.max(0, now - base.lastActivityAt)
   const remainingMs = Math.max(0, ttlMs - idleMs)
 
@@ -1983,6 +1992,7 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
   if (!live.enabled || live.status === 'disabled' || live.coldResendTokens <= 0) {
     setStylePropIfChanged(card, 'display', 'none')
     setClassIfChanged(card, 'card cache-health-card')
+    if (chConfigOpen) setChConfigEditorOpen(false)
     return live
   }
 
@@ -2000,9 +2010,25 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
     I18N.formatCacheStatusText(live.status, live.remainingMs, live.idleMs, lang)
   )
 
+  const effMin =
+    typeof live.effectiveTtlMinutes === 'number' && live.effectiveTtlMinutes > 0
+      ? live.effectiveTtlMinutes
+      : live.cacheTtlMinutes > 0
+        ? live.cacheTtlMinutes
+        : Math.max(1, Math.round((live.ttlMs || 300_000) / 60_000))
+  const isAutoTtl = live.isAutoTtl !== undefined ? Boolean(live.isAutoTtl) : live.cacheTtlMinutes === 0
+  const compactK = typeof live.compactRecommendK === 'number' ? live.compactRecommendK : 120
+
   const ttlNote = el('chTtlNote')
-  setTextIfChanged(ttlNote, I18N.formatCacheTtlNote(live.cacheTtlMinutes, lang))
-  setTitleIfChanged(ttlNote, d.cacheEstimateNoteTitle)
+  setTextIfChanged(ttlNote, I18N.formatCacheTtlNote(effMin, isAutoTtl, compactK, lang))
+  const cfgBtn = el('chConfigBtn')
+  const cfgTitle = I18N.formatCacheConfigTitle(effMin, isAutoTtl, compactK, lang)
+  if (cfgBtn) {
+    setTitleIfChanged(cfgBtn, cfgTitle)
+    setAttrIfChanged(cfgBtn, 'aria-label', cfgTitle)
+  } else {
+    setTitleIfChanged(ttlNote, cfgTitle)
+  }
 
   setTextIfChanged(
     el('chResendText'),
@@ -2028,12 +2054,66 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
   if (live.suggestCompact) {
     setStylePropIfChanged(adviceBanner, 'display', 'flex')
     setClassIfChanged(adviceBanner, `ch-advice state-${live.status}`)
-    setTextIfChanged(el('chAdviceText'), d.cacheAdviceCompact)
+    setTextIfChanged(el('chAdviceText'), I18N.formatCacheAdviceCompact(compactK, lang))
   } else {
     setStylePropIfChanged(adviceBanner, 'display', 'none')
   }
 
   return live
+}
+
+function setChConfigEditorOpen(open) {
+  chConfigOpen = Boolean(open)
+  const editor = el('chConfigEditor')
+  const btn = el('chConfigBtn')
+  if (editor) setStylePropIfChanged(editor, 'display', chConfigOpen ? 'flex' : 'none')
+  if (btn) {
+    btn.classList.toggle('on', chConfigOpen)
+    setAttrIfChanged(btn, 'aria-expanded', chConfigOpen ? 'true' : 'false')
+  }
+  if (chConfigOpen) {
+    const compactInput = el('chCompactInput')
+    const ttlInput = el('chTtlInput')
+    const curCompact =
+      typeof lastState?.config?.compactRecommendK === 'number'
+        ? lastState.config.compactRecommendK
+        : typeof cacheHealthBase?.compactRecommendK === 'number'
+          ? cacheHealthBase.compactRecommendK
+          : 120
+    const curTtl =
+      typeof lastState?.config?.cacheTtlMinutes === 'number'
+        ? lastState.config.cacheTtlMinutes
+        : typeof cacheHealthBase?.cacheTtlMinutes === 'number'
+          ? cacheHealthBase.cacheTtlMinutes
+          : 0
+    if (compactInput) compactInput.value = String(curCompact)
+    if (ttlInput) ttlInput.value = String(curTtl)
+    if (compactInput && typeof compactInput.focus === 'function') {
+      compactInput.focus()
+    }
+  }
+}
+
+async function saveChConfigEditor(resetToDefaults = false) {
+  const compactInput = el('chCompactInput')
+  const ttlInput = el('chTtlInput')
+  let nextCompact = 120
+  let nextTtl = 0
+  if (!resetToDefaults) {
+    const rawC = compactInput ? String(compactInput.value ?? '').trim() : ''
+    const rawT = ttlInput ? String(ttlInput.value ?? '').trim() : ''
+    const parsedC = rawC === '' ? 120 : Number(rawC)
+    const parsedT = rawT === '' ? 0 : Number(rawT)
+    nextCompact = Number.isFinite(parsedC) ? Math.min(2000, Math.max(0, Math.round(parsedC))) : 120
+    nextTtl = Number.isFinite(parsedT) ? Math.min(1440, Math.max(0, Math.round(parsedT))) : 0
+  }
+  setChConfigEditorOpen(false)
+  if (!bridge.canRequest()) return
+  const next = await bridge.request('setCacheExpiryConfig', {
+    compactRecommendK: nextCompact,
+    cacheTtlMinutes: nextTtl
+  })
+  if (next) render(next, { immediate: true })
 }
 
 function stopCacheHealthTimer() {
@@ -2118,9 +2198,7 @@ function createTurnRowEl() {
 
 function isCacheExpiryWarningActive(cfg) {
   if (!cfg) return true
-  if (cfg.enableCacheExpiryWarning === false) return false
-  if (typeof cfg.cacheTtlMinutes === 'number' && cfg.cacheTtlMinutes <= 0) return false
-  return true
+  return cfg.enableCacheExpiryWarning !== false
 }
 
 function renderTurns(session, d) {
@@ -2310,6 +2388,11 @@ function syncModeButtons(cfg) {
     setAttrIfChanged(cacheAlertBtn, 'aria-pressed', currentCacheAlertEnabled ? 'true' : 'false')
     cacheAlertBtn.classList.toggle('on', currentCacheAlertEnabled)
   }
+
+  const compactInput = el('chCompactInput')
+  if (compactInput) setAttrIfChanged(compactInput, 'placeholder', d.chFieldThresholdPlaceholder)
+  const ttlInput = el('chTtlInput')
+  if (ttlInput) setAttrIfChanged(ttlInput, 'placeholder', d.chFieldWindowPlaceholder)
 }
 
 function render(state, opts = {}) {
@@ -2650,6 +2733,7 @@ window.TurnMetricsUI = {
   scheduleBarWidth,
   computeClientCacheHealth,
   renderCacheHealth,
+  setChConfigEditorOpen,
   syncCacheHealthTimer,
   stopCacheHealthTimer,
   render,
@@ -2705,6 +2789,10 @@ async function init() {
 
     window.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
+        if (chConfigOpen) {
+          setChConfigEditorOpen(false)
+          return
+        }
         bridge.closePopover()
       }
     })
@@ -2860,6 +2948,41 @@ async function init() {
       const nextEnabled = !currentCacheAlertEnabled
       const next = await bridge.request('setCacheExpiryWarningEnabled', { enabled: nextEnabled })
       if (next) render(next, { immediate: true })
+    })
+  }
+
+  const chConfigBtn = el('chConfigBtn')
+  if (chConfigBtn) {
+    chConfigBtn.addEventListener('click', () => {
+      setChConfigEditorOpen(!chConfigOpen)
+    })
+  }
+
+  const chSaveBtn = el('chSaveBtn')
+  if (chSaveBtn) {
+    chSaveBtn.addEventListener('click', () => {
+      void saveChConfigEditor(false)
+    })
+  }
+
+  const chResetBtn = el('chResetBtn')
+  if (chResetBtn) {
+    chResetBtn.addEventListener('click', () => {
+      void saveChConfigEditor(true)
+    })
+  }
+
+  const chConfigEditor = el('chConfigEditor')
+  if (chConfigEditor) {
+    chConfigEditor.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault()
+        void saveChConfigEditor(false)
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault()
+        ev.stopPropagation?.()
+        setChConfigEditorOpen(false)
+      }
     })
   }
 

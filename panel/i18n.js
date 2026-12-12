@@ -138,13 +138,19 @@
       runningLabel: '运行中',
       cacheHealthTitle: '缓存保鲜预警',
       cacheRunning: '正在对话 · 缓存热',
-      cacheAdviceCompact: '上下文较大，建议先执行 /compact 压缩或新开会话，省额度',
       cacheEstimateNoteTitle: '上下文 token 量来自本机真实日志；缓存保鲜时长与费用为按设定时间和模型公开单价估算，仅供参考。',
       cacheHeroCold: '⚠缓存已过',
       cacheAlertOn: '缓存预警: 开',
       cacheAlertOff: '缓存预警: 关',
       cacheAlertOnTitle: '缓存过期预警已开启（点击关闭，恢复精简视图）',
-      cacheAlertOffTitle: '缓存过期预警已关闭（点击开启保鲜倒计时与重算提示）'
+      cacheAlertOffTitle: '缓存过期预警已关闭（点击开启保鲜倒计时与重算提示）',
+      chFieldThreshold: '提醒阈值 (k tokens)',
+      chFieldThresholdPlaceholder: '0 = 关闭提醒',
+      chFieldWindow: '保鲜窗口 (分钟)',
+      chFieldWindowPlaceholder: '0 = 按模型自动',
+      chEditorHint: '窗口 0 = 自动（AGY/Gemini 10m，其余 5m）· 阈值 0 = 关闭',
+      chSaveBtn: '保存',
+      chResetBtn: '默认'
     },
     en: {
       htmlLang: 'en',
@@ -251,13 +257,19 @@
       runningLabel: 'Running',
       cacheHealthTitle: 'Cache Freshness',
       cacheRunning: 'Active · Cache Hot',
-      cacheAdviceCompact: 'Large context — run /compact or start a new chat first to save quota',
       cacheEstimateNoteTitle: 'Context tokens come from local session logs; cache window and cost are estimates based on configured window and public model pricing.',
       cacheHeroCold: '⚠Cold',
       cacheAlertOn: 'Cache Alert: On',
       cacheAlertOff: 'Cache Alert: Off',
       cacheAlertOnTitle: 'Cache expiry warning is On (click to turn off)',
-      cacheAlertOffTitle: 'Cache expiry warning is Off (click to turn on)'
+      cacheAlertOffTitle: 'Cache expiry warning is Off (click to turn on)',
+      chFieldThreshold: 'Alert threshold (k)',
+      chFieldThresholdPlaceholder: '0 = off',
+      chFieldWindow: 'Cache window (min)',
+      chFieldWindowPlaceholder: '0 = auto by agent',
+      chEditorHint: 'Window 0 = auto (AGY/Gemini 10m, others 5m) · Threshold 0 = off',
+      chSaveBtn: 'Save',
+      chResetBtn: 'Reset'
     }
   }
 
@@ -462,9 +474,36 @@
     return lang === 'en' ? `Cache Likely Expired · Idle ${idle}` : `缓存可能已过期 · 已间隔 ${idle}`
   }
 
-  function formatCacheTtlNote(ttlMinutes, lang) {
-    const m = Math.max(0, Math.round(Number(ttlMinutes) || 0))
-    return lang === 'en' ? `Est. ${m}m cache window` : `${m} 分钟保鲜估算`
+  function formatCacheTtlNote(effectiveMinutes, isAuto, compactRecommendK, lang) {
+    const m = Math.max(0, Math.round(Number(effectiveMinutes) || 0))
+    const k = Math.max(0, Math.round(Number(compactRecommendK) || 0))
+    if (lang === 'en') {
+      const win = isAuto ? `Auto ${m}m` : `Est. ${m}m`
+      return k > 0 ? `${win} · ${k}k` : `${win} · Off`
+    }
+    const win = isAuto ? `自动 ${m}m` : `${m}m 估算`
+    return k > 0 ? `${win} · 阈值 ${k}k` : `${win} · 提醒关`
+  }
+
+  function formatCacheConfigTitle(effectiveMinutes, isAuto, compactRecommendK, lang) {
+    const m = Math.max(0, Math.round(Number(effectiveMinutes) || 0))
+    const k = Math.max(0, Math.round(Number(compactRecommendK) || 0))
+    const d = dict(lang)
+    if (lang === 'en') {
+      const modeDesc = isAuto ? `Auto · Est. ${m}m window` : `Custom · Est. ${m}m window`
+      const threshDesc = k > 0 ? `alert at ${k}k` : 'alert off'
+      return `${modeDesc} (${threshDesc}) — click to customize. ${d.cacheEstimateNoteTitle}`
+    }
+    const modeDesc = isAuto ? `自动 · ${m} 分钟保鲜估算` : `自定义 · ${m} 分钟保鲜估算`
+    const threshDesc = k > 0 ? `阈值 ${k}k` : '已关闭提醒'
+    return `${modeDesc}（${threshDesc}），点击自定义阈值与窗口。${d.cacheEstimateNoteTitle}`
+  }
+
+  function formatCacheAdviceCompact(compactRecommendK, lang) {
+    const k = Math.max(1, Math.round(Number(compactRecommendK) || 120))
+    return lang === 'en'
+      ? `Above ${k}k alert threshold — run /compact or start a new chat to save quota`
+      : `已超 ${k}k 提醒阈值，建议先执行 /compact 压缩或新开会话，省额度`
   }
 
   function formatCacheResend(status, tokensStr, lang) {
@@ -567,6 +606,8 @@
     formatDurationShort,
     formatCacheStatusText,
     formatCacheTtlNote,
+    formatCacheConfigTitle,
+    formatCacheAdviceCompact,
     formatCacheResend,
     formatCacheCostCompare,
     formatTurnColdBadge,

@@ -59,7 +59,12 @@ export interface CacheHealthInfo {
   idleMs: number
   ttlMs: number
   remainingMs: number
+  /** Configured setting value (0 = Auto by agent, 1..1440 = explicit custom minutes). */
   cacheTtlMinutes: number
+  /** Effective TTL minutes actually applied (auto-resolved per agent or custom). */
+  effectiveTtlMinutes: number
+  /** True when using automatic per-agent default cache window (cacheTtlMinutes === 0). */
+  isAutoTtl: boolean
   compactRecommendK: number
   coldCostUsd: number | null
   warmCostUsd: number | null

@@ -95,24 +95,86 @@ test('computeCacheHealth evaluates all freshness states, TTL boundaries, reasoni
   const t0 = 1_700_000_000_000
   const s = makeSession({ updatedAt: t0 })
 
-  // 1. Disabled when cacheTtlMinutes = 0, enableCacheExpiryWarning = false, or sub-ms float that rounds to 0ms
-  const disabled = computeCacheHealth(s, { nowMs: t0 + 600_000, cacheTtlMinutes: 0, compactRecommendK: 50 })
-  assert.equal(disabled.enabled, false)
-  assert.equal(disabled.status, 'disabled')
-  assert.equal(disabled.suggestCompact, false)
+  // 1. Per-agent Auto TTL (cacheTtlMinutes = 0 -> 10m for Antigravity/Gemini, 5m for others)
+  const autoAgy = computeCacheHealth(makeSession({ source: 'antigravity', updatedAt: t0 }), {
+    nowMs: t0 + 7 * 60_000,
+    cacheTtlMinutes: 0,
+    compactRecommendK: 120
+  })
+  assert.equal(autoAgy.enabled, true)
+  assert.equal(autoAgy.isAutoTtl, true)
+  assert.equal(autoAgy.effectiveTtlMinutes, 10)
+  assert.equal(autoAgy.status, 'warm', '7m idle under 10m Auto Antigravity window stays warm')
 
+  const autoGemini = computeCacheHealth(makeSession({ source: 'gemini', updatedAt: t0 }), {
+    nowMs: t0 + 10 * 60_000,
+    cacheTtlMinutes: 0,
+    compactRecommendK: 120
+  })
+  assert.equal(autoGemini.effectiveTtlMinutes, 10)
+  assert.equal(autoGemini.isAutoTtl, true)
+  assert.equal(autoGemini.status, 'cold')
+
+  for (const src of ['claude', 'codex', 'opencode', 'pi', 'hermes'] as const) {
+    const autoOther = computeCacheHealth(makeSession({ source: src, updatedAt: t0 }), {
+      nowMs: t0 + 6 * 60_000,
+      cacheTtlMinutes: 0,
+      compactRecommendK: 120
+    })
+    assert.equal(autoOther.effectiveTtlMinutes, 5, `${src} Auto TTL must default to 5m`)
+    assert.equal(autoOther.isAutoTtl, true)
+    assert.equal(autoOther.status, 'cold')
+  }
+
+  // Explicit custom TTL overrides Auto for all agents
+  const customAgy = computeCacheHealth(makeSession({ source: 'antigravity', updatedAt: t0 }), {
+    nowMs: t0 + 12 * 60_000,
+    cacheTtlMinutes: 15,
+    compactRecommendK: 120
+  })
+  assert.equal(customAgy.isAutoTtl, false)
+  assert.equal(customAgy.effectiveTtlMinutes, 15)
+  assert.equal(customAgy.status, 'warm')
+
+  // Default 120k threshold: 57.9k does NOT trigger; 125k DOES trigger; custom 80k triggers at 85k; 0 disables
+  const under120k = computeCacheHealth(
+    makeSession({
+      latestContext: { input: 1_900, cached: 55_000, cacheWrite: 0, output: 1_000, reasoning: 0, totalTokens: 57_900, cachePct: 97 }
+    }),
+    { nowMs: t0 + 600_000, cacheTtlMinutes: 0, compactRecommendK: 120 }
+  )
+  assert.equal(under120k.status, 'cold')
+  assert.equal(under120k.suggestCompact, false, '57.9k must not trigger 120k threshold')
+
+  const over120k = computeCacheHealth(
+    makeSession({
+      latestContext: { input: 2_000, cached: 122_000, cacheWrite: 0, output: 1_000, reasoning: 0, totalTokens: 125_000, cachePct: 98 }
+    }),
+    { nowMs: t0 + 600_000, cacheTtlMinutes: 0, compactRecommendK: 120 }
+  )
+  assert.equal(over120k.suggestCompact, true, '125k must trigger 120k threshold')
+
+  const custom80k = computeCacheHealth(
+    makeSession({
+      latestContext: { input: 2_000, cached: 82_000, cacheWrite: 0, output: 1_000, reasoning: 0, totalTokens: 85_000, cachePct: 98 }
+    }),
+    { nowMs: t0 + 600_000, cacheTtlMinutes: 0, compactRecommendK: 80 }
+  )
+  assert.equal(custom80k.suggestCompact, true, '85k must trigger custom 80k threshold')
+
+  // 1b. Disabled ONLY via enableCacheExpiryWarning = false (or sub-ms float that rounds to 0ms)
   const toggledOff = computeCacheHealth(s, {
     nowMs: t0 + 600_000,
     enableCacheExpiryWarning: false,
-    cacheTtlMinutes: 5,
-    compactRecommendK: 50
+    cacheTtlMinutes: 0,
+    compactRecommendK: 120
   })
   assert.equal(toggledOff.enabled, false)
   assert.equal(toggledOff.status, 'disabled')
   assert.equal(toggledOff.remainingMs, 0)
   assert.equal(toggledOff.suggestCompact, false)
 
-  const tinyTtl = computeCacheHealth(s, { nowMs: t0, cacheTtlMinutes: 1e-7, compactRecommendK: 50 })
+  const tinyTtl = computeCacheHealth(s, { nowMs: t0, cacheTtlMinutes: 1e-7, compactRecommendK: 120 })
   assert.equal(tinyTtl.ttlMs, 0)
   assert.equal(tinyTtl.enabled, false)
   assert.equal(tinyTtl.status, 'disabled')
@@ -439,17 +501,17 @@ test('post-hoc cache-miss detection handles full expiry, partial expiry, /compac
   assert.equal(t3.cacheExpiredTokens, 55_900, 'Call 1 cold expiry inside multi-call turn must be caught')
 })
 
-test('worker normalizes cacheTtlMinutes & compactRecommendK and reacts immediately to settings.onDidChange', async () => {
-  assert.equal(normalizeCacheTtlMinutes(undefined), 5)
-  assert.equal(normalizeCacheTtlMinutes(''), 5)
-  assert.equal(normalizeCacheTtlMinutes('   '), 5)
+test('worker normalizes cacheTtlMinutes & compactRecommendK, handles setCacheExpiryConfig RPC, and reacts to settings.onDidChange', async () => {
+  assert.equal(normalizeCacheTtlMinutes(undefined), 0)
+  assert.equal(normalizeCacheTtlMinutes(''), 0)
+  assert.equal(normalizeCacheTtlMinutes('   '), 0)
   assert.equal(normalizeCacheTtlMinutes(0), 0)
   assert.equal(normalizeCacheTtlMinutes(-5), 0)
   assert.equal(normalizeCacheTtlMinutes(2000), 1440)
   assert.equal(normalizeCacheTtlMinutes(15), 15)
 
-  assert.equal(normalizeCompactRecommendK(undefined), 50)
-  assert.equal(normalizeCompactRecommendK('   '), 50)
+  assert.equal(normalizeCompactRecommendK(undefined), 120)
+  assert.equal(normalizeCompactRecommendK('   '), 120)
   assert.equal(normalizeCompactRecommendK(0), 0)
   assert.equal(normalizeCompactRecommendK(-10), 0)
   assert.equal(normalizeCompactRecommendK(9999), 2000)
@@ -457,8 +519,6 @@ test('worker normalizes cacheTtlMinutes & compactRecommendK and reacts immediate
 
   const settingsStore: Record<string, unknown> = {
     language: 'en',
-    cacheTtlMinutes: 5,
-    compactRecommendK: 50,
     enableAntigravity: false,
     enableClaude: false,
     enableCodex: false,
@@ -504,12 +564,30 @@ test('worker normalizes cacheTtlMinutes & compactRecommendK and reacts immediate
   activate(mockOrca)
   try {
     const getState = rpcHandlers.get('getState')!
+    const setConfig = rpcHandlers.get('setCacheExpiryConfig')!
+    assert.ok(setConfig)
+
     const s1 = (await getState(undefined)) as MetricsStatePayload
-    assert.equal(s1.config.cacheTtlMinutes, 5)
-    assert.equal(s1.config.compactRecommendK, 50)
+    assert.equal(s1.config.cacheTtlMinutes, 0)
+    assert.equal(s1.config.compactRecommendK, 120)
     assert.equal(s1.cacheHealth.enabled, true)
+    assert.equal(s1.cacheHealth.isAutoTtl, true)
     assert.equal(s1.cacheHealth.status, 'disabled') // no active session yet
 
+    // RPC validates & clamps custom values and persists to settings
+    const clamped = (await setConfig({ cacheTtlMinutes: 9999, compactRecommendK: -5 })) as MetricsStatePayload
+    assert.equal(clamped.config.cacheTtlMinutes, 1440)
+    assert.equal(clamped.config.compactRecommendK, 0)
+    assert.equal(settingsStore.cacheTtlMinutes, 1440)
+    assert.equal(settingsStore.compactRecommendK, 0)
+
+    const custom = (await setConfig({ cacheTtlMinutes: 12, compactRecommendK: 85 })) as MetricsStatePayload
+    assert.equal(custom.config.cacheTtlMinutes, 12)
+    assert.equal(custom.config.compactRecommendK, 85)
+    assert.equal(custom.cacheHealth.isAutoTtl, false)
+    assert.equal(custom.cacheHealth.effectiveTtlMinutes, 12)
+
+    settingsStore.enableCacheExpiryWarning = false
     settingsStore.cacheTtlMinutes = 0
     settingsStore.compactRecommendK = 120
     for (const fn of settingsListeners) fn()
@@ -635,8 +713,8 @@ test('worker updates status bar immediately when a real session transitions from
     assert.match(lastUpdate.tooltip, /Cache likely expired/)
     assert.match(lastUpdate.tooltip, /try \/compact/)
 
-    // Setting cacheTtlMinutes = 0 via settings.onDidChange immediately clears cold warning on status bar
-    settingsStore.cacheTtlMinutes = 0
+    // Setting enableCacheExpiryWarning = false via settings.onDidChange immediately clears cold warning on status bar
+    settingsStore.enableCacheExpiryWarning = false
     for (const fn of settingsListeners) fn()
     await new Promise((r) => setTimeout(r, 30))
     const clearedUpdate = statusUpdates[statusUpdates.length - 1]
@@ -831,19 +909,19 @@ test('Live Session UI patches Cache Freshness card in place across warm -> expir
     // 1. Warm state rendered in Live card (state-differentiated, plain copy without TTL/冷发)
     assert.equal(getEl('cacheHealthCard').style.display, 'flex')
     assert.match(getEl('chStatusText').textContent, /Cache Warm · ~3m 12s left/)
-    assert.equal(getEl('chTtlNote').textContent, 'Est. 5m cache window')
-    assert.match(getEl('chTtlNote').title, /local session logs/)
+    assert.equal(getEl('chTtlNote').textContent, 'Est. 5m · 50k')
+    assert.match(getEl('chConfigBtn').title, /local session logs/)
     assert.match(getEl('chResendText').textContent, /Current context 61\.7k tokens \(reply soon to keep cache\)/)
     assert.match(getEl('chCostText').textContent, /Hit ~\$0\.02 · Expired ~\$0\.19/)
     assert.equal(getEl('chAdviceBanner').style.display, 'none')
 
-    // 2. Client-side tick transitions warm -> expiring -> cold with suggestCompact banner
+    // 2. Client-side tick transitions warm -> expiring -> cold with objective threshold banner
     ui.renderCacheHealth(warmHealth, t0 + 258_000) // 42s remaining -> expiring
     assert.match(getEl('chStatusText').textContent, /Cache Expiring · ~42s left/)
     assert.match(getEl('chResendText').textContent, /If expired, next reply recomputes ~61\.7k tokens/)
     assert.match(getEl('chCostText').textContent, /Recompute ~\$0\.19 \(vs ~\$0\.02 hit\)/)
     assert.equal(getEl('chAdviceBanner').style.display, 'flex')
-    assert.match(getEl('chAdviceText').textContent, /run \/compact or start a new chat first to save quota/)
+    assert.equal(getEl('chAdviceText').textContent, 'Above 50k alert threshold — run /compact or start a new chat to save quota')
 
     ui.renderCacheHealth(warmHealth, t0 + 12 * 60_000) // idle 12m -> cold
     assert.match(getEl('chStatusText').textContent, /Cache Likely Expired · Idle 12m/)
@@ -859,31 +937,38 @@ test('Live Session UI patches Cache Freshness card in place across warm -> expir
     assert.equal(row._refs.coldBadge.style.display, 'inline-flex')
     assert.equal(row._refs.coldBadge.textContent, 'Cache miss 58.4k')
 
-    // 3b. Running state in ZH & EN
+    // 3b. Running state in ZH & EN + Auto 10m Antigravity header pill
     const runningHealth = computeCacheHealth(
-      { ...sess, running: true },
-      { nowMs: t0 + 5_000, cacheTtlMinutes: 5, compactRecommendK: 50 }
+      { ...sess, source: 'antigravity', running: true },
+      { nowMs: t0 + 5_000, cacheTtlMinutes: 0, compactRecommendK: 120 }
     )
     ui.renderCacheHealth(runningHealth)
     assert.equal(getEl('chStatusText').textContent, 'Active · Cache Hot')
+    assert.equal(getEl('chTtlNote').textContent, 'Auto 10m · 120k')
     assert.match(getEl('chResendText').textContent, /reuses cache while active/)
     assert.match(getEl('chCostText').textContent, /Hit ~\$0\.02 · Expired ~\$0\.19/)
 
     ui.applyPanelLanguage('zh', 'zh')
     ui.renderCacheHealth(runningHealth)
     assert.equal(getEl('chStatusText').textContent, '正在对话 · 缓存热')
-    assert.equal(getEl('chTtlNote').textContent, '5 分钟保鲜估算')
-    assert.match(getEl('chTtlNote').title, /本机真实日志/)
+    assert.equal(getEl('chTtlNote').textContent, '自动 10m · 阈值 120k')
+    assert.match(getEl('chConfigBtn').title, /本机真实日志/)
     assert.match(getEl('chResendText').textContent, /当前上下文 61\.7k tokens（继续聊可直接复用缓存）/)
     assert.match(getEl('chCostText').textContent, /命中约 \$0\.02 · 过期重算约 \$0\.19/)
+
+    // 3c. Inline editor opens with current config and background ticks do NOT clobber typed input
+    ui.setChConfigEditorOpen(true)
+    assert.equal(getEl('chConfigEditor').style.display, 'flex')
+    getEl('chCompactInput').value = '85'
+    getEl('chTtlInput').value = '12'
+    ui.renderCacheHealth(runningHealth)
+    assert.equal(getEl('chCompactInput').value, '85', 'background tick must not overwrite user input')
+    assert.equal(getEl('chTtlInput').value, '12', 'background tick must not overwrite user input')
+    ui.setChConfigEditorOpen(false)
+    assert.equal(getEl('chConfigEditor').style.display, 'none')
     ui.applyPanelLanguage('en', 'en')
 
-    // 4. Disabled when cacheTtlMinutes = 0 hides the card cleanly
-    const off = computeCacheHealth(sess, { nowMs: t0 + 12 * 60_000, cacheTtlMinutes: 0, compactRecommendK: 50 })
-    ui.renderCacheHealth(off)
-    assert.equal(getEl('cacheHealthCard').style.display, 'none')
-
-    // 5. Disabling enableCacheExpiryWarning hides card, hides turn cache-miss badges, and updates toggle button
+    // 4. Disabling enableCacheExpiryWarning hides card, hides turn cache-miss badges, and updates toggle button
     const toggledOffHealth = computeCacheHealth(sess, {
       nowMs: t0 + 12 * 60_000,
       enableCacheExpiryWarning: false,

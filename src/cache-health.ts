@@ -1,5 +1,6 @@
 import { estimateColdVsWarmCost, estimateCostUsd, lookupModelPrice } from './pricing.ts'
 import type {
+  AgentSource,
   CacheFreshnessStatus,
   CacheHealthInfo,
   ResolvedLanguage,
@@ -9,6 +10,31 @@ import type {
 
 export { estimateColdVsWarmCost, estimateCostUsd, lookupModelPrice }
 export type { CacheFreshnessStatus, CacheHealthInfo }
+
+export const DEFAULT_CACHE_TTL_MINUTES = 0
+export const DEFAULT_COMPACT_RECOMMEND_K = 120
+
+export function defaultAutoCacheTtlMinutes(source?: AgentSource | null): number {
+  if (source === 'antigravity' || source === 'gemini') return 10
+  return 5
+}
+
+export function resolveEffectiveCacheTtl(
+  configuredMinutes: number,
+  source?: AgentSource | null
+): { effectiveTtlMinutes: number; isAutoTtl: boolean } {
+  const safe = Number.isFinite(configuredMinutes) ? Math.max(0, configuredMinutes) : 0
+  if (safe === 0) {
+    return {
+      effectiveTtlMinutes: defaultAutoCacheTtlMinutes(source),
+      isAutoTtl: true
+    }
+  }
+  return {
+    effectiveTtlMinutes: safe,
+    isAutoTtl: false
+  }
+}
 
 export interface ComputeCacheHealthOptions {
   nowMs?: number
@@ -58,14 +84,18 @@ export function computeCacheHealth(
   const cacheTtlMinutes =
     typeof opts.cacheTtlMinutes === 'number' && Number.isFinite(opts.cacheTtlMinutes)
       ? Math.max(0, opts.cacheTtlMinutes)
-      : 0
+      : DEFAULT_CACHE_TTL_MINUTES
   const compactRecommendK =
     typeof opts.compactRecommendK === 'number' && Number.isFinite(opts.compactRecommendK)
       ? Math.max(0, opts.compactRecommendK)
-      : 0
+      : DEFAULT_COMPACT_RECOMMEND_K
 
   const featureEnabled = opts.enableCacheExpiryWarning !== false
-  const ttlMs = Math.round(cacheTtlMinutes * 60_000)
+  const { effectiveTtlMinutes, isAutoTtl } = resolveEffectiveCacheTtl(
+    cacheTtlMinutes,
+    session?.source
+  )
+  const ttlMs = Math.round(effectiveTtlMinutes * 60_000)
   const enabled = featureEnabled && ttlMs > 0
   const coldResendTokens = computeColdResendTokens(session)
   const lastActivityAt = session
@@ -112,6 +142,8 @@ export function computeCacheHealth(
     ttlMs,
     remainingMs,
     cacheTtlMinutes,
+    effectiveTtlMinutes,
+    isAutoTtl,
     compactRecommendK,
     coldCostUsd: costEst ? costEst.coldCostUsd : null,
     warmCostUsd: costEst ? costEst.warmCostUsd : null,
