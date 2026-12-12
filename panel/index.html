@@ -192,17 +192,61 @@
 
     <!-- ========== View 2: Live Session ========== -->
     <div id="liveView" class="view-pane" style="display:none">
-      <!-- Scope toggle & status bar prefix -->
+      <!-- Cache Freshness & Cold-Start Recompute Warning -->
+      <section class="card cache-health-card" id="cacheHealthCard" style="display:none" aria-live="polite">
+        <div class="ch-head">
+          <span class="ch-pill" id="chStatusPill">
+            <span class="ch-dot" id="chStatusDot" aria-hidden="true"></span>
+            <span id="chStatusText">--</span>
+          </span>
+          <button class="ch-config-btn" id="chConfigBtn" type="button" aria-expanded="false">
+            <span id="chTtlNote"></span>
+            <span class="ch-gear" aria-hidden="true">⚙</span>
+          </button>
+        </div>
+        <div class="ch-metrics">
+          <span class="ch-resend" id="chResendText"></span>
+          <span class="ch-cost muted" id="chCostText" style="display:none"></span>
+        </div>
+        <div class="ch-advice" id="chAdviceBanner" style="display:none">
+          <span class="ch-advice-icon" aria-hidden="true">⚠</span>
+          <span id="chAdviceText"></span>
+        </div>
+        <div class="ch-editor" id="chConfigEditor" style="display:none">
+          <div class="ch-editor-grid">
+            <label class="ch-field">
+              <span class="ch-field-label" data-i18n="chFieldThreshold">Alert threshold (k)</span>
+              <input class="ch-input" id="chCompactInput" type="number" min="0" max="2000" step="10" inputmode="numeric" placeholder="0 = off">
+            </label>
+            <label class="ch-field">
+              <span class="ch-field-label" data-i18n="chFieldWindow">Cache window (min)</span>
+              <input class="ch-input" id="chTtlInput" type="number" min="0" max="1440" step="1" inputmode="numeric" placeholder="0 = auto">
+            </label>
+          </div>
+          <div class="ch-editor-foot">
+            <span class="ch-editor-hint muted" id="chEditorHint" data-i18n="chEditorHint">Window 0 = auto by model (DeepSeek 60m · Gemini 10m · others 5m) · 0k = off</span>
+            <div class="ch-editor-actions">
+              <button class="btn-icon ch-editor-btn" id="chResetBtn" type="button" data-i18n="chResetBtn">Reset</button>
+              <button class="btn-icon toggle-pill on ch-editor-btn" id="chSaveBtn" type="button" data-i18n="chSaveBtn">Save</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Scope toggle, cache warning toggle & status bar prefix -->
       <section class="controls">
         <div class="seg-ctrl" id="scopeCtrl">
           <button data-scope="session" data-i18n="scopeSession" class="on">Session</button>
           <button data-scope="turn" data-i18n="scopeTurn">Last Turn</button>
           <button data-scope="context" data-i18n="scopeContext">Context</button>
         </div>
-        <label class="chk">
-          <input type="checkbox" id="prefixChk">
-          <span data-i18n="prefixLabel">Agent prefix in status bar</span>
-        </label>
+        <div class="controls-right">
+          <button class="btn-icon toggle-pill cache-alert-btn on" id="cacheAlertToggleBtn" type="button" title="Cache expiry warning is On (click to turn off)">Cache Alert: On</button>
+          <label class="chk">
+            <input type="checkbox" id="prefixChk">
+            <span data-i18n="prefixLabel">Agent prefix in status bar</span>
+          </label>
+        </div>
       </section>
 
       <!-- Active session summary -->
@@ -239,7 +283,10 @@
       <!-- Turn breakdown -->
       <section class="card">
         <div class="sec-hd">
-          <span data-i18n="turnBreakdownTitle">Turn Breakdown</span>
+          <div class="sec-hd-left">
+            <span data-i18n="turnBreakdownTitle">Turn Breakdown</span>
+            <span class="turn-miss-summary" id="turnMissSummary" style="display:none"></span>
+          </div>
           <span class="muted" id="turnSummary"></span>
         </div>
         <div class="turn-list" id="turnList">

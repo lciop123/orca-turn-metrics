@@ -19,7 +19,11 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
   if (!st) return null
   const sig = `${st.size}:${Math.round(st.mtimeMs)}`
   const hit = geminiCache.get(filePath)
-  if (hit && hit.sig === sig) return hit.session
+  if (hit && hit.sig === sig) {
+    return hit.session
+      ? { ...hit.session, running: Date.now() - hit.session.updatedAt < 8000 }
+      : null
+  }
 
   let doc: Record<string, unknown>
   try {
@@ -106,7 +110,7 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
 
   if (geminiCache.size > 150) geminiCache.clear()
   geminiCache.set(filePath, { sig, session })
-  return session
+  return session ? { ...session } : null
 }
 
 export function scanGeminiSessions(

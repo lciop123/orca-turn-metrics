@@ -282,10 +282,15 @@ export function scanHermesDb(
   const cacheKey = `${normFsPath(dbPath)}|${limit}|${maxAgeMs}`
   const hit = hermesDbCache.get(cacheKey)
   if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 10_000)) {
-    return hit.sessions
+    const nowMs = Date.now()
+    return hit.sessions.map((s) => ({
+      ...s,
+      running: s.running && nowMs - s.updatedAt < 15_000
+    }))
   }
 
-  const dbMtimeMs = Math.round(mainSt.mtimeMs)
+  const walSt = statSafe(`${dbPath}-wal`)
+  const dbMtimeMs = Math.round(Math.max(mainSt.mtimeMs, walSt?.mtimeMs || 0))
   let db: any
   try {
     const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o: object) => any }
@@ -531,6 +536,7 @@ export function scanHermesDb(
         turnCount > 0 ? turnCount : Math.max(0, Math.ceil(num(row.message_count) / 2))
 
       const steps: RawStep[] = [...msgSteps]
+      let usedSyntheticWeights = false
       if (steps.length > 0 && sessUsage.hasBreakdown) {
         // Reconcile if session totals are strictly larger than recorded per-message sums
         const sumIn = steps.reduce((a, s) => a + s.input, 0)
@@ -563,6 +569,7 @@ export function scanHermesDb(
           const weights = fallbackTurns.map((t) => t.weight)
           const hasExplicitWeights = fallbackTurns.some((t) => t.weight > 1)
           if (fallbackTurns.length === 1 || hasExplicitWeights) {
+            usedSyntheticWeights = true
             const ins = distributeByWeights(sessUsage.input, weights)
             const cacheds = distributeByWeights(sessUsage.cached, weights)
             const writes = distributeByWeights(sessUsage.cacheWrite, weights)
@@ -632,7 +639,8 @@ export function scanHermesDb(
         updatedAt: effectiveUpdatedAt,
         running,
         turnCount: effectiveTurnCount,
-        steps
+        steps,
+        skipCacheExpiryDetection: usedSyntheticWeights
       })
       if (built) {
         out.push(built)
@@ -652,7 +660,7 @@ export function scanHermesDb(
       hasRunning: sliced.some((s) => s.running),
       sessions: sliced
     })
-    return sliced
+    return sliced.map((s) => ({ ...s }))
   } catch {
     return []
   } finally {
@@ -671,7 +679,11 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
   if (!st) return null
   const sig = `${st.size}:${Math.round(st.mtimeMs)}`
   const hit = hermesFileCache.get(filePath)
-  if (hit && hit.sig === sig) return hit.session
+  if (hit && hit.sig === sig) {
+    return hit.session
+      ? { ...hit.session, running: Date.now() - hit.session.updatedAt < 10_000 }
+      : null
+  }
 
   let raw = ''
   try {
@@ -827,7 +839,7 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
 
   if (hermesFileCache.size > 150) hermesFileCache.clear()
   hermesFileCache.set(filePath, { sig, session })
-  return session
+  return session ? { ...session } : null
 }
 
 export function scanHermesSessions(

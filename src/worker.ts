@@ -6,6 +6,11 @@ import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { collectAllSessions } from './adapters/index.ts'
 import { defaultHomeDir, normFsPath } from './adapters/common.ts'
 import {
+  DEFAULT_CACHE_TTL_MINUTES,
+  DEFAULT_COMPACT_RECOMMEND_K,
+  computeCacheHealth
+} from './cache-health.ts'
+import {
   buildUsageHistory,
   normalizeHistoryRange,
   type KnownProjectInfo,
@@ -15,7 +20,8 @@ import {
 import {
   loadOrcaDomainIndex,
   normalizeNativeIdVariants,
-  resolveWorkspaceDomainMatch
+  resolveWorkspaceDomainMatch,
+  workspaceLookupKeys
 } from './orca-domain.ts'
 import {
   buildStatusBarTooltip,
@@ -34,6 +40,7 @@ import {
 import {
   clampStatusBarText,
   formatStatusBarText,
+  type CacheHealthInfo,
   type ClickOpenMode,
   type HistoryRange,
   type MetricsStatePayload,
@@ -50,6 +57,15 @@ const ITEM_ID = 'metrics'
 const PANEL_ID = 'turn-metrics'
 const PANEL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'panel')
 const ACTIVE_LIVE_POLL_MS = 1000
+const HOST_WORKING_MAX_STALE_MS = 120_000
+const HOST_RUNTIME_MAX_STALE_MS = 30_000
+
+function sameOrcaWorkspace(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false
+  const keysA = workspaceLookupKeys(a)
+  const keysB = new Set(workspaceLookupKeys(b))
+  return keysA.some((k) => keysB.has(k))
+}
 
 export function computePollDelayMs(
   pollIntervalSec: number,
@@ -72,6 +88,9 @@ function defaultConfig(): PluginConfig {
     language: 'auto',
     showAgentPrefix: false,
     pollIntervalSec: 3,
+    enableCacheExpiryWarning: true,
+    cacheTtlMinutes: DEFAULT_CACHE_TTL_MINUTES,
+    compactRecommendK: DEFAULT_COMPACT_RECOMMEND_K,
     opencodeDbPath: '',
     piSessionsPath: '',
     hermesStatePath: '',
@@ -115,9 +134,27 @@ function normalizePollSec(v: unknown): number {
   return Math.min(60, Math.max(2, Math.round(n)))
 }
 
-function computeTone(session: SessionMetrics | null): MetricsStatePayload['statusBarTone'] {
+export function normalizeCacheTtlMinutes(v: unknown): number {
+  if (v == null || (typeof v === 'string' && v.trim() === '')) return DEFAULT_CACHE_TTL_MINUTES
+  const n = Number(v)
+  if (!Number.isFinite(n)) return DEFAULT_CACHE_TTL_MINUTES
+  return Math.min(1440, Math.max(0, Math.round(n)))
+}
+
+export function normalizeCompactRecommendK(v: unknown): number {
+  if (v == null || (typeof v === 'string' && v.trim() === '')) return DEFAULT_COMPACT_RECOMMEND_K
+  const n = Number(v)
+  if (!Number.isFinite(n)) return DEFAULT_COMPACT_RECOMMEND_K
+  return Math.min(2000, Math.max(0, Math.round(n)))
+}
+
+function computeTone(
+  session: SessionMetrics | null,
+  cacheHealth?: CacheHealthInfo | null
+): MetricsStatePayload['statusBarTone'] {
   if (!session) return 'neutral'
   if (session.running || session.latestTurn?.live) return 'success'
+  if (cacheHealth?.status === 'cold') return 'warning'
   const tps = session.latestTurn?.tps
   if (tps != null && tps >= 100) return 'success'
   if (Date.now() - session.updatedAt < 120_000) return 'accent'
@@ -184,6 +221,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         language: normalizeLanguage(s.language),
         showAgentPrefix: Boolean(s.showAgentPrefix),
         pollIntervalSec: normalizePollSec(s.pollIntervalSec),
+        enableCacheExpiryWarning: s.enableCacheExpiryWarning !== false,
+        cacheTtlMinutes: normalizeCacheTtlMinutes(s.cacheTtlMinutes),
+        compactRecommendK: normalizeCompactRecommendK(s.compactRecommendK),
         opencodeDbPath: typeof s.opencodeDbPath === 'string' ? s.opencodeDbPath : '',
         piSessionsPath: typeof s.piSessionsPath === 'string' ? s.piSessionsPath : '',
         hermesStatePath: typeof s.hermesStatePath === 'string' ? s.hermesStatePath : '',
@@ -206,14 +246,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   const resolveHostContext = async (): Promise<{
     focusedWorkspace: MetricsStatePayload['focusedWorkspace']
     focusedHint: FocusedSessionHint | null
-    runningPrefixes: Set<string>
+    workingPrefixes: Set<string>
+    runtimeSessionPrefixes: Set<string>
     workspaceSessionPrefixes: Set<string>
     terminalSessionMap: Map<string, string>
     isSharedPathWorkspace: boolean
   }> => {
     let focusedWorkspace: MetricsStatePayload['focusedWorkspace'] = null
     let focusedHint: FocusedSessionHint | null = null
-    const runningPrefixes = new Set<string>()
+    const workingPrefixes = new Set<string>()
+    const runtimeSessionPrefixes = new Set<string>()
     const workspaceSessionPrefixes = new Set<string>()
     const terminalSessionMap = new Map<string, string>()
     let isSharedPathWorkspace = false
@@ -256,14 +298,19 @@ export default function activate(orca: OrcaWorkerApi): void {
           .call('agents.list', focusedWorkspace?.id ? { workspaceId: focusedWorkspace.id } : undefined)
           .catch(() => null)
         for (const a of ag?.agents || []) {
+          const agentWsId = typeof (a as any).workspaceId === 'string' ? (a as any).workspaceId : undefined
+          if (focusedWorkspace?.id && agentWsId && !sameOrcaWorkspace(agentWsId, focusedWorkspace.id)) {
+            continue
+          }
           if (a.terminalId && a.sessionId) {
             terminalSessionMap.set(a.terminalId, a.sessionId)
           }
           if (a.sessionId) {
             for (const v of normalizeNativeIdVariants(a.sessionId)) {
               workspaceSessionPrefixes.add(v)
-              if (a.state === 'working' || a.state === 'blocked' || a.state === 'waiting') {
-                runningPrefixes.add(v)
+              // Only 'working' means actively generating a turn; 'waiting' and 'blocked' are idle/paused tabs.
+              if (a.state === 'working') {
+                workingPrefixes.add(v)
               }
             }
           }
@@ -278,11 +325,15 @@ export default function activate(orca: OrcaWorkerApi): void {
           )
           .catch(() => null)
         for (const s of sl?.sessions || []) {
+          const inFocused =
+            !focusedWorkspace?.id ||
+            !s.workspaceId ||
+            sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)
           for (const v of normalizeNativeIdVariants(s.sessionId)) {
-            if (focusedWorkspace?.id && s.workspaceId === focusedWorkspace.id) {
+            if (focusedWorkspace?.id && s.workspaceId && sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)) {
               workspaceSessionPrefixes.add(v)
             }
-            if (s.running) runningPrefixes.add(v)
+            if (s.running && inFocused) runtimeSessionPrefixes.add(v)
           }
         }
       }
@@ -293,7 +344,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return {
       focusedWorkspace,
       focusedHint,
-      runningPrefixes,
+      workingPrefixes,
+      runtimeSessionPrefixes,
       workspaceSessionPrefixes,
       terminalSessionMap,
       isSharedPathWorkspace
@@ -389,7 +441,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       state.followMode,
       state.config.clickOpenMode,
       state.focusedWorkspace?.name,
-      state.resolvedLanguage
+      state.resolvedLanguage,
+      state.cacheHealth
     )
     const sig = `${text}\n${state.statusBarTone}\n${tooltip}`
     if (sig !== lastBarSig) {
@@ -424,20 +477,31 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const applyConfigToLastState = (): MetricsStatePayload | null => {
     if (!lastState) return null
+    const nowMs = Date.now()
     const resolvedLanguage = getResolvedLanguage()
+    const cacheHealth = computeCacheHealth(lastState.active, {
+      nowMs,
+      enableCacheExpiryWarning: config.enableCacheExpiryWarning,
+      cacheTtlMinutes: config.cacheTtlMinutes,
+      compactRecommendK: config.compactRecommendK
+    })
     const statusBarText = formatStatusBarText(
       lastState.active,
       config.tokenScope,
       config.showAgentPrefix,
-      resolvedLanguage
+      resolvedLanguage,
+      cacheHealth
     )
+    const statusBarTone = computeTone(lastState.active, cacheHealth)
     const nextState: MetricsStatePayload = {
       ...lastState,
-      updatedAt: Date.now(),
+      updatedAt: nowMs,
       config: { ...config, enabledSources: { ...config.enabledSources } },
       resolvedLanguage,
       pinnedKey,
-      statusBarText
+      cacheHealth,
+      statusBarText,
+      statusBarTone
     }
     lastState = nextState
     pushStatusBar(nextState)
@@ -458,7 +522,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         const {
           focusedWorkspace,
           focusedHint,
-          runningPrefixes,
+          workingPrefixes,
+          runtimeSessionPrefixes,
           workspaceSessionPrefixes,
           terminalSessionMap,
           isSharedPathWorkspace
@@ -469,11 +534,23 @@ export default function activate(orca: OrcaWorkerApi): void {
         const strictWorkspaceIsolation =
           Boolean(focusedWorkspace?.id) && (domainMatch.hasWorkspaceRecord || isSharedPathWorkspace)
 
-        const sessions = collectAllSessions(config, homeDir, 24, domainMatch.nativeIds)
-
-        for (const s of sessions) {
-          if (matchesSessionIdSet(s, runningPrefixes)) s.running = true
-        }
+        const scanNowMs = Date.now()
+        const sessions = collectAllSessions(config, homeDir, 24, domainMatch.nativeIds).map((s) => {
+          const lastAct = Math.max(
+            s.updatedAt || 0,
+            s.latestTurn?.endedAt || 0,
+            s.latestTurn?.startedAt || 0
+          )
+          const ageMs = lastAct > 0 ? Math.max(0, scanNowMs - lastAct) : Number.POSITIVE_INFINITY
+          const hostWorking =
+            ageMs < HOST_WORKING_MAX_STALE_MS && matchesSessionIdSet(s, workingPrefixes)
+          const hostRuntimeActive =
+            ageMs < HOST_RUNTIME_MAX_STALE_MS && matchesSessionIdSet(s, runtimeSessionPrefixes)
+          return {
+            ...s,
+            running: s.running || hostWorking || hostRuntimeActive
+          }
+        })
         sessions.sort((a, b) => {
           if (a.running !== b.running) return a.running ? -1 : 1
           return b.updatedAt - a.updatedAt
@@ -492,6 +569,9 @@ export default function activate(orca: OrcaWorkerApi): void {
         const { session: active, followMode } = pickActiveSession(sessions, {
           pinnedKey,
           ...focusScopeOpts,
+          hasFocusedWorkspace: Boolean(focusedWorkspace?.id || focusedWorkspace?.path),
+          activeTabOrcaSessionId: domainMatch.activeTabOrcaSessionId,
+          activeTabNativeIds: domainMatch.activeTabNativeIds,
           focusedHint,
           terminalSessionMap,
           lastEventSessionId
@@ -501,17 +581,25 @@ export default function activate(orca: OrcaWorkerApi): void {
           ...config,
           enabledSources: { ...config.enabledSources }
         }
+        const nowMs = Date.now()
         const resolvedLanguage = getResolvedLanguage()
+        const cacheHealth = computeCacheHealth(active, {
+          nowMs,
+          enableCacheExpiryWarning: liveConfig.enableCacheExpiryWarning,
+          cacheTtlMinutes: liveConfig.cacheTtlMinutes,
+          compactRecommendK: liveConfig.compactRecommendK
+        })
         const statusBarText = formatStatusBarText(
           active,
           liveConfig.tokenScope,
           liveConfig.showAgentPrefix,
-          resolvedLanguage
+          resolvedLanguage,
+          cacheHealth
         )
-        const statusBarTone = computeTone(active)
+        const statusBarTone = computeTone(active, cacheHealth)
 
         const state: MetricsStatePayload = {
-          updatedAt: Date.now(),
+          updatedAt: nowMs,
           focusedWorkspace,
           config: liveConfig,
           resolvedLanguage,
@@ -519,6 +607,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           pinnedKey,
           followMode,
           active,
+          cacheHealth,
           sessions: orderedSessions.slice(0, 24),
           statusBarText,
           statusBarTone
@@ -624,11 +713,47 @@ export default function activate(orca: OrcaWorkerApi): void {
     return buildUsageHistory(merged, range, now, catalog)
   }
 
+  const refreshStateFreshness = (state: MetricsStatePayload): MetricsStatePayload => {
+    const nowMs = Date.now()
+    const cacheHealth = computeCacheHealth(state.active, {
+      nowMs,
+      enableCacheExpiryWarning: state.config.enableCacheExpiryWarning,
+      cacheTtlMinutes: state.config.cacheTtlMinutes,
+      compactRecommendK: state.config.compactRecommendK
+    })
+    const statusBarText = formatStatusBarText(
+      state.active,
+      state.config.tokenScope,
+      state.config.showAgentPrefix,
+      state.resolvedLanguage,
+      cacheHealth
+    )
+    const statusBarTone = computeTone(state.active, cacheHealth)
+    return {
+      ...state,
+      updatedAt: nowMs,
+      cacheHealth,
+      statusBarText,
+      statusBarTone
+    }
+  }
+
   const handleRpc = async (name: string, input?: unknown): Promise<unknown> => {
     const rec = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
     switch (name) {
-      case 'getState':
-        return cleanJson(lastState || (await refresh()))
+      case 'getState': {
+        if (!lastState) return cleanJson(await refresh())
+        if (
+          (lastState.active?.running || lastState.active?.latestTurn?.live) &&
+          Date.now() - lastState.updatedAt > 2000
+        ) {
+          return cleanJson(await refresh())
+        }
+        const fresh = refreshStateFreshness(lastState)
+        lastState = fresh
+        pushStatusBar(fresh)
+        return cleanJson(fresh)
+      }
       case 'refresh':
         historyCache = null
         return cleanJson(await refresh())
@@ -643,23 +768,32 @@ export default function activate(orca: OrcaWorkerApi): void {
             ? lastState.sessions.find((s) => s.key === pinnedKey) || null
             : null
           if (pinned) {
+            const nowMs = Date.now()
             const resolvedLanguage = getResolvedLanguage()
+            const cacheHealth = computeCacheHealth(pinned, {
+              nowMs,
+              enableCacheExpiryWarning: config.enableCacheExpiryWarning,
+              cacheTtlMinutes: config.cacheTtlMinutes,
+              compactRecommendK: config.compactRecommendK
+            })
             const statusBarText = formatStatusBarText(
               pinned,
               config.tokenScope,
               config.showAgentPrefix,
-              resolvedLanguage
+              resolvedLanguage,
+              cacheHealth
             )
             lastState = {
               ...lastState,
-              updatedAt: Date.now(),
+              updatedAt: nowMs,
               resolvedLanguage,
               pinnedKey,
               selectedKey: pinned.key,
               followMode: 'pinned',
               active: pinned,
+              cacheHealth,
               statusBarText,
-              statusBarTone: computeTone(pinned)
+              statusBarTone: computeTone(pinned, cacheHealth)
             }
             pushStatusBar(lastState)
             broadcastState(lastState)
@@ -707,6 +841,36 @@ export default function activate(orca: OrcaWorkerApi): void {
         config = { ...config, clickOpenMode: next }
         const immediate = applyConfigToLastState()
         await orca.settings.set('clickOpenMode', next).catch(() => undefined)
+        return cleanJson(immediate || (await refresh()))
+      }
+      case 'setCacheExpiryWarningEnabled': {
+        await initialSettingsReady
+        const next = Boolean(rec.enabled)
+        config = { ...config, enableCacheExpiryWarning: next }
+        const immediate = applyConfigToLastState()
+        await orca.settings.set('enableCacheExpiryWarning', next).catch(() => undefined)
+        return cleanJson(immediate || (await refresh()))
+      }
+      case 'setCacheExpiryConfig': {
+        await initialSettingsReady
+        const nextTtl =
+          rec.cacheTtlMinutes !== undefined
+            ? normalizeCacheTtlMinutes(rec.cacheTtlMinutes)
+            : config.cacheTtlMinutes
+        const nextCompact =
+          rec.compactRecommendK !== undefined
+            ? normalizeCompactRecommendK(rec.compactRecommendK)
+            : config.compactRecommendK
+        config = {
+          ...config,
+          cacheTtlMinutes: nextTtl,
+          compactRecommendK: nextCompact
+        }
+        const immediate = applyConfigToLastState()
+        await Promise.all([
+          orca.settings.set('cacheTtlMinutes', nextTtl).catch(() => undefined),
+          orca.settings.set('compactRecommendK', nextCompact).catch(() => undefined)
+        ])
         return cleanJson(immediate || (await refresh()))
       }
       case 'togglePopover':
@@ -775,6 +939,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     'setLanguage',
     'togglePrefix',
     'setClickOpenMode',
+    'setCacheExpiryWarningEnabled',
+    'setCacheExpiryConfig',
     'togglePopover',
     'panelPong',
     'reportHostTheme',

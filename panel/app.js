@@ -548,6 +548,7 @@ let initialTabApplied = false
 let popoverAutoClose = true
 let popoverPinned = false
 let currentClickMode = 'sidebar'
+let currentCacheAlertEnabled = true
 let lastState = null
 let lastHistory = null
 let selectedHeatmapDay = null
@@ -564,6 +565,11 @@ let colorCanvasCtx = null
 let themeObserver = null
 let launchFeedbackTimer = null
 let revealCleanupTimer = null
+let cacheHealthBase = null
+let cacheHealthClockOffset = 0
+let lastCacheHealthSyncAt = 0
+let cacheHealthTimer = null
+let chConfigOpen = false
 const cleanupCallbacks = []
 const pageMountedAt = Date.now()
 
@@ -757,6 +763,22 @@ function applyStaticTranslations() {
     setTextIfChanged(modeBtn, isPop ? d.popoverModeOn : d.popoverModeOff)
     setTitleIfChanged(modeBtn, d.popoverModeTitle)
   }
+
+  const cacheAlertBtn = el('cacheAlertToggleBtn')
+  if (cacheAlertBtn) {
+    setTextIfChanged(cacheAlertBtn, currentCacheAlertEnabled ? d.cacheAlertOn : d.cacheAlertOff)
+    setTitleIfChanged(
+      cacheAlertBtn,
+      currentCacheAlertEnabled ? d.cacheAlertOnTitle : d.cacheAlertOffTitle
+    )
+    setAttrIfChanged(cacheAlertBtn, 'aria-pressed', currentCacheAlertEnabled ? 'true' : 'false')
+    cacheAlertBtn.classList.toggle('on', currentCacheAlertEnabled)
+  }
+
+  const compactInput = el('chCompactInput')
+  if (compactInput) setAttrIfChanged(compactInput, 'placeholder', d.chFieldThresholdPlaceholder)
+  const ttlInput = el('chTtlInput')
+  if (ttlInput) setAttrIfChanged(ttlInput, 'placeholder', d.chFieldWindowPlaceholder)
 
   const launchBtn = el('launchPopoverBtn')
   if (launchBtn) {
@@ -1039,7 +1061,11 @@ function setMainTab(tab, opts = {}) {
   }
   syncHeaderTitle()
   if (activeMainTab === 'history') {
+    stopCacheHealthTimer()
     void loadHistory(false)
+  } else {
+    renderCacheHealth(cacheHealthBase)
+    syncCacheHealthTimer()
   }
 }
 
@@ -1867,6 +1893,267 @@ function renderHistory(data, opts = {}) {
   renderModels(data.models || [], data.agents || [], { animateReveal, immediate })
 }
 
+/* ========== Cache Freshness Card & Live 1s Countdown ========== */
+
+function computeClientCacheHealth(base, nowMs) {
+  if (
+    !base ||
+    !base.enabled ||
+    base.status === 'disabled' ||
+    !(base.coldResendTokens > 0) ||
+    !(base.lastActivityAt > 0)
+  ) {
+    return {
+      enabled: Boolean(base && base.enabled),
+      status: 'disabled',
+      coldResendTokens: base?.coldResendTokens || 0,
+      lastActivityAt: base?.lastActivityAt || 0,
+      idleMs: 0,
+      ttlMs: base?.ttlMs || 0,
+      remainingMs: 0,
+      cacheTtlMinutes: base?.cacheTtlMinutes || 0,
+      compactRecommendK: base?.compactRecommendK || 0,
+      coldCostUsd: base?.coldCostUsd ?? null,
+      warmCostUsd: base?.warmCostUsd ?? null,
+      extraCostUsd: base?.extraCostUsd ?? null,
+      suggestCompact: false
+    }
+  }
+
+  const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now() - cacheHealthClockOffset
+  const ttlMs =
+    base.ttlMs > 0
+      ? base.ttlMs
+      : Math.round((base.effectiveTtlMinutes || base.cacheTtlMinutes || 5) * 60_000)
+  const idleMs = Math.max(0, now - base.lastActivityAt)
+  const remainingMs = Math.max(0, ttlMs - idleMs)
+
+  if (base.status === 'running' && idleMs < ttlMs) {
+    return {
+      ...base,
+      status: 'running',
+      ttlMs,
+      idleMs,
+      remainingMs: ttlMs,
+      suggestCompact: false
+    }
+  }
+
+  let status
+  if (idleMs >= ttlMs) {
+    status = 'cold'
+  } else if (remainingMs > 0 && remainingMs <= Math.min(60_000, ttlMs * 0.25)) {
+    status = 'expiring'
+  } else {
+    status = 'warm'
+  }
+
+  const compactRecommendK = base.compactRecommendK || 0
+  const suggestCompact =
+    compactRecommendK > 0 &&
+    (status === 'cold' || status === 'expiring') &&
+    base.coldResendTokens >= compactRecommendK * 1000
+
+  return {
+    ...base,
+    status,
+    ttlMs,
+    idleMs,
+    remainingMs,
+    suggestCompact
+  }
+}
+
+function renderCacheHealth(baseHealth, nowMsOverride) {
+  const card = el('cacheHealthCard')
+  const heroBar = el('heroBar')
+  const live = computeClientCacheHealth(baseHealth, nowMsOverride)
+  const lang = activeLang
+  const d = I18N.dict(lang)
+
+  const isCold = live.status === 'cold'
+  if (heroBar) {
+    heroBar.classList.toggle('is-cold', isCold)
+  }
+  if (isCold) {
+    tweener.reset('mCache')
+    setTextIfChanged(el('mCache'), d.cacheHeroCold)
+  } else if (lastState && lastState.active) {
+    const scope = lastState.config?.tokenScope || 'session'
+    const { cachePct } = pickScope(lastState.active, scope)
+    const mCache = el('mCache')
+    if (mCache && (mCache.textContent === I18N.dict('en').cacheHeroCold || mCache.textContent === I18N.dict('zh').cacheHeroCold)) {
+      setTextIfChanged(mCache, I18N.formatCacheShort(cachePct, lang))
+    }
+  }
+
+  if (!card) return live
+
+  if (!live.enabled || live.status === 'disabled' || live.coldResendTokens <= 0) {
+    setStylePropIfChanged(card, 'display', 'none')
+    setClassIfChanged(card, 'card cache-health-card')
+    if (chConfigOpen) setChConfigEditorOpen(false)
+    return live
+  }
+
+  setStylePropIfChanged(card, 'display', 'flex')
+  setClassIfChanged(card, `card cache-health-card state-${live.status}`)
+
+  const pill = el('chStatusPill')
+  if (pill) setClassIfChanged(pill, `ch-pill state-${live.status}`)
+
+  const dot = el('chStatusDot')
+  if (dot) setClassIfChanged(dot, `ch-dot state-${live.status}`)
+
+  setTextIfChanged(
+    el('chStatusText'),
+    I18N.formatCacheStatusText(live.status, live.remainingMs, live.idleMs, lang)
+  )
+
+  const effMin =
+    typeof live.effectiveTtlMinutes === 'number' && live.effectiveTtlMinutes > 0
+      ? live.effectiveTtlMinutes
+      : live.cacheTtlMinutes > 0
+        ? live.cacheTtlMinutes
+        : Math.max(1, Math.round((live.ttlMs || 300_000) / 60_000))
+  const isAutoTtl = live.isAutoTtl !== undefined ? Boolean(live.isAutoTtl) : live.cacheTtlMinutes === 0
+  const compactK = typeof live.compactRecommendK === 'number' ? live.compactRecommendK : 120
+
+  const ttlNote = el('chTtlNote')
+  setTextIfChanged(ttlNote, I18N.formatCacheTtlNote(effMin, isAutoTtl, compactK, lang))
+  const cfgBtn = el('chConfigBtn')
+  const cfgTitle = I18N.formatCacheConfigTitle(effMin, isAutoTtl, compactK, lang, live.ttlProvider)
+  if (cfgBtn) {
+    setTitleIfChanged(cfgBtn, cfgTitle)
+    setAttrIfChanged(cfgBtn, 'aria-label', cfgTitle)
+  } else {
+    setTitleIfChanged(ttlNote, cfgTitle)
+  }
+
+  setTextIfChanged(
+    el('chResendText'),
+    I18N.formatCacheResend(live.status, fmtTokens(live.coldResendTokens), lang)
+  )
+
+  const costEl = el('chCostText')
+  if (live.coldCostUsd != null && live.warmCostUsd != null) {
+    const coldStr = fmtCost(live.coldCostUsd)
+    const warmStr = fmtCost(live.warmCostUsd)
+    if (coldStr !== '-' && warmStr !== '-') {
+      setStylePropIfChanged(costEl, 'display', 'inline')
+      setTextIfChanged(costEl, I18N.formatCacheCostCompare(live.status, coldStr, warmStr, lang))
+      setTitleIfChanged(costEl, d.cacheEstimateNoteTitle)
+    } else {
+      setStylePropIfChanged(costEl, 'display', 'none')
+    }
+  } else {
+    setStylePropIfChanged(costEl, 'display', 'none')
+  }
+
+  const adviceBanner = el('chAdviceBanner')
+  if (live.suggestCompact) {
+    setStylePropIfChanged(adviceBanner, 'display', 'flex')
+    setClassIfChanged(adviceBanner, `ch-advice state-${live.status}`)
+    setTextIfChanged(el('chAdviceText'), I18N.formatCacheAdviceCompact(compactK, lang))
+  } else {
+    setStylePropIfChanged(adviceBanner, 'display', 'none')
+  }
+
+  return live
+}
+
+function setChConfigEditorOpen(open) {
+  chConfigOpen = Boolean(open)
+  const editor = el('chConfigEditor')
+  const btn = el('chConfigBtn')
+  if (editor) setStylePropIfChanged(editor, 'display', chConfigOpen ? 'flex' : 'none')
+  if (btn) {
+    btn.classList.toggle('on', chConfigOpen)
+    setAttrIfChanged(btn, 'aria-expanded', chConfigOpen ? 'true' : 'false')
+  }
+  if (chConfigOpen) {
+    const compactInput = el('chCompactInput')
+    const ttlInput = el('chTtlInput')
+    const curCompact =
+      typeof lastState?.config?.compactRecommendK === 'number'
+        ? lastState.config.compactRecommendK
+        : typeof cacheHealthBase?.compactRecommendK === 'number'
+          ? cacheHealthBase.compactRecommendK
+          : 120
+    const curTtl =
+      typeof lastState?.config?.cacheTtlMinutes === 'number'
+        ? lastState.config.cacheTtlMinutes
+        : typeof cacheHealthBase?.cacheTtlMinutes === 'number'
+          ? cacheHealthBase.cacheTtlMinutes
+          : 0
+    if (compactInput) compactInput.value = String(curCompact)
+    if (ttlInput) ttlInput.value = String(curTtl)
+    if (compactInput && typeof compactInput.focus === 'function') {
+      compactInput.focus()
+    }
+  }
+}
+
+async function saveChConfigEditor(resetToDefaults = false) {
+  const compactInput = el('chCompactInput')
+  const ttlInput = el('chTtlInput')
+  let nextCompact = 120
+  let nextTtl = 0
+  if (!resetToDefaults) {
+    const rawC = compactInput ? String(compactInput.value ?? '').trim() : ''
+    const rawT = ttlInput ? String(ttlInput.value ?? '').trim() : ''
+    const parsedC = rawC === '' ? 120 : Number(rawC)
+    const parsedT = rawT === '' ? 0 : Number(rawT)
+    nextCompact = Number.isFinite(parsedC) ? Math.min(2000, Math.max(0, Math.round(parsedC))) : 120
+    nextTtl = Number.isFinite(parsedT) ? Math.min(1440, Math.max(0, Math.round(parsedT))) : 0
+  }
+  setChConfigEditorOpen(false)
+  if (!bridge.canRequest()) return
+  const next = await bridge.request('setCacheExpiryConfig', {
+    compactRecommendK: nextCompact,
+    cacheTtlMinutes: nextTtl
+  })
+  if (next) render(next, { immediate: true })
+}
+
+function stopCacheHealthTimer() {
+  if (cacheHealthTimer !== null) {
+    clearTimeout(cacheHealthTimer)
+    cacheHealthTimer = null
+  }
+}
+
+function shouldRunCacheHealthTimer() {
+  if (activeMainTab !== 'live') return false
+  if (document.hidden || document.visibilityState === 'hidden') return false
+  if (
+    !cacheHealthBase ||
+    !cacheHealthBase.enabled ||
+    cacheHealthBase.status === 'disabled' ||
+    cacheHealthBase.status === 'running' ||
+    !(cacheHealthBase.coldResendTokens > 0) ||
+    !(cacheHealthBase.lastActivityAt > 0)
+  ) {
+    return false
+  }
+  return true
+}
+
+function syncCacheHealthTimer() {
+  if (!shouldRunCacheHealthTimer()) {
+    stopCacheHealthTimer()
+    return
+  }
+  if (cacheHealthTimer !== null) return
+  const tick = () => {
+    cacheHealthTimer = null
+    if (!shouldRunCacheHealthTimer()) return
+    renderCacheHealth(cacheHealthBase)
+    cacheHealthTimer = setTimeout(tick, 1000)
+  }
+  cacheHealthTimer = setTimeout(tick, 1000)
+}
+
 /* ========== Turn & Session Incremental Patchers ========== */
 
 function createTurnRowEl() {
@@ -1884,11 +2171,16 @@ function createTurnRowEl() {
   idxWrap.appendChild(idxText)
 
   const tokWrap = document.createElement('span')
+  tokWrap.className = 'turn-tok-cell'
   const tokVal = document.createElement('span')
   const cacheSpan = document.createElement('span')
   cacheSpan.className = 'muted'
+  const coldBadge = document.createElement('span')
+  coldBadge.className = 'turn-cold-badge'
+  coldBadge.style.display = 'none'
   tokWrap.appendChild(tokVal)
   tokWrap.appendChild(cacheSpan)
+  tokWrap.appendChild(coldBadge)
 
   const ttftSpan = document.createElement('span')
   ttftSpan.className = 'muted'
@@ -1900,15 +2192,47 @@ function createTurnRowEl() {
   row.appendChild(ttftSpan)
   row.appendChild(tpsSpan)
 
-  row._refs = { liveDot, idxText, tokVal, cacheSpan, ttftSpan, tpsSpan }
+  row._refs = { liveDot, idxText, tokVal, cacheSpan, coldBadge, ttftSpan, tpsSpan }
   return row
+}
+
+function isCacheExpiryWarningActive(cfg) {
+  if (!cfg) return true
+  return cfg.enableCacheExpiryWarning !== false
 }
 
 function renderTurns(session, d) {
   const turnList = el('turnList')
+  const missSummaryEl = el('turnMissSummary')
   if (!session || !session.turns || !session.turns.length) {
     setEmptyState(turnList, d.emptyTurns)
+    if (missSummaryEl) setStylePropIfChanged(missSummaryEl, 'display', 'none')
     return
+  }
+
+  const showCacheMisses = isCacheExpiryWarningActive(lastState?.config)
+  let missCount = 0
+  let missTotal = 0
+  if (showCacheMisses) {
+    for (const t of session.turns) {
+      if (t.cacheExpiredTokens && t.cacheExpiredTokens > 0) {
+        missCount += 1
+        missTotal += t.cacheExpiredTokens
+      }
+    }
+  }
+  if (missSummaryEl) {
+    if (showCacheMisses && missCount > 0) {
+      const totalStr = fmtTokens(missTotal)
+      setStylePropIfChanged(missSummaryEl, 'display', 'inline-flex')
+      setTextIfChanged(missSummaryEl, I18N.formatTurnMissSummary(missCount, totalStr, activeLang))
+      setTitleIfChanged(
+        missSummaryEl,
+        I18N.formatTurnMissSummaryTitle(missCount, totalStr, activeLang)
+      )
+    } else {
+      setStylePropIfChanged(missSummaryEl, 'display', 'none')
+    }
   }
 
   reconcileKeyedChildren(
@@ -1921,12 +2245,22 @@ function renderTurns(session, d) {
       const total = t.input + t.cached + t.cacheWrite + t.output
       const cp = calcCachePct(t.input, t.cached, t.cacheWrite)
       const isLiveTurn = Boolean(t.live || (session.running && idx === 0))
+      const hasColdMiss = Boolean(showCacheMisses && t.cacheExpiredTokens && t.cacheExpiredTokens > 0)
 
       row.classList.toggle('is-live', isLiveTurn)
+      row.classList.toggle('has-cache-miss', hasColdMiss)
       setStylePropIfChanged(r.liveDot, 'display', isLiveTurn ? 'inline-block' : 'none')
       setTextIfChanged(r.idxText, `#${t.turnIndex}`)
       setTextIfChanged(r.tokVal, `${fmtTokens(total)} `)
       setTextIfChanged(r.cacheSpan, `· ${I18N.formatCacheShort(cp, activeLang)}`)
+      if (hasColdMiss) {
+        const expStr = fmtTokens(t.cacheExpiredTokens)
+        setStylePropIfChanged(r.coldBadge, 'display', 'inline-flex')
+        setTextIfChanged(r.coldBadge, I18N.formatTurnColdBadge(expStr, activeLang))
+        setTitleIfChanged(r.coldBadge, I18N.formatTurnColdTitle(expStr, activeLang))
+      } else {
+        setStylePropIfChanged(r.coldBadge, 'display', 'none')
+      }
       setTextIfChanged(r.ttftSpan, fmtTtft(t.ttftMs))
       setTextIfChanged(r.tpsSpan, fmtTps(t.tps, t.live))
     }
@@ -2033,6 +2367,7 @@ function renderSessions(sessions, selectedKey, d) {
 function syncModeButtons(cfg) {
   currentClickMode = cfg?.clickOpenMode === 'popover' ? 'popover' : 'sidebar'
   popoverAutoClose = cfg?.popoverAutoClose !== false
+  currentCacheAlertEnabled = cfg?.enableCacheExpiryWarning !== false
   const d = I18N.dict(activeLang)
 
   const modeBtn = el('popoverModeBtn')
@@ -2042,6 +2377,22 @@ function syncModeButtons(cfg) {
     setTitleIfChanged(modeBtn, d.popoverModeTitle)
     modeBtn.classList.toggle('on', isPop)
   }
+
+  const cacheAlertBtn = el('cacheAlertToggleBtn')
+  if (cacheAlertBtn) {
+    setTextIfChanged(cacheAlertBtn, currentCacheAlertEnabled ? d.cacheAlertOn : d.cacheAlertOff)
+    setTitleIfChanged(
+      cacheAlertBtn,
+      currentCacheAlertEnabled ? d.cacheAlertOnTitle : d.cacheAlertOffTitle
+    )
+    setAttrIfChanged(cacheAlertBtn, 'aria-pressed', currentCacheAlertEnabled ? 'true' : 'false')
+    cacheAlertBtn.classList.toggle('on', currentCacheAlertEnabled)
+  }
+
+  const compactInput = el('chCompactInput')
+  if (compactInput) setAttrIfChanged(compactInput, 'placeholder', d.chFieldThresholdPlaceholder)
+  const ttlInput = el('chTtlInput')
+  if (ttlInput) setAttrIfChanged(ttlInput, 'placeholder', d.chFieldWindowPlaceholder)
 }
 
 function render(state, opts = {}) {
@@ -2096,7 +2447,10 @@ function render(state, opts = {}) {
 
   const modeEl = el('modeBadge')
   const modeText = d.followMode[state.followMode] || ''
+  const isEmptyChat =
+    !s && (state.followMode === 'empty-chat' || state.followMode === 'workspace-empty')
   setTextIfChanged(modeEl, modeText)
+  if (modeEl) modeEl.classList.toggle('neutral', isEmptyChat)
   setStylePropIfChanged(modeEl, 'display', !IS_POPOVER && modeText ? 'inline-block' : 'none')
   setStylePropIfChanged(el('followBtn'), 'display', state.pinnedKey ? 'inline-block' : 'none')
   el('prefixChk').checked = Boolean(state.config?.showAgentPrefix)
@@ -2111,13 +2465,33 @@ function render(state, opts = {}) {
     duration: heroDuration,
     immediate
   })
-  tweener.setNumber(
-    'mCache',
-    el('mCache'),
-    cachePct,
-    (v) => I18N.formatCacheShort(Math.round(v), lang),
-    { duration: heroDuration, immediate }
-  )
+
+  cacheHealthBase = state.cacheHealth || null
+  if (!cacheHealthBase) {
+    lastCacheHealthSyncAt = 0
+    cacheHealthClockOffset = 0
+  } else if (
+    !opts.preserveClockOffset &&
+    typeof state.updatedAt === 'number' &&
+    Number.isFinite(state.updatedAt) &&
+    state.updatedAt > 0 &&
+    state.updatedAt !== lastCacheHealthSyncAt
+  ) {
+    lastCacheHealthSyncAt = state.updatedAt
+    cacheHealthClockOffset = Date.now() - state.updatedAt
+  }
+  const liveHealth = renderCacheHealth(cacheHealthBase)
+
+  if (liveHealth.status !== 'cold') {
+    tweener.setNumber(
+      'mCache',
+      el('mCache'),
+      cachePct,
+      (v) => I18N.formatCacheShort(Math.round(v), lang),
+      { duration: heroDuration, immediate }
+    )
+  }
+  syncCacheHealthTimer()
   tweener.setNumber(
     'mTurns',
     el('mTurns'),
@@ -2189,17 +2563,24 @@ function render(state, opts = {}) {
 
     renderTurns(s, d)
   } else {
-    setTextIfChanged(pill, '--')
-    setClassIfChanged(pill, 'agent-pill src-default')
-    setTextIfChanged(el('modelName'), '--')
-    setTextIfChanged(el('updatedAt'), '--')
-    setTextIfChanged(
-      el('sessionTitle'),
-      state.followMode === 'workspace-empty'
-        ? I18N.formatEmptyWorkspaceTitle(state.focusedWorkspace?.name, lang)
-        : d.noRecentSession
-    )
-    setTextIfChanged(el('sessionCwd'), '')
+    if (isEmptyChat) {
+      const wsName = state.focusedWorkspace?.name || ''
+      const wsBranch = state.focusedWorkspace?.branch || ''
+      const wsSub = wsName ? (wsBranch ? `${wsName} (${wsBranch})` : wsName) : ''
+      setTextIfChanged(pill, d.newChatPill)
+      setClassIfChanged(pill, 'agent-pill src-default')
+      setTextIfChanged(el('modelName'), '')
+      setTextIfChanged(el('updatedAt'), '')
+      setTextIfChanged(el('sessionTitle'), d.newChatEmptyTitle)
+      setTextIfChanged(el('sessionCwd'), wsSub)
+    } else {
+      setTextIfChanged(pill, '--')
+      setClassIfChanged(pill, 'agent-pill src-default')
+      setTextIfChanged(el('modelName'), '--')
+      setTextIfChanged(el('updatedAt'), '--')
+      setTextIfChanged(el('sessionTitle'), d.noRecentSession)
+      setTextIfChanged(el('sessionCwd'), '')
+    }
     tweener.setNumber('sInput', el('sInput'), 0, () => '0', { immediate: true })
     tweener.setNumber('sCached', el('sCached'), 0, () => '0', { immediate: true })
     tweener.setNumber('sOutput', el('sOutput'), 0, () => '0', { immediate: true })
@@ -2238,7 +2619,7 @@ function setupLanguageListeners() {
                 ...lastState,
                 resolvedLanguage: activeLang
               }
-              render(lastState, { immediate: true })
+              render(lastState, { immediate: true, preserveClockOffset: true })
             }
             if (lastHistory) renderHistory(lastHistory, { immediate: true })
           }
@@ -2333,6 +2714,7 @@ function setupThemeListeners() {
 
 function disposePanel() {
   tweener.dispose()
+  stopCacheHealthTimer()
   if (launchFeedbackTimer) {
     clearTimeout(launchFeedbackTimer)
     launchFeedbackTimer = null
@@ -2359,6 +2741,11 @@ window.TurnMetricsUI = {
   reconcileKeyedChildren,
   patchDistContainer,
   scheduleBarWidth,
+  computeClientCacheHealth,
+  renderCacheHealth,
+  setChConfigEditorOpen,
+  syncCacheHealthTimer,
+  stopCacheHealthTimer,
   render,
   renderHistory,
   setMainTab,
@@ -2378,6 +2765,10 @@ async function init() {
     const onVisChange = () => {
       if (document.hidden || document.visibilityState === 'hidden') {
         tweener.snapAll()
+        stopCacheHealthTimer()
+      } else if (activeMainTab === 'live') {
+        renderCacheHealth(cacheHealthBase)
+        syncCacheHealthTimer()
       }
     }
     document.addEventListener('visibilitychange', onVisChange)
@@ -2408,6 +2799,10 @@ async function init() {
 
     window.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
+        if (chConfigOpen) {
+          setChConfigEditorOpen(false)
+          return
+        }
         bridge.closePopover()
       }
     })
@@ -2452,7 +2847,7 @@ async function init() {
         config: { ...(lastState.config || {}), language: next },
         resolvedLanguage: activeLang
       }
-      render(lastState, { immediate: true })
+      render(lastState, { immediate: true, preserveClockOffset: true })
     }
     if (lastHistory) {
       renderHistory(lastHistory, { immediate: true })
@@ -2555,6 +2950,51 @@ async function init() {
     if (!bridge.canRequest()) return
     render(await bridge.request('togglePrefix', { show: ev.target.checked }))
   })
+
+  const cacheAlertBtn = el('cacheAlertToggleBtn')
+  if (cacheAlertBtn) {
+    cacheAlertBtn.addEventListener('click', async () => {
+      if (!bridge.canRequest()) return
+      const nextEnabled = !currentCacheAlertEnabled
+      const next = await bridge.request('setCacheExpiryWarningEnabled', { enabled: nextEnabled })
+      if (next) render(next, { immediate: true })
+    })
+  }
+
+  const chConfigBtn = el('chConfigBtn')
+  if (chConfigBtn) {
+    chConfigBtn.addEventListener('click', () => {
+      setChConfigEditorOpen(!chConfigOpen)
+    })
+  }
+
+  const chSaveBtn = el('chSaveBtn')
+  if (chSaveBtn) {
+    chSaveBtn.addEventListener('click', () => {
+      void saveChConfigEditor(false)
+    })
+  }
+
+  const chResetBtn = el('chResetBtn')
+  if (chResetBtn) {
+    chResetBtn.addEventListener('click', () => {
+      void saveChConfigEditor(true)
+    })
+  }
+
+  const chConfigEditor = el('chConfigEditor')
+  if (chConfigEditor) {
+    chConfigEditor.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        ev.preventDefault()
+        void saveChConfigEditor(false)
+      } else if (ev.key === 'Escape') {
+        ev.preventDefault()
+        ev.stopPropagation?.()
+        setChConfigEditorOpen(false)
+      }
+    })
+  }
 
   // Delegated session pinning (zero per-render listener churn)
   el('sessList').addEventListener('click', async (ev) => {

@@ -2,12 +2,12 @@
   "manifestVersion": 2,
   "id": "turn-metrics",
   "name": "Turn Metrics · 对话速率与用量",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "execution": "trusted-worker",
   "description": "Live status bar & companion panel for per-session tokens, cache hit rate, turns, TTFT & tok/s, with a 365-day heatmap, project & model analytics, optional floating popover, Light/Dark/Auto themes & EN/中文 UI across 7 agents (Antigravity, Claude Code, Codex, OpenCode, Gemini CLI, pi, Hermes). 底部状态栏与详情面板实时展示 Token、缓存命中率、回合数、TTFT 与 tok/s，内置 365 天热力图、项目/模型聚合、浅色/深色主题与中英双语。",
   "cover": {
     "path": "assets/cover.png",
-    "alt": "Turn Metrics preview: live status bar (tokens, cache %, turns, TTFT, tok/s) and panel with 365-day heatmap, project & model analytics. 对话速率与用量插件预览。"
+    "alt": "Turn Metrics v1.6.0: live status bar, cache freshness & cold-start warning, 365-day heatmap & project/model analytics. 对话速率与用量 v1.6.0 预览。"
   },
   "license": "MIT",
   "repository": "https://github.com/lciop123/orca-turn-metrics",
@@ -128,6 +128,27 @@
         "description": "Polling interval in seconds for scanning active sessions (min 2s, default 3s; paired with live events). / 定时扫描间隔（最小 2 秒，默认 3 秒）。",
         "type": "number",
         "default": 3
+      },
+      {
+        "key": "enableCacheExpiryWarning",
+        "title": "Enable Cache Expiry Warning / 开启缓存过期预警",
+        "description": "Show cache freshness countdown, recompute cost estimate, /compact suggestion, status bar cold alert, and turn cache-miss badges (default on). / 开启后展示缓存保鲜倒计时、过期重算估算、/compact 建议、状态栏过期预警与回合缓存失效标记（默认开启）。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "cacheTtlMinutes",
+        "title": "Prompt Cache Window (Minutes, 0 = Auto) / 提示词缓存保鲜窗口（分钟，0 = 自动）",
+        "description": "Estimated prompt cache window in minutes (default 0 = Auto by model/provider: DeepSeek 60m, Gemini 10m, Claude/OpenAI/Qwen/GLM/Kimi/Grok/Doubao/MiniMax/Mistral/Nova/Llama 5m, with agent fallback; set 1–1440 for a custom window). / 提示词缓存保鲜窗口（默认 0 = 按模型/厂家自动：DeepSeek 60 分钟，Gemini 10 分钟，Claude/OpenAI/Qwen/GLM/Kimi/Grok/豆包/MiniMax/Mistral/Nova/Llama 5 分钟，未知模型按 Agent 兜底；填 1–1440 为自定义分钟数）。",
+        "type": "number",
+        "default": 0
+      },
+      {
+        "key": "compactRecommendK",
+        "title": "/compact Alert Threshold (k Tokens) / 建议压缩提醒阈值（k Tokens）",
+        "description": "Context size threshold in thousands of tokens (default 120 = 120k, range 0–2000) to suggest /compact or a new chat when cache is expiring or expired. Set 0 to disable the suggestion banner. / 当缓存快过期或可能已过期时，上下文达到该阈值（单位 k，默认 120 即 120k，范围 0–2000）则提示执行 /compact 或新开会话；设为 0 关闭建议条。",
+        "type": "number",
+        "default": 120
       },
       {
         "key": "opencodeDbPath",

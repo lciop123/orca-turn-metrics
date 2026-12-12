@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { annotateCacheExpiryTurns } from '../cache-health.ts'
 import {
   calcCachePct,
   type AgentSource,
@@ -31,13 +32,19 @@ export function defaultHomeDir(): string {
 
 export function orcaAppDataRoots(homeDir = defaultHomeDir()): string[] {
   const roots: string[] = []
+  const isDefaultHome = normFsPath(homeDir) === normFsPath(defaultHomeDir())
   if (process.platform === 'win32') {
-    const appData = process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming')
+    const appData = isDefaultHome
+      ? process.env.APPDATA || path.join(homeDir, 'AppData', 'Roaming')
+      : path.join(homeDir, 'AppData', 'Roaming')
     roots.push(path.join(appData, 'orca'))
   } else if (process.platform === 'darwin') {
     roots.push(path.join(homeDir, 'Library', 'Application Support', 'orca'))
   } else {
-    roots.push(path.join(process.env.XDG_CONFIG_HOME || path.join(homeDir, '.config'), 'orca'))
+    const xdg = isDefaultHome
+      ? process.env.XDG_CONFIG_HOME || path.join(homeDir, '.config')
+      : path.join(homeDir, '.config')
+    roots.push(path.join(xdg, 'orca'))
   }
   return [...new Set(roots)]
 }
@@ -167,6 +174,7 @@ export function buildSessionMetrics(params: {
   running?: boolean
   turnCount: number
   steps: RawStep[]
+  skipCacheExpiryDetection?: boolean
 }): SessionMetrics | null {
   const { steps } = params
   if (!steps.length && params.turnCount <= 0) return null
@@ -237,6 +245,31 @@ export function buildSessionMetrics(params: {
       }
     }
 
+    const firstCall =
+      grp.find((s) => Math.max(0, s.input) + Math.max(0, s.cached) + Math.max(0, s.cacheWrite) > 0) ||
+      grp[0]
+    const lastCall =
+      [...grp]
+        .reverse()
+        .find(
+          (s) =>
+            Math.max(0, s.input) +
+              Math.max(0, s.cached) +
+              Math.max(0, s.cacheWrite) +
+              Math.max(0, s.output) >
+            0
+        ) || grp[grp.length - 1]
+
+    const entryInput = firstCall ? Math.max(0, firstCall.input) : 0
+    const entryCached = firstCall ? Math.max(0, firstCall.cached) : 0
+    const entryCacheWrite = firstCall ? Math.max(0, firstCall.cacheWrite) : 0
+    const endContextTokens = lastCall
+      ? Math.max(0, lastCall.input) +
+        Math.max(0, lastCall.cached) +
+        Math.max(0, lastCall.cacheWrite) +
+        Math.max(0, lastCall.output)
+      : 0
+
     const tps = timedOut > 0 && timedGenMs > 0 ? timedOut / (timedGenMs / 1000) : null
     turns.push({
       turnIndex: tidx,
@@ -252,8 +285,16 @@ export function buildSessionMetrics(params: {
       genMs: sumGenMs > 0 ? sumGenMs : null,
       durMs: sumDurMs > 0 ? sumDurMs : null,
       tps,
-      live
+      live,
+      entryInput,
+      entryCached,
+      entryCacheWrite,
+      endContextTokens
     })
+  }
+
+  if (!params.skipCacheExpiryDetection) {
+    annotateCacheExpiryTurns(turns)
   }
 
   const lastStep = steps[steps.length - 1]

@@ -46,7 +46,8 @@
         'focused-session': '独立会话计数',
         'workspace-active': '当前会话运行中',
         'workspace-recent': '当前会话',
-        'workspace-empty': '新会话（0 回合）',
+        'empty-chat': '新对话',
+        'workspace-empty': '新对话',
         'global-fallback': '全局最近'
       },
       followBtn: '跟随工作区',
@@ -126,6 +127,8 @@
       prefixLabel: '状态栏加 Agent 前缀',
       waitingSession: '等待会话数据…',
       noRecentSession: '暂未检测到近期会话',
+      newChatPill: '新对话',
+      newChatEmptyTitle: '当前为新建对话，发送第一条消息后开始统计',
       statInput: '输入 / 未命中',
       statCached: '缓存命中',
       statOutput: '输出（含思考）',
@@ -135,7 +138,22 @@
       recentSessionsTitle: '全部 Agent 近期会话',
       emptySessions: '暂无可用会话',
       workspaceTag: '当前工作区',
-      runningLabel: '运行中'
+      runningLabel: '运行中',
+      cacheHealthTitle: '缓存保鲜预警',
+      cacheRunning: '正在对话 · 缓存热',
+      cacheEstimateNoteTitle: '上下文 token 量来自本机真实日志；缓存保鲜时长与费用为按设定时间和模型公开单价估算，仅供参考。',
+      cacheHeroCold: '⚠缓存已过',
+      cacheAlertOn: '缓存预警: 开',
+      cacheAlertOff: '缓存预警: 关',
+      cacheAlertOnTitle: '缓存过期预警已开启（点击关闭，恢复精简视图）',
+      cacheAlertOffTitle: '缓存过期预警已关闭（点击开启保鲜倒计时与重算提示）',
+      chFieldThreshold: '提醒阈值 (k tokens)',
+      chFieldThresholdPlaceholder: '0 = 关闭提醒',
+      chFieldWindow: '保鲜窗口 (分钟)',
+      chFieldWindowPlaceholder: '0 = 按模型自动',
+      chEditorHint: '窗口 0 = 按模型自动（DeepSeek 60m · Gemini 10m · 其余 5m）· 阈值 0 = 关闭',
+      chSaveBtn: '保存',
+      chResetBtn: '默认'
     },
     en: {
       htmlLang: 'en',
@@ -150,7 +168,8 @@
         'focused-session': 'Active tab',
         'workspace-active': 'Running',
         'workspace-recent': 'Workspace',
-        'workspace-empty': 'New (0 turns)',
+        'empty-chat': 'New Chat',
+        'workspace-empty': 'New Chat',
         'global-fallback': 'Recent'
       },
       followBtn: 'Follow',
@@ -230,6 +249,8 @@
       prefixLabel: 'Agent prefix in status bar',
       waitingSession: 'Waiting for session data…',
       noRecentSession: 'No recent session detected',
+      newChatPill: 'New Chat',
+      newChatEmptyTitle: 'New chat — metrics will appear after your first message',
       statInput: 'Input (uncached)',
       statCached: 'Cache Hit',
       statOutput: 'Output (incl. thinking)',
@@ -239,7 +260,22 @@
       recentSessionsTitle: 'Recent Sessions (All Agents)',
       emptySessions: 'No sessions available',
       workspaceTag: 'Workspace',
-      runningLabel: 'Running'
+      runningLabel: 'Running',
+      cacheHealthTitle: 'Cache Freshness',
+      cacheRunning: 'Active · Cache Hot',
+      cacheEstimateNoteTitle: 'Context tokens come from local session logs; cache window and cost are estimates based on configured window and public model pricing.',
+      cacheHeroCold: '⚠Cold',
+      cacheAlertOn: 'Cache Alert: On',
+      cacheAlertOff: 'Cache Alert: Off',
+      cacheAlertOnTitle: 'Cache expiry warning is On (click to turn off)',
+      cacheAlertOffTitle: 'Cache expiry warning is Off (click to turn on)',
+      chFieldThreshold: 'Alert threshold (k)',
+      chFieldThresholdPlaceholder: '0 = off',
+      chFieldWindow: 'Cache window (min)',
+      chFieldWindowPlaceholder: '0 = auto by model',
+      chEditorHint: 'Window 0 = auto by model (DeepSeek 60m · Gemini 10m · others 5m) · 0k = off',
+      chSaveBtn: 'Save',
+      chResetBtn: 'Reset'
     }
   }
 
@@ -400,6 +436,142 @@
     return { label, title }
   }
 
+  function formatDurationShort(ms, opts) {
+    const safeMs = Math.max(0, Number.isFinite(ms) ? ms : 0)
+    const totalSec = opts && opts.roundUp ? Math.ceil(safeMs / 1000) : Math.floor(safeMs / 1000)
+    if (totalSec < 60) return `${totalSec}s`
+    const totalMin = Math.floor(totalSec / 60)
+    if (totalMin < 60) {
+      const sec = totalSec % 60
+      if (opts && opts.includeSecondsUnderTenMin && totalMin < 10 && sec > 0) {
+        return `${totalMin}m ${sec}s`
+      }
+      return `${totalMin}m`
+    }
+    const totalHours = Math.floor(totalMin / 60)
+    if (totalHours < 24) {
+      const remMin = totalMin % 60
+      return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`
+    }
+    const days = Math.floor(totalHours / 24)
+    return opts && opts.lang === 'zh' ? `${days}天` : `${days}d`
+  }
+
+  function formatCacheStatusText(status, remainingMs, idleMs, lang) {
+    const d = dict(lang)
+    if (status === 'running') return d.cacheRunning
+    if (status === 'warm') {
+      const rem = formatDurationShort(remainingMs, {
+        includeSecondsUnderTenMin: true,
+        roundUp: true,
+        lang
+      })
+      return lang === 'en' ? `Cache Warm · ~${rem} left` : `缓存有效 · 约剩 ${rem}`
+    }
+    if (status === 'expiring') {
+      const rem = formatDurationShort(remainingMs, {
+        includeSecondsUnderTenMin: true,
+        roundUp: true,
+        lang
+      })
+      return lang === 'en' ? `Cache Expiring · ~${rem} left` : `缓存快过期了 · 约剩 ${rem}`
+    }
+    const idle = formatDurationShort(idleMs, { lang })
+    return lang === 'en' ? `Cache Likely Expired · Idle ${idle}` : `缓存可能已过期 · 已间隔 ${idle}`
+  }
+
+  function formatCacheTtlNote(effectiveMinutes, isAuto, compactRecommendK, lang) {
+    const m = Math.max(0, Math.round(Number(effectiveMinutes) || 0))
+    const k = Math.max(0, Math.round(Number(compactRecommendK) || 0))
+    if (lang === 'en') {
+      const win = isAuto ? `Auto ${m}m` : `Est. ${m}m`
+      return k > 0 ? `${win} · ${k}k` : `${win} · Off`
+    }
+    const win = isAuto ? `自动 ${m}m` : `${m}m 估算`
+    return k > 0 ? `${win} · 阈值 ${k}k` : `${win} · 提醒关`
+  }
+
+  function formatCacheConfigTitle(effectiveMinutes, isAuto, compactRecommendK, lang, ttlProvider) {
+    const m = Math.max(0, Math.round(Number(effectiveMinutes) || 0))
+    const k = Math.max(0, Math.round(Number(compactRecommendK) || 0))
+    const prov = typeof ttlProvider === 'string' && ttlProvider.trim() ? ttlProvider.trim() : ''
+    if (lang === 'en') {
+      const threshDesc = k > 0 ? `alert at ${k}k` : 'alert off'
+      if (isAuto && prov) {
+        return `Auto ${m}m estimate for ${prov} (${threshDesc}, click to customize); context tokens come from local logs, window and cost are estimates.`
+      }
+      const modeDesc = isAuto ? `Auto ${m}m estimate` : `Custom ${m}m estimate`
+      return `${modeDesc} (${threshDesc}, click to customize); context tokens come from local logs, window and cost are estimates.`
+    }
+    const threshDesc = k > 0 ? `阈值 ${k}k` : '已关闭提醒'
+    if (isAuto && prov) {
+      return `已按模型厂家 ${prov} 自动采用 ${m} 分钟保鲜估算（${threshDesc}，可点击自定义）；上下文 token 来自本机真实日志，保鲜时长与费用仅供参考。`
+    }
+    const modeDesc = isAuto ? `自动采用 ${m} 分钟保鲜估算` : `自定义 ${m} 分钟保鲜估算`
+    return `${modeDesc}（${threshDesc}，可点击自定义）；上下文 token 来自本机真实日志，保鲜时长与费用仅供参考。`
+  }
+
+  function formatCacheAdviceCompact(compactRecommendK, lang) {
+    const k = Math.max(1, Math.round(Number(compactRecommendK) || 120))
+    return lang === 'en'
+      ? `Above ${k}k alert threshold — run /compact or start a new chat to save quota`
+      : `已超 ${k}k 提醒阈值，建议先执行 /compact 压缩或新开会话，省额度`
+  }
+
+  function formatCacheResend(status, tokensStr, lang) {
+    if (status === 'running') {
+      return lang === 'en'
+        ? `Current context ${tokensStr} tokens (reuses cache while active)`
+        : `当前上下文 ${tokensStr} tokens（继续聊可直接复用缓存）`
+    }
+    if (status === 'warm') {
+      return lang === 'en'
+        ? `Current context ${tokensStr} tokens (reply soon to keep cache)`
+        : `当前上下文 ${tokensStr} tokens（趁热续聊省额度）`
+    }
+    if (status === 'expiring') {
+      return lang === 'en'
+        ? `If expired, next reply recomputes ~${tokensStr} tokens`
+        : `过期后再发预计重算 ~${tokensStr} tokens`
+    }
+    return lang === 'en'
+      ? `Replying now may recompute ~${tokensStr} tokens`
+      : `现在续聊预计重算 ~${tokensStr} tokens`
+  }
+
+  function formatCacheCostCompare(status, coldStr, warmStr, lang) {
+    if (status === 'running' || status === 'warm') {
+      return lang === 'en'
+        ? `Hit ~${warmStr} · Expired ~${coldStr}`
+        : `命中约 ${warmStr} · 过期重算约 ${coldStr}`
+    }
+    return lang === 'en'
+      ? `Recompute ~${coldStr} (vs ~${warmStr} hit)`
+      : `重算约 ${coldStr}（命中仅 ${warmStr}）`
+  }
+
+  function formatTurnColdBadge(tokensStr, lang) {
+    return lang === 'en' ? `Cache miss ${tokensStr}` : `缓存失效重算 ${tokensStr}`
+  }
+
+  function formatTurnColdTitle(tokensStr, lang) {
+    return lang === 'en'
+      ? `Prompt cache miss on this turn: ~${tokensStr} tokens recomputed uncached`
+      : `本轮触发了缓存失效重算，约 ${tokensStr} tokens 未命中缓存`
+  }
+
+  function formatTurnMissSummary(count, totalTokensStr, lang) {
+    return lang === 'en'
+      ? `⚠ ${count} cache ${plural(count, 'miss', 'misses')} · ${totalTokensStr}`
+      : `⚠ ${count}次缓存失效 · ${totalTokensStr}`
+  }
+
+  function formatTurnMissSummaryTitle(count, totalTokensStr, lang) {
+    return lang === 'en'
+      ? `${count} prompt cache ${plural(count, 'miss', 'misses')} detected in recent turns (~${totalTokensStr} tokens recomputed)`
+      : `近期回合中发生了 ${count} 次缓存失效，累计重算约 ${totalTokensStr} tokens`
+  }
+
   function translateProjectName(projectKey, projectName, lang) {
     if (projectKey === '__unassigned__' || projectName === '未归属项目') {
       return dict(lang).unassignedProject
@@ -443,6 +615,17 @@
     formatEmptyWorkspaceTitle,
     formatSessionMeta,
     formatLangButton,
+    formatDurationShort,
+    formatCacheStatusText,
+    formatCacheTtlNote,
+    formatCacheConfigTitle,
+    formatCacheAdviceCompact,
+    formatCacheResend,
+    formatCacheCostCompare,
+    formatTurnColdBadge,
+    formatTurnColdTitle,
+    formatTurnMissSummary,
+    formatTurnMissSummaryTitle,
     translateProjectName,
     translateModelName,
     translateSessionTitle

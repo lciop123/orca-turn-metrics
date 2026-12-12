@@ -142,6 +142,13 @@ test('status bar and tooltip format cleanly in English and Chinese with zero CJK
   assert.equal(enTipPopover, 'No turns yet (my-ws) · Click to toggle popover')
   assert.doesNotMatch(enTipPopover, CJK_RE)
 
+  const enTipEmptyChat = buildStatusBarTooltip(null, 'session', 'empty-chat', 'sidebar', 'osprey', 'en')
+  assert.equal(enTipEmptyChat, 'New chat (osprey) — send a message to start tracking · Click to toggle panel')
+  assert.doesNotMatch(enTipEmptyChat, CJK_RE)
+
+  const zhTipEmptyChat = buildStatusBarTooltip(null, 'session', 'empty-chat', 'sidebar', 'osprey', 'zh')
+  assert.match(zhTipEmptyChat, /新建对话（osprey），发送首条消息后开始统计/)
+
   const enTipNone = buildStatusBarTooltip(null, 'session', 'global-fallback', 'sidebar', undefined, 'en')
   assert.equal(enTipNone, 'No recent session detected · Click to toggle panel')
   assert.doesNotMatch(enTipNone, CJK_RE)
@@ -234,6 +241,32 @@ test('panel i18n dictionary has matching keys and zero CJK characters in English
     i18n.formatLangButton('en', 'en', 'zh').label,
     i18n.formatLangButton('en', 'en', 'zh').title,
     i18n.formatLangButton('en', 'en', 'en').title,
+    i18n.formatDurationShort(42_000, { includeSecondsUnderTenMin: true, roundUp: true, lang: 'en' }),
+    i18n.formatDurationShort(192_000, { includeSecondsUnderTenMin: true, roundUp: true, lang: 'en' }),
+    i18n.formatDurationShort(86_400_000, { lang: 'en' }),
+    i18n.formatCacheStatusText('running', 300_000, 0, 'en'),
+    i18n.formatCacheStatusText('warm', 192_000, 108_000, 'en'),
+    i18n.formatCacheStatusText('expiring', 42_000, 258_000, 'en'),
+    i18n.formatCacheStatusText('cold', 0, 720_000, 'en'),
+    i18n.formatCacheStatusText('cold', 0, 86_400_000, 'en'),
+    i18n.formatCacheTtlNote(10, true, 120, 'en'),
+    i18n.formatCacheTtlNote(15, false, 0, 'en'),
+    i18n.formatCacheConfigTitle(10, true, 120, 'en'),
+    i18n.formatCacheConfigTitle(15, false, 0, 'en'),
+    i18n.formatCacheAdviceCompact(120, 'en'),
+    i18n.formatCacheResend('running', '61.7k', 'en'),
+    i18n.formatCacheResend('warm', '61.7k', 'en'),
+    i18n.formatCacheResend('expiring', '61.7k', 'en'),
+    i18n.formatCacheResend('cold', '61.7k', 'en'),
+    i18n.formatCacheCostCompare('running', '$0.18', '$0.02', 'en'),
+    i18n.formatCacheCostCompare('warm', '$0.18', '$0.02', 'en'),
+    i18n.formatCacheCostCompare('expiring', '$0.18', '$0.02', 'en'),
+    i18n.formatCacheCostCompare('cold', '$0.18', '$0.02', 'en'),
+    i18n.formatTurnColdBadge('58.4k', 'en'),
+    i18n.formatTurnColdTitle('58.4k', 'en'),
+    i18n.formatTurnMissSummary(1, '58.4k', 'en'),
+    i18n.formatTurnMissSummary(2, '112.4k', 'en'),
+    i18n.formatTurnMissSummaryTitle(2, '112.4k', 'en'),
     i18n.translateProjectName('__unassigned__', '未归属项目', 'en'),
     i18n.translateModelName('未知模型', 'en'),
     i18n.translateSessionTitle('未命名会话', 'sess-1', 'en'),

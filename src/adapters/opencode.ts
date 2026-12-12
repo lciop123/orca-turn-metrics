@@ -5,12 +5,25 @@ import type { SessionMetrics } from '../protocol.ts'
 import {
   buildSessionMetrics,
   defaultHomeDir,
+  normFsPath,
   normalizeModelName,
   statSafe,
   type RawStep
 } from './common.ts'
 
 const req = createRequire(import.meta.url)
+
+function dbSig(dbPath: string): string {
+  const mainSt = statSafe(dbPath)
+  if (!mainSt) return ''
+  const walSt = statSafe(`${dbPath}-wal`)
+  return `${mainSt.size}:${Math.round(mainSt.mtimeMs)}:${walSt?.size || 0}:${Math.round(walSt?.mtimeMs || 0)}`
+}
+
+const opencodeDbCache = new Map<
+  string,
+  { sig: string; cachedAt: number; hasRunning: boolean; sessions: SessionMetrics[] }
+>()
 
 export function defaultOpenCodeDbPath(homeDir = defaultHomeDir(), override?: string): string {
   if (override && override.trim()) return override.trim()
@@ -44,13 +57,25 @@ export function scanOpenCodeSessions(
   maxAgeMs = 14 * 86_400_000
 ): SessionMetrics[] {
   const dbPath = defaultOpenCodeDbPath(homeDir, dbOverride)
-  if (!fs.existsSync(dbPath)) return []
+  const mainSt = statSafe(dbPath)
+  if (!mainSt || !mainSt.isFile()) return []
+
+  const sig = dbSig(dbPath)
+  const cacheKey = `${normFsPath(dbPath)}|${limit}|${maxAgeMs}`
+  const hit = opencodeDbCache.get(cacheKey)
+  if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 5_000)) {
+    const nowMs = Date.now()
+    return hit.sessions.map((s) => ({
+      ...s,
+      running: s.running && nowMs - s.updatedAt < 120_000
+    }))
+  }
 
   const cutoff = Date.now() - maxAgeMs
   let db: any
   try {
     const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o: object) => any }
-    db = new DatabaseSync(dbPath, { readOnly: true })
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 1000 })
   } catch {
     return []
   }
@@ -154,9 +179,12 @@ export function scanOpenCodeSessions(
         }
       }
 
-      const isBusy =
-        Boolean(sess.time_busy && (!sess.time_idle || sess.time_busy > sess.time_idle)) ||
-        steps.some((s) => s.live)
+      const nowMs = Date.now()
+      const busyUnclosed = Boolean(
+        sess.time_busy && (!sess.time_idle || sess.time_busy > sess.time_idle)
+      )
+      const busyFresh = busyUnclosed && nowMs - Math.max(latestUpdated, sess.time_busy || 0) < 120_000
+      const isBusy = busyFresh || steps.some((s) => s.live)
 
       const built = buildSessionMetrics({
         source: 'opencode',
@@ -171,7 +199,14 @@ export function scanOpenCodeSessions(
       })
       if (built) out.push(built)
     }
-    return out
+    if (opencodeDbCache.size > 32) opencodeDbCache.clear()
+    opencodeDbCache.set(cacheKey, {
+      sig,
+      cachedAt: Date.now(),
+      hasRunning: out.some((s) => s.running),
+      sessions: out
+    })
+    return out.map((s) => ({ ...s }))
   } catch {
     return []
   } finally {

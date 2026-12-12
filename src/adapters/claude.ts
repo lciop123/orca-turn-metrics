@@ -49,7 +49,11 @@ export function parseClaudeFile(filePath: string, mtimeMs: number): SessionMetri
   if (!st) return null
   const sig = `${st.size}:${Math.round(st.mtimeMs)}`
   const hit = claudeCache.get(filePath)
-  if (hit && hit.sig === sig) return hit.session
+  if (hit && hit.sig === sig) {
+    return hit.session
+      ? { ...hit.session, running: Date.now() - hit.session.updatedAt < 8000 }
+      : null
+  }
 
   let raw = ''
   try {
@@ -205,7 +209,7 @@ export function parseClaudeFile(filePath: string, mtimeMs: number): SessionMetri
 
   if (claudeCache.size > 150) claudeCache.clear()
   claudeCache.set(filePath, { sig, session })
-  return session
+  return session ? { ...session } : null
 }
 
 export function scanClaudeSessions(
