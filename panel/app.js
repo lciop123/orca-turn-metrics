@@ -2022,7 +2022,7 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
   const ttlNote = el('chTtlNote')
   setTextIfChanged(ttlNote, I18N.formatCacheTtlNote(effMin, isAutoTtl, compactK, lang))
   const cfgBtn = el('chConfigBtn')
-  const cfgTitle = I18N.formatCacheConfigTitle(effMin, isAutoTtl, compactK, lang)
+  const cfgTitle = I18N.formatCacheConfigTitle(effMin, isAutoTtl, compactK, lang, live.ttlProvider)
   if (cfgBtn) {
     setTitleIfChanged(cfgBtn, cfgTitle)
     setAttrIfChanged(cfgBtn, 'aria-label', cfgTitle)

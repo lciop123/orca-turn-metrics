@@ -151,7 +151,7 @@
       chFieldThresholdPlaceholder: '0 = 关闭提醒',
       chFieldWindow: '保鲜窗口 (分钟)',
       chFieldWindowPlaceholder: '0 = 按模型自动',
-      chEditorHint: '窗口 0 = 自动（AGY/Gemini 10m，其余 5m）· 阈值 0 = 关闭',
+      chEditorHint: '窗口 0 = 按模型自动（DeepSeek 60m · Gemini 10m · 其余 5m）· 阈值 0 = 关闭',
       chSaveBtn: '保存',
       chResetBtn: '默认'
     },
@@ -272,8 +272,8 @@
       chFieldThreshold: 'Alert threshold (k)',
       chFieldThresholdPlaceholder: '0 = off',
       chFieldWindow: 'Cache window (min)',
-      chFieldWindowPlaceholder: '0 = auto by agent',
-      chEditorHint: 'Window 0 = auto (AGY/Gemini 10m, others 5m) · Threshold 0 = off',
+      chFieldWindowPlaceholder: '0 = auto by model',
+      chEditorHint: 'Window 0 = auto by model (DeepSeek 60m · Gemini 10m · others 5m) · 0k = off',
       chSaveBtn: 'Save',
       chResetBtn: 'Reset'
     }
@@ -491,18 +491,24 @@
     return k > 0 ? `${win} · 阈值 ${k}k` : `${win} · 提醒关`
   }
 
-  function formatCacheConfigTitle(effectiveMinutes, isAuto, compactRecommendK, lang) {
+  function formatCacheConfigTitle(effectiveMinutes, isAuto, compactRecommendK, lang, ttlProvider) {
     const m = Math.max(0, Math.round(Number(effectiveMinutes) || 0))
     const k = Math.max(0, Math.round(Number(compactRecommendK) || 0))
-    const d = dict(lang)
+    const prov = typeof ttlProvider === 'string' && ttlProvider.trim() ? ttlProvider.trim() : ''
     if (lang === 'en') {
-      const modeDesc = isAuto ? `Auto · Est. ${m}m window` : `Custom · Est. ${m}m window`
       const threshDesc = k > 0 ? `alert at ${k}k` : 'alert off'
-      return `${modeDesc} (${threshDesc}) — click to customize. ${d.cacheEstimateNoteTitle}`
+      if (isAuto && prov) {
+        return `Auto ${m}m estimate for ${prov} (${threshDesc}, click to customize); context tokens come from local logs, window and cost are estimates.`
+      }
+      const modeDesc = isAuto ? `Auto ${m}m estimate` : `Custom ${m}m estimate`
+      return `${modeDesc} (${threshDesc}, click to customize); context tokens come from local logs, window and cost are estimates.`
     }
-    const modeDesc = isAuto ? `自动 · ${m} 分钟保鲜估算` : `自定义 · ${m} 分钟保鲜估算`
     const threshDesc = k > 0 ? `阈值 ${k}k` : '已关闭提醒'
-    return `${modeDesc}（${threshDesc}），点击自定义阈值与窗口。${d.cacheEstimateNoteTitle}`
+    if (isAuto && prov) {
+      return `已按模型厂家 ${prov} 自动采用 ${m} 分钟保鲜估算（${threshDesc}，可点击自定义）；上下文 token 来自本机真实日志，保鲜时长与费用仅供参考。`
+    }
+    const modeDesc = isAuto ? `自动采用 ${m} 分钟保鲜估算` : `自定义 ${m} 分钟保鲜估算`
+    return `${modeDesc}（${threshDesc}，可点击自定义）；上下文 token 来自本机真实日志，保鲜时长与费用仅供参考。`
   }
 
   function formatCacheAdviceCompact(compactRecommendK, lang) {

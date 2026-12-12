@@ -139,7 +139,7 @@
       {
         "key": "cacheTtlMinutes",
         "title": "Prompt Cache Window (Minutes, 0 = Auto) / 提示词缓存保鲜窗口（分钟，0 = 自动）",
-        "description": "Estimated prompt cache window in minutes (default 0 = Auto by agent: 10m for Antigravity/Gemini, 5m for Claude/Codex/OpenCode/pi/Hermes; set 1–1440 for a custom window). / 提示词缓存保鲜窗口（默认 0 = 按 Agent 自动：Antigravity/Gemini 10 分钟，其余 5 分钟；填 1–1440 为自定义分钟数）。",
+        "description": "Estimated prompt cache window in minutes (default 0 = Auto by model/provider: DeepSeek 60m, Gemini 10m, Claude/OpenAI/Qwen/GLM/Kimi/Grok/Doubao/MiniMax/Mistral/Nova/Llama 5m, with agent fallback; set 1–1440 for a custom window). / 提示词缓存保鲜窗口（默认 0 = 按模型/厂家自动：DeepSeek 60 分钟，Gemini 10 分钟，Claude/OpenAI/Qwen/GLM/Kimi/Grok/豆包/MiniMax/Mistral/Nova/Llama 5 分钟，未知模型按 Agent 兜底；填 1–1440 为自定义分钟数）。",
         "type": "number",
         "default": 0
       },

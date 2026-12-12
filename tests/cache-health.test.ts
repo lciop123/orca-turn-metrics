@@ -18,7 +18,8 @@ import {
   annotateCacheExpiryTurns,
   computeCacheHealth,
   estimateColdVsWarmCost,
-  formatDurationShort
+  formatDurationShort,
+  resolveAutoCacheTtl
 } from '../src/cache-health.ts'
 import { estimateCostUsd } from '../src/history.ts'
 import { buildStatusBarTooltip, formatStatusBarTooltip } from '../src/i18n.ts'
@@ -95,28 +96,36 @@ test('computeCacheHealth evaluates all freshness states, TTL boundaries, reasoni
   const t0 = 1_700_000_000_000
   const s = makeSession({ updatedAt: t0 })
 
-  // 1. Per-agent Auto TTL (cacheTtlMinutes = 0 -> 10m for Antigravity/Gemini, 5m for others)
-  const autoAgy = computeCacheHealth(makeSession({ source: 'antigravity', updatedAt: t0 }), {
-    nowMs: t0 + 7 * 60_000,
-    cacheTtlMinutes: 0,
-    compactRecommendK: 120
-  })
+  // 1. Auto TTL (cacheTtlMinutes = 0 -> Gemini/Antigravity 10m, Claude/OpenAI/etc. 5m, DeepSeek 60m)
+  const autoAgy = computeCacheHealth(
+    makeSession({ source: 'antigravity', model: 'gemini-4-neon-high', updatedAt: t0 }),
+    {
+      nowMs: t0 + 7 * 60_000,
+      cacheTtlMinutes: 0,
+      compactRecommendK: 120
+    }
+  )
   assert.equal(autoAgy.enabled, true)
   assert.equal(autoAgy.isAutoTtl, true)
   assert.equal(autoAgy.effectiveTtlMinutes, 10)
-  assert.equal(autoAgy.status, 'warm', '7m idle under 10m Auto Antigravity window stays warm')
+  assert.equal(autoAgy.ttlProvider, 'Gemini')
+  assert.equal(autoAgy.status, 'warm', '7m idle under 10m Auto Gemini/Antigravity window stays warm')
 
-  const autoGemini = computeCacheHealth(makeSession({ source: 'gemini', updatedAt: t0 }), {
-    nowMs: t0 + 10 * 60_000,
-    cacheTtlMinutes: 0,
-    compactRecommendK: 120
-  })
+  const autoGemini = computeCacheHealth(
+    makeSession({ source: 'gemini', model: 'gemini-2.5-pro', updatedAt: t0 }),
+    {
+      nowMs: t0 + 10 * 60_000,
+      cacheTtlMinutes: 0,
+      compactRecommendK: 120
+    }
+  )
   assert.equal(autoGemini.effectiveTtlMinutes, 10)
   assert.equal(autoGemini.isAutoTtl, true)
+  assert.equal(autoGemini.ttlProvider, 'Gemini')
   assert.equal(autoGemini.status, 'cold')
 
   for (const src of ['claude', 'codex', 'opencode', 'pi', 'hermes'] as const) {
-    const autoOther = computeCacheHealth(makeSession({ source: src, updatedAt: t0 }), {
+    const autoOther = computeCacheHealth(makeSession({ source: src, model: undefined, updatedAt: t0 }), {
       nowMs: t0 + 6 * 60_000,
       cacheTtlMinutes: 0,
       compactRecommendK: 120
@@ -910,7 +919,7 @@ test('Live Session UI patches Cache Freshness card in place across warm -> expir
     assert.equal(getEl('cacheHealthCard').style.display, 'flex')
     assert.match(getEl('chStatusText').textContent, /Cache Warm · ~3m 12s left/)
     assert.equal(getEl('chTtlNote').textContent, 'Est. 5m · 50k')
-    assert.match(getEl('chConfigBtn').title, /local session logs/)
+    assert.match(getEl('chConfigBtn').title, /local logs/)
     assert.match(getEl('chResendText').textContent, /Current context 61\.7k tokens \(reply soon to keep cache\)/)
     assert.match(getEl('chCostText').textContent, /Hit ~\$0\.02 · Expired ~\$0\.19/)
     assert.equal(getEl('chAdviceBanner').style.display, 'none')
@@ -937,24 +946,43 @@ test('Live Session UI patches Cache Freshness card in place across warm -> expir
     assert.equal(row._refs.coldBadge.style.display, 'inline-flex')
     assert.equal(row._refs.coldBadge.textContent, 'Cache miss 58.4k')
 
-    // 3b. Running state in ZH & EN + Auto 10m Antigravity header pill
+    // 3b. Running state in ZH & EN + Auto 10m Antigravity/Gemini header pill + provider tooltip
     const runningHealth = computeCacheHealth(
-      { ...sess, source: 'antigravity', running: true },
+      { ...sess, source: 'antigravity', model: 'gemini-4-neon-high', running: true },
       { nowMs: t0 + 5_000, cacheTtlMinutes: 0, compactRecommendK: 120 }
     )
     ui.renderCacheHealth(runningHealth)
     assert.equal(getEl('chStatusText').textContent, 'Active · Cache Hot')
     assert.equal(getEl('chTtlNote').textContent, 'Auto 10m · 120k')
+    assert.match(getEl('chConfigBtn').title, /Auto 10m estimate for Gemini/)
     assert.match(getEl('chResendText').textContent, /reuses cache while active/)
-    assert.match(getEl('chCostText').textContent, /Hit ~\$0\.02 · Expired ~\$0\.19/)
+    assert.match(getEl('chCostText').textContent, /Hit ~<\$0\.01 · Expired ~\$0\.08/)
 
     ui.applyPanelLanguage('zh', 'zh')
     ui.renderCacheHealth(runningHealth)
     assert.equal(getEl('chStatusText').textContent, '正在对话 · 缓存热')
     assert.equal(getEl('chTtlNote').textContent, '自动 10m · 阈值 120k')
+    assert.match(getEl('chConfigBtn').title, /模型厂家 Gemini 自动采用 10 分钟保鲜估算/)
     assert.match(getEl('chConfigBtn').title, /本机真实日志/)
     assert.match(getEl('chResendText').textContent, /当前上下文 61\.7k tokens（继续聊可直接复用缓存）/)
-    assert.match(getEl('chCostText').textContent, /命中约 \$0\.02 · 过期重算约 \$0\.19/)
+    assert.match(getEl('chCostText').textContent, /命中约 <\$0\.01 · 过期重算约 \$0\.08/)
+
+    // 3b-2. DeepSeek 60m Auto badge + tooltip in ZH & EN
+    const deepseekHealth = computeCacheHealth(
+      { ...sess, source: 'opencode', model: 'openrouter/deepseek/deepseek-v4.1-flash', running: false },
+      { nowMs: t0 + 120_000, cacheTtlMinutes: 0, compactRecommendK: 120 }
+    )
+    ui.renderCacheHealth(deepseekHealth, t0 + 120_000)
+    assert.equal(getEl('chTtlNote').textContent, '自动 60m · 阈值 120k')
+    assert.match(getEl('chConfigBtn').title, /模型厂家 DeepSeek 自动采用 60 分钟保鲜估算/)
+    assert.match(getEl('chStatusText').textContent, /缓存有效 · 约剩 58m/)
+    ui.applyPanelLanguage('en', 'en')
+    ui.renderCacheHealth(deepseekHealth, t0 + 120_000)
+    assert.equal(getEl('chTtlNote').textContent, 'Auto 60m · 120k')
+    assert.match(getEl('chConfigBtn').title, /Auto 60m estimate for DeepSeek/)
+    assert.doesNotMatch(getEl('chConfigBtn').title, CJK_RE)
+    assert.match(getEl('chStatusText').textContent, /Cache Warm · ~58m left/)
+    ui.applyPanelLanguage('zh', 'zh')
 
     // 3c. Inline editor opens with current config and background ticks do NOT clobber typed input
     ui.setChConfigEditorOpen(true)
@@ -1914,5 +1942,216 @@ test('regression: 1-day-old idle/waiting/cross-workspace sessions never report r
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('provider/model-aware Auto Cache TTL covers all 13 providers, proxy prefixes, cross-agent combos, fallback, and custom override', () => {
+  const t0 = 1_700_000_000_000
+
+  const providerCases: Array<[string, number, string]> = [
+    // DeepSeek (60m)
+    ['deepseek-chat', 60, 'DeepSeek'],
+    ['deepseek-reasoner', 60, 'DeepSeek'],
+    ['deepseek-v3', 60, 'DeepSeek'],
+    ['deepseek-v4.1-flash', 60, 'DeepSeek'],
+    ['deepseek-r1', 60, 'DeepSeek'],
+    ['deepseek/custom-model', 60, 'DeepSeek'],
+    ['openrouter/deepseek/deepseek-v4.1-flash', 60, 'DeepSeek'],
+    ['opencode-go/deepseek-v4.1-flash', 60, 'DeepSeek'],
+    // Google / Gemini (10m)
+    ['gemini-4-neon-high', 10, 'Gemini'],
+    ['gemini-2.5-pro', 10, 'Gemini'],
+    ['gemma-3-27b', 10, 'Gemini'],
+    ['google/gemini-2.5-pro', 10, 'Gemini'],
+    ['google/custom-internal', 10, 'Gemini'],
+    // Anthropic / Claude (5m)
+    ['claude-sonnet-4-5', 5, 'Claude'],
+    ['anthropic/claude-sonnet-4', 5, 'Claude'],
+    ['sonnet-4', 5, 'Claude'],
+    ['opus-4', 5, 'Claude'],
+    ['haiku-3.5', 5, 'Claude'],
+    ['amazon/claude-3-5-sonnet', 5, 'Claude'],
+    // OpenAI (5m)
+    ['gpt-5.4', 5, 'OpenAI'],
+    ['gpt4o', 5, 'OpenAI'],
+    ['gpt5-turbo', 5, 'OpenAI'],
+    ['chatgpt-4o-latest', 5, 'OpenAI'],
+    ['codex-mini', 5, 'OpenAI'],
+    ['openai/gpt-5', 5, 'OpenAI'],
+    ['o1', 5, 'OpenAI'],
+    ['o3', 5, 'OpenAI'],
+    ['o4', 5, 'OpenAI'],
+    ['o1-preview', 5, 'OpenAI'],
+    ['o3-mini', 5, 'OpenAI'],
+    ['o4-mini', 5, 'OpenAI'],
+    // Alibaba Qwen (5m)
+    ['qwen3-coder', 5, 'Qwen'],
+    ['qwq-32b', 5, 'Qwen'],
+    ['dashscope/custom', 5, 'Qwen'],
+    ['alibaba/qwen-max', 5, 'Qwen'],
+    // Zhipu GLM (5m)
+    ['glm-5.3', 5, 'GLM'],
+    ['glm4-plus', 5, 'GLM'],
+    ['glm5', 5, 'GLM'],
+    ['chatglm-6b', 5, 'GLM'],
+    ['zhipu/glm-4.7', 5, 'GLM'],
+    ['z-ai/glm-5', 5, 'GLM'],
+    // Moonshot / Kimi (5m)
+    ['kimi-k2', 5, 'Kimi'],
+    ['moonshot-v1-128k', 5, 'Kimi'],
+    ['moonshot/kimi-k2', 5, 'Kimi'],
+    // xAI Grok (5m)
+    ['grok-3', 5, 'Grok'],
+    ['x-ai/grok-4', 5, 'Grok'],
+    ['xai/custom', 5, 'Grok'],
+    // ByteDance Doubao / Seed (5m)
+    ['doubao-1.5-pro', 5, 'Doubao'],
+    ['seed-1.6-thinking', 5, 'Doubao'],
+    ['bytedance/seed-coder', 5, 'Doubao'],
+    ['volcengine/custom', 5, 'Doubao'],
+    // MiniMax (5m)
+    ['minimax-m2', 5, 'MiniMax'],
+    ['abab6.5s-chat', 5, 'MiniMax'],
+    // Mistral (5m)
+    ['mistral-large', 5, 'Mistral'],
+    ['codestral-latest', 5, 'Mistral'],
+    ['devstral-small', 5, 'Mistral'],
+    ['pixtral-12b', 5, 'Mistral'],
+    ['mixtral-8x22b', 5, 'Mistral'],
+    // Amazon Nova (5m)
+    ['nova-pro', 5, 'Nova'],
+    ['amazon/nova-lite', 5, 'Nova'],
+    // Meta Llama (5m)
+    ['llama-3.3-70b', 5, 'Llama'],
+    ['meta/llama-4-scout', 5, 'Llama']
+  ]
+
+  for (const [model, expectedMin, expectedProvider] of providerCases) {
+    const resolved = resolveAutoCacheTtl('opencode', model)
+    assert.equal(resolved.effectiveTtlMinutes, expectedMin, `model "${model}" expected ${expectedMin}m`)
+    assert.equal(resolved.ttlProvider, expectedProvider, `model "${model}" expected provider ${expectedProvider}`)
+  }
+
+  // Cross-agent combinations: model overrides agent source!
+  // Claude on Antigravity -> 5m (Claude), Gemini on Antigravity -> 10m (Gemini)
+  const claudeOnAgy = computeCacheHealth(
+    makeSession({ source: 'antigravity', model: 'claude-sonnet-4', updatedAt: t0 }),
+    { nowMs: t0 + 6 * 60_000, cacheTtlMinutes: 0, compactRecommendK: 120 }
+  )
+  assert.equal(claudeOnAgy.effectiveTtlMinutes, 5)
+  assert.equal(claudeOnAgy.ttlProvider, 'Claude')
+  assert.equal(claudeOnAgy.status, 'cold')
+
+  const geminiOnAgy = computeCacheHealth(
+    makeSession({ source: 'antigravity', model: 'gemini-4-neon-high', updatedAt: t0 }),
+    { nowMs: t0 + 6 * 60_000, cacheTtlMinutes: 0, compactRecommendK: 120 }
+  )
+  assert.equal(geminiOnAgy.effectiveTtlMinutes, 10)
+  assert.equal(geminiOnAgy.ttlProvider, 'Gemini')
+  assert.equal(geminiOnAgy.status, 'warm')
+
+  // DeepSeek on OpenCode -> 60m (DeepSeek); stays warm at 45m, expiring at 59m 30s, cold at 60m
+  const dsSess = makeSession({
+    source: 'opencode',
+    model: 'openrouter/deepseek/deepseek-v4.1-flash',
+    updatedAt: t0
+  })
+  const dsWarm = computeCacheHealth(dsSess, {
+    nowMs: t0 + 45 * 60_000,
+    cacheTtlMinutes: 0,
+    compactRecommendK: 120
+  })
+  assert.equal(dsWarm.effectiveTtlMinutes, 60)
+  assert.equal(dsWarm.ttlProvider, 'DeepSeek')
+  assert.equal(dsWarm.status, 'warm')
+  assert.equal(formatDurationShort(dsWarm.remainingMs, { roundUp: true }), '15m')
+
+  const dsExpiring = computeCacheHealth(dsSess, {
+    nowMs: t0 + 59 * 60_000 + 30_000,
+    cacheTtlMinutes: 0,
+    compactRecommendK: 120
+  })
+  assert.equal(dsExpiring.status, 'expiring')
+
+  const dsCold = computeCacheHealth(dsSess, {
+    nowMs: t0 + 65 * 60_000,
+    cacheTtlMinutes: 0,
+    compactRecommendK: 120
+  })
+  assert.equal(dsCold.status, 'cold')
+  assert.equal(formatDurationShort(dsCold.idleMs), '1h 5m')
+
+  // Unknown/missing model falls back to agent source (Antigravity/Gemini -> 10m, others -> 5m)
+  const unknownAgy = computeCacheHealth(
+    makeSession({
+      source: 'antigravity',
+      model: 'my-unlisted-custom-model',
+      latestTurn: { ...makeSession().latestTurn!, model: 'my-unlisted-custom-model' },
+      updatedAt: t0
+    }),
+    { nowMs: t0 + 8 * 60_000, cacheTtlMinutes: 0, compactRecommendK: 120 }
+  )
+  assert.equal(unknownAgy.effectiveTtlMinutes, 10)
+  assert.equal(unknownAgy.ttlProvider, 'Antigravity')
+  assert.equal(unknownAgy.status, 'warm')
+
+  const unknownOpencode = computeCacheHealth(
+    makeSession({
+      source: 'opencode',
+      model: 'custom-local-llm',
+      latestTurn: { ...makeSession().latestTurn!, model: 'custom-local-llm' },
+      updatedAt: t0
+    }),
+    { nowMs: t0 + 6 * 60_000, cacheTtlMinutes: 0, compactRecommendK: 120 }
+  )
+  assert.equal(unknownOpencode.effectiveTtlMinutes, 5)
+  assert.equal(unknownOpencode.ttlProvider, 'OpenCode')
+  assert.equal(unknownOpencode.status, 'cold')
+
+  // Custom explicit cacheTtlMinutes > 0 overrides DeepSeek 60m and clears ttlProvider
+  const dsCustom = computeCacheHealth(dsSess, {
+    nowMs: t0 + 20 * 60_000,
+    cacheTtlMinutes: 15,
+    compactRecommendK: 120
+  })
+  assert.equal(dsCustom.isAutoTtl, false)
+  assert.equal(dsCustom.effectiveTtlMinutes, 15)
+  assert.equal(dsCustom.ttlProvider, undefined)
+  assert.equal(dsCustom.status, 'cold')
+
+  // Status bar <= 64 and tooltip <= 256 across all 7 agents & models with 0 stray CJK in EN
+  const testModels = [
+    'openrouter/deepseek/deepseek-v4.1-flash',
+    'google/gemini-2.5-pro',
+    'anthropic/claude-sonnet-4-5',
+    'openai/o3-mini',
+    'z-ai/glm-5.3'
+  ]
+  for (const src of ALL_SOURCES) {
+    for (const mdl of testModels) {
+      const sess = makeSession({
+        source: src,
+        model: mdl,
+        latestTurn: { ...makeSession().latestTurn!, model: mdl },
+        updatedAt: t0
+      })
+      for (const offset of [30_000, 70 * 60_000]) {
+        const ch = computeCacheHealth(sess, {
+          nowMs: t0 + offset,
+          cacheTtlMinutes: 0,
+          compactRecommendK: 50
+        })
+        for (const lang of ['en', 'zh'] as const) {
+          const bar = formatStatusBarText(sess, 'session', true, lang, ch)
+          const tip = formatStatusBarTooltip(sess, 'session', 'workspace-recent', 'sidebar', 'my-ws', lang, ch)
+          assert.ok(bar.length <= STATUS_BAR_TEXT_MAX_LEN, `bar too long (${bar.length}): ${bar}`)
+          assert.ok(tip.length <= STATUS_BAR_TOOLTIP_MAX_LEN, `tip too long (${tip.length}): ${tip}`)
+          if (lang === 'en') {
+            assert.doesNotMatch(bar, CJK_RE, `stray CJK in EN bar: ${bar}`)
+            assert.doesNotMatch(tip, CJK_RE, `stray CJK in EN tip: ${tip}`)
+          }
+        }
+      }
+    }
   }
 })

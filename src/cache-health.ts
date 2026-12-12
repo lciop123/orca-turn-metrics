@@ -14,20 +14,104 @@ export type { CacheFreshnessStatus, CacheHealthInfo }
 export const DEFAULT_CACHE_TTL_MINUTES = 0
 export const DEFAULT_COMPACT_RECOMMEND_K = 120
 
-export function defaultAutoCacheTtlMinutes(source?: AgentSource | null): number {
-  if (source === 'antigravity' || source === 'gemini') return 10
-  return 5
+interface AutoTtlRule {
+  pattern: RegExp
+  minutes: number
+  provider: string
+}
+
+// Pass 1: Match specific model family names first so proxy/cloud wrappers
+// (e.g. openrouter/deepseek/..., amazon/claude-..., google/claude-...) resolve to the actual model family.
+const MODEL_FAMILY_TTL_RULES: AutoTtlRule[] = [
+  { pattern: /deepseek/i, minutes: 60, provider: 'DeepSeek' },
+  { pattern: /gemini|gemma/i, minutes: 10, provider: 'Gemini' },
+  { pattern: /claude|sonnet|opus|haiku/i, minutes: 5, provider: 'Claude' },
+  {
+    pattern: /gpt-|gpt4|gpt5|chatgpt|codex|(?:^|[/:_\s-])o[134](?:$|[/:_\s.-])/i,
+    minutes: 5,
+    provider: 'OpenAI'
+  },
+  { pattern: /qwen|qwq/i, minutes: 5, provider: 'Qwen' },
+  { pattern: /glm-|glm4|glm5|chatglm|\bglm\b/i, minutes: 5, provider: 'GLM' },
+  { pattern: /kimi|moonshot/i, minutes: 5, provider: 'Kimi' },
+  { pattern: /grok/i, minutes: 5, provider: 'Grok' },
+  { pattern: /doubao|(?:^|[/:_\s-])seed-/i, minutes: 5, provider: 'Doubao' },
+  { pattern: /minimax|abab/i, minutes: 5, provider: 'MiniMax' },
+  { pattern: /mistral|codestral|devstral|pixtral|mixtral/i, minutes: 5, provider: 'Mistral' },
+  { pattern: /(?:^|[/:_\s-])nova-/i, minutes: 5, provider: 'Nova' },
+  { pattern: /llama/i, minutes: 5, provider: 'Llama' }
+]
+
+// Pass 2: Match explicit vendor prefixes when the model suffix itself is generic/unrecognized.
+const PROVIDER_PREFIX_TTL_RULES: AutoTtlRule[] = [
+  { pattern: /(?:^|\/)deepseek\//i, minutes: 60, provider: 'DeepSeek' },
+  { pattern: /(?:^|\/)google\//i, minutes: 10, provider: 'Gemini' },
+  { pattern: /(?:^|\/)anthropic\//i, minutes: 5, provider: 'Claude' },
+  { pattern: /(?:^|\/)openai\//i, minutes: 5, provider: 'OpenAI' },
+  { pattern: /(?:^|\/)(?:dashscope|alibaba|qwen)\//i, minutes: 5, provider: 'Qwen' },
+  { pattern: /(?:^|\/)(?:zhipu|z-ai)\//i, minutes: 5, provider: 'GLM' },
+  { pattern: /(?:^|\/)moonshot\//i, minutes: 5, provider: 'Kimi' },
+  { pattern: /(?:^|\/)(?:x-ai|xai)\//i, minutes: 5, provider: 'Grok' },
+  { pattern: /(?:^|\/)(?:bytedance|volcengine)\//i, minutes: 5, provider: 'Doubao' },
+  { pattern: /(?:^|\/)minimax\//i, minutes: 5, provider: 'MiniMax' },
+  { pattern: /(?:^|\/)mistral\//i, minutes: 5, provider: 'Mistral' },
+  { pattern: /(?:^|\/)amazon\//i, minutes: 5, provider: 'Nova' },
+  { pattern: /(?:^|\/)meta\//i, minutes: 5, provider: 'Llama' }
+]
+
+const AGENT_FALLBACK_TTL: Record<AgentSource, { minutes: number; provider: string }> = {
+  antigravity: { minutes: 10, provider: 'Antigravity' },
+  gemini: { minutes: 10, provider: 'Gemini' },
+  claude: { minutes: 5, provider: 'Claude' },
+  codex: { minutes: 5, provider: 'Codex' },
+  opencode: { minutes: 5, provider: 'OpenCode' },
+  pi: { minutes: 5, provider: 'pi' },
+  hermes: { minutes: 5, provider: 'Hermes' }
+}
+
+export function resolveAutoCacheTtl(
+  source?: AgentSource | null,
+  model?: string | null
+): { effectiveTtlMinutes: number; ttlProvider?: string } {
+  const normModel = typeof model === 'string' ? model.trim() : ''
+  if (normModel) {
+    for (const rule of MODEL_FAMILY_TTL_RULES) {
+      if (rule.pattern.test(normModel)) {
+        return { effectiveTtlMinutes: rule.minutes, ttlProvider: rule.provider }
+      }
+    }
+    for (const rule of PROVIDER_PREFIX_TTL_RULES) {
+      if (rule.pattern.test(normModel)) {
+        return { effectiveTtlMinutes: rule.minutes, ttlProvider: rule.provider }
+      }
+    }
+  }
+  if (source && AGENT_FALLBACK_TTL[source]) {
+    const fb = AGENT_FALLBACK_TTL[source]
+    return { effectiveTtlMinutes: fb.minutes, ttlProvider: fb.provider }
+  }
+  return { effectiveTtlMinutes: 5 }
+}
+
+export function defaultAutoCacheTtlMinutes(
+  source?: AgentSource | null,
+  model?: string | null
+): number {
+  return resolveAutoCacheTtl(source, model).effectiveTtlMinutes
 }
 
 export function resolveEffectiveCacheTtl(
   configuredMinutes: number,
-  source?: AgentSource | null
-): { effectiveTtlMinutes: number; isAutoTtl: boolean } {
+  source?: AgentSource | null,
+  model?: string | null
+): { effectiveTtlMinutes: number; isAutoTtl: boolean; ttlProvider?: string } {
   const safe = Number.isFinite(configuredMinutes) ? Math.max(0, configuredMinutes) : 0
   if (safe === 0) {
+    const auto = resolveAutoCacheTtl(source, model)
     return {
-      effectiveTtlMinutes: defaultAutoCacheTtlMinutes(source),
-      isAutoTtl: true
+      effectiveTtlMinutes: auto.effectiveTtlMinutes,
+      isAutoTtl: true,
+      ttlProvider: auto.ttlProvider
     }
   }
   return {
@@ -91,9 +175,11 @@ export function computeCacheHealth(
       : DEFAULT_COMPACT_RECOMMEND_K
 
   const featureEnabled = opts.enableCacheExpiryWarning !== false
-  const { effectiveTtlMinutes, isAutoTtl } = resolveEffectiveCacheTtl(
+  const model = session?.model || session?.latestTurn?.model
+  const { effectiveTtlMinutes, isAutoTtl, ttlProvider } = resolveEffectiveCacheTtl(
     cacheTtlMinutes,
-    session?.source
+    session?.source,
+    model
   )
   const ttlMs = Math.round(effectiveTtlMinutes * 60_000)
   const enabled = featureEnabled && ttlMs > 0
@@ -124,7 +210,6 @@ export function computeCacheHealth(
         : Math.max(0, ttlMs - idleMs)
       : 0
 
-  const model = session?.model || session?.latestTurn?.model
   const costEst =
     coldResendTokens > 0 ? estimateColdVsWarmCost(model, coldResendTokens) : null
 
@@ -144,6 +229,7 @@ export function computeCacheHealth(
     cacheTtlMinutes,
     effectiveTtlMinutes,
     isAutoTtl,
+    ...(ttlProvider ? { ttlProvider } : {}),
     compactRecommendK,
     coldCostUsd: costEst ? costEst.coldCostUsd : null,
     warmCostUsd: costEst ? costEst.warmCostUsd : null,
