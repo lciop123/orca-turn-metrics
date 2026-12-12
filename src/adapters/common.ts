@@ -168,6 +168,7 @@ export function buildSessionMetrics(params: {
   running?: boolean
   turnCount: number
   steps: RawStep[]
+  skipCacheExpiryDetection?: boolean
 }): SessionMetrics | null {
   const { steps } = params
   if (!steps.length && params.turnCount <= 0) return null
@@ -286,7 +287,9 @@ export function buildSessionMetrics(params: {
     })
   }
 
-  annotateCacheExpiryTurns(turns)
+  if (!params.skipCacheExpiryDetection) {
+    annotateCacheExpiryTurns(turns)
+  }
 
   const lastStep = steps[steps.length - 1]
   const latestContext: ContextSnapshot | null = lastStep

@@ -63,7 +63,11 @@ export function parseCodexFile(filePath: string, mtimeMs: number): SessionMetric
   if (!st) return null
   const sig = `${st.size}:${Math.round(st.mtimeMs)}`
   const hit = codexCache.get(filePath)
-  if (hit && hit.sig === sig) return hit.session
+  if (hit && hit.sig === sig) {
+    return hit.session
+      ? { ...hit.session, running: Date.now() - hit.session.updatedAt < 8000 }
+      : null
+  }
 
   let raw = ''
   try {
@@ -213,7 +217,7 @@ export function parseCodexFile(filePath: string, mtimeMs: number): SessionMetric
 
   if (codexCache.size > 150) codexCache.clear()
   codexCache.set(filePath, { sig, session })
-  return session
+  return session ? { ...session } : null
 }
 
 export function scanCodexSessions(

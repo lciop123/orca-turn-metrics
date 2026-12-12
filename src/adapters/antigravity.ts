@@ -188,7 +188,11 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
 
   const sig = `${st.size}:${Math.round(st.mtimeMs)}:${Math.round(dbSt?.mtimeMs || 0)}:${Math.round(walSt?.mtimeMs || 0)}`
   const cached = sessionCache.get(filePath)
-  if (cached && cached.sig === sig) return cached.session
+  if (cached && cached.sig === sig) {
+    return cached.session
+      ? { ...cached.session, running: Date.now() - cached.session.updatedAt < 8000 }
+      : null
+  }
 
   const dbInfo = readAntigravityDb(filePath, convId)
   let cwd = dbInfo.cwd
@@ -282,7 +286,7 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
 
   if (sessionCache.size > 150) sessionCache.clear()
   sessionCache.set(filePath, { sig, session })
-  return session
+  return session ? { ...session } : null
 }
 
 export function scanAntigravitySessions(

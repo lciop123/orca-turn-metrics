@@ -62,12 +62,12 @@ export function computeCacheHealth(
       ? Math.max(0, opts.compactRecommendK)
       : 0
 
-  const enabled = cacheTtlMinutes > 0
   const ttlMs = Math.round(cacheTtlMinutes * 60_000)
+  const enabled = ttlMs > 0
   const coldResendTokens = computeColdResendTokens(session)
   const lastActivityAt = session ? session.latestTurn?.endedAt || session.updatedAt || 0 : 0
   const idleMs = lastActivityAt > 0 ? Math.max(0, nowMs - lastActivityAt) : 0
-  const isRunning = Boolean(session?.running)
+  const isRunning = Boolean(session?.running || session?.latestTurn?.live)
   const remainingMs =
     enabled && lastActivityAt > 0 ? (isRunning ? ttlMs : Math.max(0, ttlMs - idleMs)) : 0
 

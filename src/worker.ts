@@ -120,14 +120,14 @@ function normalizePollSec(v: unknown): number {
 }
 
 export function normalizeCacheTtlMinutes(v: unknown): number {
-  if (v == null || v === '') return 5
+  if (v == null || (typeof v === 'string' && v.trim() === '')) return 5
   const n = Number(v)
   if (!Number.isFinite(n)) return 5
   return Math.min(1440, Math.max(0, Math.round(n)))
 }
 
 export function normalizeCompactRecommendK(v: unknown): number {
-  if (v == null || v === '') return 50
+  if (v == null || (typeof v === 'string' && v.trim() === '')) return 50
   const n = Number(v)
   if (!Number.isFinite(n)) return 50
   return Math.min(2000, Math.max(0, Math.round(n)))
@@ -504,11 +504,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         const strictWorkspaceIsolation =
           Boolean(focusedWorkspace?.id) && (domainMatch.hasWorkspaceRecord || isSharedPathWorkspace)
 
-        const sessions = collectAllSessions(config, homeDir, 24, domainMatch.nativeIds)
-
-        for (const s of sessions) {
-          if (matchesSessionIdSet(s, runningPrefixes)) s.running = true
-        }
+        const sessions = collectAllSessions(config, homeDir, 24, domainMatch.nativeIds).map((s) => ({
+          ...s,
+          running: s.running || matchesSessionIdSet(s, runningPrefixes)
+        }))
         sessions.sort((a, b) => {
           if (a.running !== b.running) return a.running ? -1 : 1
           return b.updatedAt - a.updatedAt
@@ -667,11 +666,46 @@ export default function activate(orca: OrcaWorkerApi): void {
     return buildUsageHistory(merged, range, now, catalog)
   }
 
+  const refreshStateFreshness = (state: MetricsStatePayload): MetricsStatePayload => {
+    const nowMs = Date.now()
+    const cacheHealth = computeCacheHealth(state.active, {
+      nowMs,
+      cacheTtlMinutes: state.config.cacheTtlMinutes,
+      compactRecommendK: state.config.compactRecommendK
+    })
+    const statusBarText = formatStatusBarText(
+      state.active,
+      state.config.tokenScope,
+      state.config.showAgentPrefix,
+      state.resolvedLanguage,
+      cacheHealth
+    )
+    const statusBarTone = computeTone(state.active, cacheHealth)
+    return {
+      ...state,
+      updatedAt: nowMs,
+      cacheHealth,
+      statusBarText,
+      statusBarTone
+    }
+  }
+
   const handleRpc = async (name: string, input?: unknown): Promise<unknown> => {
     const rec = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
     switch (name) {
-      case 'getState':
-        return cleanJson(lastState || (await refresh()))
+      case 'getState': {
+        if (!lastState) return cleanJson(await refresh())
+        if (
+          (lastState.active?.running || lastState.active?.latestTurn?.live) &&
+          Date.now() - lastState.updatedAt > 2000
+        ) {
+          return cleanJson(await refresh())
+        }
+        const fresh = refreshStateFreshness(lastState)
+        lastState = fresh
+        pushStatusBar(fresh)
+        return cleanJson(fresh)
+      }
       case 'refresh':
         historyCache = null
         return cleanJson(await refresh())

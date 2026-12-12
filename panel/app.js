@@ -566,6 +566,7 @@ let launchFeedbackTimer = null
 let revealCleanupTimer = null
 let cacheHealthBase = null
 let cacheHealthClockOffset = 0
+let lastCacheHealthSyncAt = 0
 let cacheHealthTimer = null
 const cleanupCallbacks = []
 const pageMountedAt = Date.now()
@@ -2339,10 +2340,19 @@ function render(state, opts = {}) {
   })
 
   cacheHealthBase = state.cacheHealth || null
-  cacheHealthClockOffset =
-    typeof state.updatedAt === 'number' && Number.isFinite(state.updatedAt) && state.updatedAt > 0
-      ? Date.now() - state.updatedAt
-      : 0
+  if (!cacheHealthBase) {
+    lastCacheHealthSyncAt = 0
+    cacheHealthClockOffset = 0
+  } else if (
+    !opts.preserveClockOffset &&
+    typeof state.updatedAt === 'number' &&
+    Number.isFinite(state.updatedAt) &&
+    state.updatedAt > 0 &&
+    state.updatedAt !== lastCacheHealthSyncAt
+  ) {
+    lastCacheHealthSyncAt = state.updatedAt
+    cacheHealthClockOffset = Date.now() - state.updatedAt
+  }
   const liveHealth = renderCacheHealth(cacheHealthBase)
 
   if (liveHealth.status !== 'cold') {
@@ -2475,7 +2485,7 @@ function setupLanguageListeners() {
                 ...lastState,
                 resolvedLanguage: activeLang
               }
-              render(lastState, { immediate: true })
+              render(lastState, { immediate: true, preserveClockOffset: true })
             }
             if (lastHistory) renderHistory(lastHistory, { immediate: true })
           }
@@ -2698,7 +2708,7 @@ async function init() {
         config: { ...(lastState.config || {}), language: next },
         resolvedLanguage: activeLang
       }
-      render(lastState, { immediate: true })
+      render(lastState, { immediate: true, preserveClockOffset: true })
     }
     if (lastHistory) {
       renderHistory(lastHistory, { immediate: true })

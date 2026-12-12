@@ -1,11 +1,17 @@
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { buildSessionMetrics, type RawStep } from '../src/adapters/common.ts'
+import { parseClaudeFile } from '../src/adapters/claude.ts'
+import { parseCodexFile } from '../src/adapters/codex.ts'
+import { parseGeminiFile } from '../src/adapters/gemini.ts'
+import { parseHermesFile, scanHermesDb } from '../src/adapters/hermes.ts'
+import { parsePiFile } from '../src/adapters/pi.ts'
 import {
   annotateCacheExpiryTurns,
   computeCacheHealth,
@@ -86,11 +92,16 @@ test('computeCacheHealth evaluates all freshness states, TTL boundaries, reasoni
   const t0 = 1_700_000_000_000
   const s = makeSession({ updatedAt: t0 })
 
-  // 1. Disabled when cacheTtlMinutes = 0
+  // 1. Disabled when cacheTtlMinutes = 0 or sub-ms float that rounds to 0ms
   const disabled = computeCacheHealth(s, { nowMs: t0 + 600_000, cacheTtlMinutes: 0, compactRecommendK: 50 })
   assert.equal(disabled.enabled, false)
   assert.equal(disabled.status, 'disabled')
   assert.equal(disabled.suggestCompact, false)
+
+  const tinyTtl = computeCacheHealth(s, { nowMs: t0, cacheTtlMinutes: 1e-7, compactRecommendK: 50 })
+  assert.equal(tinyTtl.ttlMs, 0)
+  assert.equal(tinyTtl.enabled, false)
+  assert.equal(tinyTtl.status, 'disabled')
 
   // 2. Disabled when no session or zero context
   const noSession = computeCacheHealth(null, { nowMs: t0, cacheTtlMinutes: 5, compactRecommendK: 50 })
@@ -106,7 +117,7 @@ test('computeCacheHealth evaluates all freshness states, TTL boundaries, reasoni
   assert.equal(zeroCtx.coldResendTokens, 0, 'reasoning tokens must be excluded from coldResendTokens')
   assert.equal(zeroCtx.status, 'disabled')
 
-  // 3. Running -> active/warm, remainingMs = ttlMs, suggestCompact = false
+  // 3. Running (or latestTurn.live) -> active/warm, remainingMs = ttlMs, suggestCompact = false
   const running = computeCacheHealth(makeSession({ running: true, updatedAt: t0 }), {
     nowMs: t0 + 900_000,
     cacheTtlMinutes: 5,
@@ -116,6 +127,14 @@ test('computeCacheHealth evaluates all freshness states, TTL boundaries, reasoni
   assert.equal(running.remainingMs, 300_000)
   assert.equal(running.suggestCompact, false)
   assert.equal(running.coldResendTokens, 61_700, 'input+cached+cacheWrite+output excluding 3500 reasoning')
+
+  const liveTurnOnly = computeCacheHealth(
+    makeSession({ running: false, updatedAt: t0, latestTurn: { ...s.latestTurn!, live: true } }),
+    { nowMs: t0 + 900_000, cacheTtlMinutes: 5, compactRecommendK: 50 }
+  )
+  assert.equal(liveTurnOnly.status, 'running')
+  assert.equal(liveTurnOnly.remainingMs, 300_000)
+  assert.equal(liveTurnOnly.suggestCompact, false)
 
   // 4. Warm (5m TTL, idle 2m -> remaining 3m > 60s)
   const warm = computeCacheHealth(s, { nowMs: t0 + 120_000, cacheTtlMinutes: 5, compactRecommendK: 50 })
@@ -395,12 +414,14 @@ test('post-hoc cache-miss detection handles full expiry, partial expiry, /compac
 test('worker normalizes cacheTtlMinutes & compactRecommendK and reacts immediately to settings.onDidChange', async () => {
   assert.equal(normalizeCacheTtlMinutes(undefined), 5)
   assert.equal(normalizeCacheTtlMinutes(''), 5)
+  assert.equal(normalizeCacheTtlMinutes('   '), 5)
   assert.equal(normalizeCacheTtlMinutes(0), 0)
   assert.equal(normalizeCacheTtlMinutes(-5), 0)
   assert.equal(normalizeCacheTtlMinutes(2000), 1440)
   assert.equal(normalizeCacheTtlMinutes(15), 15)
 
   assert.equal(normalizeCompactRecommendK(undefined), 50)
+  assert.equal(normalizeCompactRecommendK('   '), 50)
   assert.equal(normalizeCompactRecommendK(0), 0)
   assert.equal(normalizeCompactRecommendK(-10), 0)
   assert.equal(normalizeCompactRecommendK(9999), 2000)
@@ -810,5 +831,566 @@ test('Live Session UI patches Cache Freshness card in place across warm -> expir
     assert.equal(getEl('cacheHealthCard').style.display, 'none')
   } finally {
     ui.disposePanel()
+  }
+})
+
+test('regression: file adapter cache hits recompute running dynamically and worker transitions running -> warm -> expiring -> cold without file changes', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-running-lifecycle-'))
+  const realNow = Date.now()
+  const freshMtime = realNow - 1000 // 1s ago -> initially running: true!
+
+  const piFile = path.join(tmpDir, 'sess-fresh.jsonl')
+  fs.writeFileSync(
+    piFile,
+    [
+      JSON.stringify({ type: 'session', cwd: tmpDir }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: new Date(freshMtime - 2000).toISOString(),
+        message: { role: 'user', content: 'Implement feature', timestamp: freshMtime - 2000 }
+      }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: new Date(freshMtime).toISOString(),
+        message: {
+          role: 'assistant',
+          model: 'claude-sonnet-4-5',
+          timestamp: freshMtime,
+          durationMs: 1800,
+          usage: { input: 2000, cacheRead: 58_000, cacheWrite: 0, output: 1000, reasoning: 0 }
+        }
+      })
+    ].join('\n') + '\n',
+    'utf8'
+  )
+  fs.utimesSync(piFile, freshMtime / 1000, freshMtime / 1000)
+
+  const claudeFile = path.join(tmpDir, 'claude-fresh.jsonl')
+  fs.writeFileSync(
+    claudeFile,
+    [
+      JSON.stringify({ type: 'user', timestamp: new Date(freshMtime - 2000).toISOString(), message: { content: 'hi' } }),
+      JSON.stringify({
+        type: 'assistant',
+        timestamp: new Date(freshMtime).toISOString(),
+        message: {
+          id: 'm1',
+          model: 'claude-sonnet-4-5',
+          usage: { input_tokens: 1000, cache_read_input_tokens: 5000, output_tokens: 200 }
+        }
+      })
+    ].join('\n') + '\n',
+    'utf8'
+  )
+  fs.utimesSync(claudeFile, freshMtime / 1000, freshMtime / 1000)
+
+  const codexFile = path.join(tmpDir, 'codex-fresh.jsonl')
+  fs.writeFileSync(
+    codexFile,
+    [
+      JSON.stringify({ type: 'session_meta', timestamp: new Date(freshMtime - 3000).toISOString(), payload: { session_id: 'cdx-1', cwd: tmpDir } }),
+      JSON.stringify({ type: 'event_msg', timestamp: new Date(freshMtime - 2000).toISOString(), payload: { type: 'user_message', message: 'hello' } }),
+      JSON.stringify({
+        type: 'token_usage_record',
+        timestamp: new Date(freshMtime).toISOString(),
+        payload: {
+          usage: { input_tokens: 6000, cached_input_tokens: 5000, output_tokens: 200 },
+          thread_token_usage: { total_tokens: 6200 }
+        }
+      })
+    ].join('\n') + '\n',
+    'utf8'
+  )
+  fs.utimesSync(codexFile, freshMtime / 1000, freshMtime / 1000)
+
+  const geminiFile = path.join(tmpDir, 'gemini-fresh.json')
+  fs.writeFileSync(
+    geminiFile,
+    JSON.stringify({
+      sessionId: 'gem-1',
+      startTime: new Date(freshMtime - 3000).toISOString(),
+      messages: [
+        { type: 'user', timestamp: new Date(freshMtime - 2000).toISOString(), content: 'hello' },
+        {
+          type: 'gemini',
+          timestamp: new Date(freshMtime).toISOString(),
+          model: 'gemini-2.5-pro',
+          tokens: { input: 6000, cached: 5000, output: 200, thoughts: 0 }
+        }
+      ]
+    }),
+    'utf8'
+  )
+  fs.utimesSync(geminiFile, freshMtime / 1000, freshMtime / 1000)
+
+  const hermesFile = path.join(tmpDir, 'hermes-fresh.jsonl')
+  fs.writeFileSync(
+    hermesFile,
+    [
+      JSON.stringify({ type: 'session', session_id: 'hrm-1', cwd: tmpDir, timestamp: new Date(freshMtime - 3000).toISOString() }),
+      JSON.stringify({ role: 'user', content: 'hello', timestamp: new Date(freshMtime - 2000).toISOString() }),
+      JSON.stringify({
+        role: 'assistant',
+        model: 'claude-sonnet-4-5',
+        timestamp: new Date(freshMtime).toISOString(),
+        usage: { input_tokens: 1000, cache_read_tokens: 5000, output_tokens: 200 }
+      })
+    ].join('\n') + '\n',
+    'utf8'
+  )
+  fs.utimesSync(hermesFile, freshMtime / 1000, freshMtime / 1000)
+
+  const origDateNow = Date.now
+  let fakeNow = realNow
+  Date.now = () => fakeNow
+
+  try {
+    // 1. Direct cache-hit check across file-based adapters (no file writes between calls)
+    assert.equal(parsePiFile(piFile, freshMtime)?.running, true)
+    assert.equal(parseClaudeFile(claudeFile, freshMtime)?.running, true)
+    assert.equal(parseCodexFile(codexFile, freshMtime)?.running, true)
+    assert.equal(parseGeminiFile(geminiFile, freshMtime)?.running, true)
+    assert.equal(parseHermesFile(hermesFile, freshMtime)?.running, true)
+
+    fakeNow = realNow + 15_000
+    assert.equal(parsePiFile(piFile, freshMtime)?.running, false, 'pi cache hit must recompute running=false')
+    assert.equal(parseClaudeFile(claudeFile, freshMtime)?.running, false, 'claude cache hit must recompute running=false')
+    assert.equal(parseCodexFile(codexFile, freshMtime)?.running, false, 'codex cache hit must recompute running=false')
+    assert.equal(parseGeminiFile(geminiFile, freshMtime)?.running, false, 'gemini cache hit must recompute running=false')
+    assert.equal(parseHermesFile(hermesFile, freshMtime)?.running, false, 'hermes cache hit must recompute running=false')
+
+    // 2. Full worker lifecycle with host runningPrefixes working -> idle (no cache poisoning!)
+    fakeNow = realNow
+    let hostWorking = true
+    const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+    const statusUpdates: Array<{ text: string; tone: string; tooltip: string }> = []
+
+    const mockOrca: any = {
+      api: { major: 1, minor: 10 },
+      settings: {
+        get: async () => ({
+          language: 'en',
+          cacheTtlMinutes: 5,
+          compactRecommendK: 50,
+          piSessionsPath: tmpDir,
+          enableAntigravity: false,
+          enableClaude: false,
+          enableCodex: false,
+          enableOpenCode: false,
+          enableGemini: false,
+          enablePi: true,
+          enableHermes: false
+        }),
+        set: async () => undefined,
+        onDidChange: () => ({ dispose() {} })
+      },
+      panels: {
+        handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+          rpcHandlers.set(name, fn)
+          return { dispose() {} }
+        },
+        post: () => undefined
+      },
+      commands: { register: () => ({ dispose() {} }) },
+      events: { on: () => ({ dispose() {} }) },
+      host: {
+        has: (method: string) => method === 'statusBar.update' || method === 'agents.list',
+        call: async (method: string, params: any) => {
+          if (method === 'agents.list') {
+            return {
+              agents: hostWorking
+                ? [{ sessionId: 'sess-fresh', state: 'working' }]
+                : [{ sessionId: 'sess-fresh', state: 'idle' }]
+            }
+          }
+          if (method === 'statusBar.update') {
+            statusUpdates.push({ text: params.text, tone: params.tone, tooltip: params.tooltip })
+          }
+          return { ok: true }
+        }
+      },
+      log: () => undefined
+    }
+
+    activate(mockOrca)
+    try {
+      const refreshRpc = rpcHandlers.get('refresh')!
+
+      // T=0s: both mtime (<8s) and host working -> running
+      const sRunning = (await refreshRpc(undefined)) as MetricsStatePayload
+      assert.equal(sRunning.active?.running, true)
+      assert.equal(sRunning.cacheHealth.status, 'running')
+      assert.equal(sRunning.statusBarTone, 'success')
+
+      // T=20s: host still working -> still running, even past 8s mtime
+      fakeNow = realNow + 20_000
+      const sHostRunning = (await refreshRpc(undefined)) as MetricsStatePayload
+      assert.equal(sHostRunning.active?.running, true)
+      assert.equal(sHostRunning.cacheHealth.status, 'running')
+
+      // T=30s: host becomes idle -> MUST transition to warm (adapter cache was NOT poisoned!)
+      hostWorking = false
+      fakeNow = realNow + 30_000
+      const sWarm = (await refreshRpc(undefined)) as MetricsStatePayload
+      assert.equal(sWarm.active?.running, false)
+      assert.equal(sWarm.cacheHealth.status, 'warm')
+
+      // T=255s: ~44s remaining -> expiring + suggestCompact
+      fakeNow = realNow + 255_000
+      const sExpiring = (await refreshRpc(undefined)) as MetricsStatePayload
+      assert.equal(sExpiring.cacheHealth.status, 'expiring')
+      assert.equal(sExpiring.cacheHealth.suggestCompact, true)
+
+      // T=360s: idle > 5m -> cold + ⚠Cold status bar update
+      fakeNow = realNow + 360_000
+      const sCold = (await refreshRpc(undefined)) as MetricsStatePayload
+      assert.equal(sCold.cacheHealth.status, 'cold')
+      assert.equal(sCold.statusBarTone, 'warning')
+      assert.match(sCold.statusBarText, /⚠Cold/)
+      const lastBar = statusUpdates[statusUpdates.length - 1]
+      assert.match(lastBar.text, /⚠Cold/)
+      assert.equal(lastBar.tone, 'warning')
+    } finally {
+      deactivate()
+    }
+  } finally {
+    Date.now = origDateNow
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('regression: worker getState refreshes stale updatedAt/cacheHealth and panel local re-renders do not drift cacheHealthClockOffset', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-getstate-fresh-'))
+  const realNow = Date.now()
+  const turnTs = realNow - 60_000 // 1m ago -> warm
+  const piFile = path.join(tmpDir, 'sess-getstate.jsonl')
+  fs.writeFileSync(
+    piFile,
+    [
+      JSON.stringify({ type: 'session', cwd: tmpDir }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: new Date(turnTs - 1500).toISOString(),
+        message: { role: 'user', content: 'Check getState', timestamp: turnTs - 1500 }
+      }),
+      JSON.stringify({
+        type: 'message',
+        timestamp: new Date(turnTs).toISOString(),
+        message: {
+          role: 'assistant',
+          model: 'claude-sonnet-4-5',
+          timestamp: turnTs,
+          durationMs: 1500,
+          usage: { input: 2000, cacheRead: 58_000, cacheWrite: 0, output: 1000, reasoning: 0 }
+        }
+      })
+    ].join('\n') + '\n',
+    'utf8'
+  )
+  fs.utimesSync(piFile, turnTs / 1000, turnTs / 1000)
+
+  const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const statusUpdates: Array<{ text: string; tone: string }> = []
+  const mockOrca: any = {
+    api: { major: 1, minor: 10 },
+    settings: {
+      get: async () => ({
+        language: 'en',
+        pollIntervalSec: 60,
+        cacheTtlMinutes: 5,
+        compactRecommendK: 50,
+        piSessionsPath: tmpDir,
+        enableAntigravity: false,
+        enableClaude: false,
+        enableCodex: false,
+        enableOpenCode: false,
+        enableGemini: false,
+        enablePi: true,
+        enableHermes: false
+      }),
+      set: async () => undefined,
+      onDidChange: () => ({ dispose() {} })
+    },
+    panels: {
+      handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+        rpcHandlers.set(name, fn)
+        return { dispose() {} }
+      },
+      post: () => undefined
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    host: {
+      has: (method: string) => method === 'statusBar.update',
+      call: async (method: string, params: any) => {
+        if (method === 'statusBar.update') {
+          statusUpdates.push({ text: params.text, tone: params.tone })
+        }
+        return { ok: true }
+      }
+    },
+    log: () => undefined
+  }
+
+  const origDateNow = Date.now
+  let fakeNow = realNow
+  Date.now = () => fakeNow
+
+  activate(mockOrca)
+  try {
+    const getState = rpcHandlers.get('getState')!
+    const s1 = (await getState(undefined)) as MetricsStatePayload
+    assert.equal(s1.cacheHealth.status, 'warm')
+    assert.equal(s1.updatedAt, realNow)
+
+    // Advance 6 minutes WITHOUT calling refresh -> getState must return fresh updatedAt & cold cacheHealth
+    fakeNow = realNow + 6 * 60_000
+    const s2 = (await getState(undefined)) as MetricsStatePayload
+    assert.equal(s2.updatedAt, fakeNow)
+    assert.equal(s2.cacheHealth.status, 'cold')
+    assert.match(s2.statusBarText, /⚠Cold/)
+    assert.equal(statusUpdates[statusUpdates.length - 1].tone, 'warning')
+  } finally {
+    Date.now = origDateNow
+    deactivate()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+
+  // Panel side: local re-renders (e.g. lang switch) with stale state.updatedAt must NOT snap countdown backward
+  const repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const i18nCode = fs.readFileSync(path.join(repoDir, 'panel', 'i18n.js'), 'utf8')
+  const appCode = fs.readFileSync(path.join(repoDir, 'panel', 'app.js'), 'utf8')
+
+  const makeNode = (id = '') => {
+    const classes = new Set<string>()
+    const attrs = new Map<string, string>()
+    const node: any = {
+      id,
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      checked: false,
+      style: { setProperty: () => undefined },
+      dataset: {},
+      children: [] as any[],
+      className: '',
+      parentNode: null as any,
+      classList: {
+        add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+        remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+        toggle: (c: string, force?: boolean) => {
+          const on = force === undefined ? !classes.has(c) : Boolean(force)
+          if (on) classes.add(c)
+          else classes.delete(c)
+          return on
+        },
+        contains: (c: string) => classes.has(c)
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => attrs.delete(k),
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      appendChild: (c: any) => {
+        c.parentNode = node
+        node.children.push(c)
+        return c
+      },
+      insertBefore: (c: any, ref: any) => {
+        c.parentNode = node
+        const idx = ref ? node.children.indexOf(ref) : -1
+        if (idx >= 0) node.children.splice(idx, 0, c)
+        else node.children.push(c)
+        return c
+      },
+      remove: () => undefined
+    }
+    return node
+  }
+
+  const elements = new Map<string, any>()
+  const getEl = (id: string) => {
+    let n = elements.get(id)
+    if (!n) {
+      n = makeNode(id)
+      elements.set(id, n)
+    }
+    return n
+  }
+
+  let panelNow = 1_700_000_180_000
+  class FakeDate extends Date {
+    static override now() {
+      return panelNow
+    }
+  }
+  const docEl = makeNode('html')
+  const sandbox: any = {
+    URLSearchParams,
+    console,
+    Date: FakeDate,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    JSON,
+    Intl,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => undefined,
+    performance: { now: () => 0 },
+    matchMedia: () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }),
+    navigator: { language: 'en-US', languages: ['en-US'] },
+    localStorage: { getItem: () => null, setItem: () => undefined },
+    getComputedStyle: () => ({ getPropertyValue: () => '', visibility: 'visible', color: 'rgb(0,0,0)' }),
+    document: {
+      documentElement: docEl,
+      title: '',
+      hidden: false,
+      visibilityState: 'visible',
+      body: makeNode('body'),
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      createElement: () => makeNode(),
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined
+    },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    location: { search: '' },
+    innerWidth: 340,
+    innerHeight: 680
+  }
+  sandbox.window = sandbox
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(i18nCode, sandbox, { filename: 'panel/i18n.js' })
+  vm.runInNewContext(appCode, sandbox, { filename: 'panel/app.js' })
+
+  const ui = sandbox.TurnMetricsUI
+  const t0 = 1_700_000_000_000
+  const sess = makeSession({ updatedAt: t0 })
+  const warmAt3m = computeCacheHealth(sess, { nowMs: panelNow, cacheTtlMinutes: 5, compactRecommendK: 50 })
+  const initialPayload = {
+    updatedAt: panelNow,
+    focusedWorkspace: null,
+    config: {
+      clickOpenMode: 'sidebar',
+      defaultPanelTab: 'live',
+      popoverAutoClose: true,
+      tokenScope: 'session',
+      panelTheme: 'dark',
+      language: 'en',
+      showAgentPrefix: false,
+      pollIntervalSec: 3,
+      cacheTtlMinutes: 5,
+      compactRecommendK: 50,
+      opencodeDbPath: '',
+      piSessionsPath: '',
+      hermesStatePath: '',
+      enabledSources: { antigravity: true, claude: true, codex: true, opencode: true, gemini: true, pi: true, hermes: true }
+    },
+    resolvedLanguage: 'en',
+    selectedKey: sess.key,
+    pinnedKey: null,
+    followMode: 'workspace-recent',
+    active: sess,
+    cacheHealth: warmAt3m,
+    sessions: [sess],
+    statusBarText: formatStatusBarText(sess, 'session', false, 'en', warmAt3m),
+    statusBarTone: 'accent'
+  }
+
+  try {
+    ui.render(initialPayload, { immediate: true })
+    assert.match(getEl('chStatusText').textContent, /Cache Warm · ~2m left/)
+
+    // Advance client clock 150s -> now 5m30s idle (cold)
+    panelNow += 150_000
+    ui.renderCacheHealth(warmAt3m)
+    assert.match(getEl('chStatusText').textContent, /Likely Expired · Idle 5m/)
+
+    // Simulate local re-render with stale updatedAt (e.g., langBtn / locale.host)
+    ui.applyPanelLanguage('zh', 'zh')
+    ui.render({ ...initialPayload, resolvedLanguage: 'zh' }, { immediate: true, preserveClockOffset: true })
+    assert.match(getEl('chStatusText').textContent, /可能已过期 · 已静默 5m/)
+
+    // Even without explicit preserveClockOffset, same state.updatedAt must not drift clock offset
+    ui.render({ ...initialPayload, resolvedLanguage: 'en' }, { immediate: true })
+    assert.match(getEl('chStatusText').textContent, /Likely Expired · Idle 5m/)
+  } finally {
+    ui.disposePanel()
+  }
+})
+
+test('regression: Hermes DB synthetic distributeByWeights turns do not trigger false-positive cacheExpiredTokens', () => {
+  const req = createRequire(import.meta.url)
+  const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string) => any }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-hermes-synth-'))
+  const dbPath = path.join(tmpDir, 'state.db')
+
+  try {
+    const db = new DatabaseSync(dbPath)
+    db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        model TEXT,
+        cwd TEXT,
+        started_at INTEGER,
+        ended_at INTEGER,
+        last_activity_at INTEGER,
+        input_tokens INTEGER,
+        cache_read_tokens INTEGER,
+        output_tokens INTEGER
+      );
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT,
+        role TEXT,
+        content TEXT,
+        timestamp INTEGER,
+        token_count INTEGER
+      );
+    `)
+
+    const now = Date.now()
+    // Session totals with <50% average cache rate and no per-message usage columns -> triggers distributeByWeights
+    db.prepare(
+      `INSERT INTO sessions (id, title, model, cwd, started_at, ended_at, last_activity_at, input_tokens, cache_read_tokens, output_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run('h-synth-1', 'Weighted Hermes', 'claude-sonnet-4-5', tmpDir, now - 60_000, now - 10_000, now - 10_000, 90_000, 10_000, 3_000)
+
+    const insMsg = db.prepare(
+      `INSERT INTO messages (session_id, role, content, timestamp, token_count) VALUES (?, ?, ?, ?, ?)`
+    )
+    insMsg.run('h-synth-1', 'user', 'Turn 1', now - 50_000, 100)
+    insMsg.run('h-synth-1', 'assistant', 'Resp 1', now - 45_000, 1000)
+    insMsg.run('h-synth-1', 'user', 'Turn 2', now - 35_000, 100)
+    insMsg.run('h-synth-1', 'assistant', 'Resp 2', now - 30_000, 1000)
+    insMsg.run('h-synth-1', 'user', 'Turn 3', now - 20_000, 100)
+    insMsg.run('h-synth-1', 'assistant', 'Resp 3', now - 10_000, 1000)
+    db.close()
+
+    const sessions = scanHermesDb(dbPath, 10)
+    assert.equal(sessions.length, 1)
+    assert.equal(sessions[0].turns.length, 3)
+    for (const t of sessions[0].turns) {
+      assert.equal(
+        t.cacheExpiredTokens,
+        undefined,
+        `Synthetic weighted Hermes turn #${t.turnIndex} must not be flagged as cache expiry`
+      )
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
   }
 })
