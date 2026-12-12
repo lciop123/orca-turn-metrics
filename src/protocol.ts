@@ -49,6 +49,25 @@ export const SOURCE_LABELS: Record<AgentSource, { name: string; tag: string; col
   hermes: { name: 'Hermes', tag: 'HRM', color: '#f472b6' }
 }
 
+export type CacheFreshnessStatus = 'disabled' | 'running' | 'warm' | 'expiring' | 'cold'
+
+export interface CacheHealthInfo {
+  enabled: boolean
+  status: CacheFreshnessStatus
+  coldResendTokens: number
+  lastActivityAt: number
+  idleMs: number
+  ttlMs: number
+  remainingMs: number
+  cacheTtlMinutes: number
+  compactRecommendK: number
+  coldCostUsd: number | null
+  warmCostUsd: number | null
+  extraCostUsd: number | null
+  suggestCompact: boolean
+  model?: string
+}
+
 export interface TurnMetric {
   turnIndex: number
   startedAt: number
@@ -67,6 +86,14 @@ export interface TurnMetric {
   durMs: number | null
   tps: number | null
   live: boolean
+  /** First model call prompt tokens of this turn (used for accurate cache-miss detection). */
+  entryInput?: number
+  entryCached?: number
+  entryCacheWrite?: number
+  /** Final model call context footprint at the end of this turn. */
+  endContextTokens?: number
+  /** Estimated tokens recomputed uncached due to prompt cache expiry (>= 2000). */
+  cacheExpiredTokens?: number
 }
 
 export interface ContextSnapshot {
@@ -114,6 +141,8 @@ export interface PluginConfig {
   language: LanguagePreference
   showAgentPrefix: boolean
   pollIntervalSec: number
+  cacheTtlMinutes: number
+  compactRecommendK: number
   opencodeDbPath: string
   piSessionsPath: string
   hermesStatePath: string
@@ -134,6 +163,7 @@ export interface MetricsStatePayload {
   pinnedKey: string | null
   followMode: FollowMode
   active: SessionMetrics | null
+  cacheHealth: CacheHealthInfo
   sessions: SessionMetrics[]
   statusBarText: string
   statusBarTone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
@@ -282,7 +312,8 @@ export function formatStatusBarText(
   session: SessionMetrics | null,
   scope: TokenScope,
   showAgentPrefix: boolean,
-  lang: ResolvedLanguage = 'zh'
+  lang: ResolvedLanguage = 'zh',
+  cacheHealth?: CacheHealthInfo | null
 ): string {
   if (!session) {
     return lang === 'en'
@@ -299,12 +330,32 @@ export function formatStatusBarText(
   const tpsShort = tpsStr.replace(/ tok\/s$/, ' t/s')
   const tpsTight = tpsShort.replace(/ t\/s$/, 't/s')
   const prefix = showAgentPrefix ? `[${SOURCE_LABELS[session.source].tag}] ` : ''
+  const isCold = cacheHealth?.status === 'cold'
 
   // Orca enforces a 64-character max length on statusBar.update `text`.
   // Step through progressively tighter formats so neither English nor Chinese
-  // (with or without agent prefix) is ever rejected by the host.
-  const candidates =
-    lang === 'en'
+  // (with or without agent prefix or cold alert) is ever rejected by the host.
+  const candidates = isCold
+    ? lang === 'en'
+      ? (() => {
+          const turnUnit = turns === 1 ? 'turn' : 'turns'
+          return [
+            `${prefix}${tok} tokens • ⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
+            `${prefix}${tok} tok • ⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
+            `${prefix}${tok} tok • ⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok} tok·⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok} tok·⚠Cold │ ${turns}t │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok}·⚠Cold│${turns}t│${ttftShort}│${tpsTight}`
+          ]
+        })()
+      : [
+          `${prefix}${tok} tokens • ⚠缓存已过 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
+          `${prefix}${tok} tok • ⚠缓存已过 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
+          `${prefix}${tok} tok • ⚠已过期 │ ${turns} 回合 │ ${ttftStr} │ ${tpsShort}`,
+          `${prefix}${tok} tok·⚠已过期 │ ${turns}回合 │ ${ttftStr} │ ${tpsShort}`,
+          `${prefix}${tok}·⚠已过期│${turns}轮│${ttftShort}│${tpsTight}`
+        ]
+    : lang === 'en'
       ? (() => {
           const turnUnit = turns === 1 ? 'turn' : 'turns'
           return [

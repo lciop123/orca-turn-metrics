@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { collectAllSessions } from './adapters/index.ts'
 import { defaultHomeDir, normFsPath } from './adapters/common.ts'
+import { computeCacheHealth } from './cache-health.ts'
 import {
   buildUsageHistory,
   normalizeHistoryRange,
@@ -34,6 +35,7 @@ import {
 import {
   clampStatusBarText,
   formatStatusBarText,
+  type CacheHealthInfo,
   type ClickOpenMode,
   type HistoryRange,
   type MetricsStatePayload,
@@ -72,6 +74,8 @@ function defaultConfig(): PluginConfig {
     language: 'auto',
     showAgentPrefix: false,
     pollIntervalSec: 3,
+    cacheTtlMinutes: 5,
+    compactRecommendK: 50,
     opencodeDbPath: '',
     piSessionsPath: '',
     hermesStatePath: '',
@@ -115,9 +119,27 @@ function normalizePollSec(v: unknown): number {
   return Math.min(60, Math.max(2, Math.round(n)))
 }
 
-function computeTone(session: SessionMetrics | null): MetricsStatePayload['statusBarTone'] {
+export function normalizeCacheTtlMinutes(v: unknown): number {
+  if (v == null || v === '') return 5
+  const n = Number(v)
+  if (!Number.isFinite(n)) return 5
+  return Math.min(1440, Math.max(0, Math.round(n)))
+}
+
+export function normalizeCompactRecommendK(v: unknown): number {
+  if (v == null || v === '') return 50
+  const n = Number(v)
+  if (!Number.isFinite(n)) return 50
+  return Math.min(2000, Math.max(0, Math.round(n)))
+}
+
+function computeTone(
+  session: SessionMetrics | null,
+  cacheHealth?: CacheHealthInfo | null
+): MetricsStatePayload['statusBarTone'] {
   if (!session) return 'neutral'
   if (session.running || session.latestTurn?.live) return 'success'
+  if (cacheHealth?.status === 'cold') return 'warning'
   const tps = session.latestTurn?.tps
   if (tps != null && tps >= 100) return 'success'
   if (Date.now() - session.updatedAt < 120_000) return 'accent'
@@ -184,6 +206,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         language: normalizeLanguage(s.language),
         showAgentPrefix: Boolean(s.showAgentPrefix),
         pollIntervalSec: normalizePollSec(s.pollIntervalSec),
+        cacheTtlMinutes: normalizeCacheTtlMinutes(s.cacheTtlMinutes),
+        compactRecommendK: normalizeCompactRecommendK(s.compactRecommendK),
         opencodeDbPath: typeof s.opencodeDbPath === 'string' ? s.opencodeDbPath : '',
         piSessionsPath: typeof s.piSessionsPath === 'string' ? s.piSessionsPath : '',
         hermesStatePath: typeof s.hermesStatePath === 'string' ? s.hermesStatePath : '',
@@ -389,7 +413,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       state.followMode,
       state.config.clickOpenMode,
       state.focusedWorkspace?.name,
-      state.resolvedLanguage
+      state.resolvedLanguage,
+      state.cacheHealth
     )
     const sig = `${text}\n${state.statusBarTone}\n${tooltip}`
     if (sig !== lastBarSig) {
@@ -424,20 +449,30 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const applyConfigToLastState = (): MetricsStatePayload | null => {
     if (!lastState) return null
+    const nowMs = Date.now()
     const resolvedLanguage = getResolvedLanguage()
+    const cacheHealth = computeCacheHealth(lastState.active, {
+      nowMs,
+      cacheTtlMinutes: config.cacheTtlMinutes,
+      compactRecommendK: config.compactRecommendK
+    })
     const statusBarText = formatStatusBarText(
       lastState.active,
       config.tokenScope,
       config.showAgentPrefix,
-      resolvedLanguage
+      resolvedLanguage,
+      cacheHealth
     )
+    const statusBarTone = computeTone(lastState.active, cacheHealth)
     const nextState: MetricsStatePayload = {
       ...lastState,
-      updatedAt: Date.now(),
+      updatedAt: nowMs,
       config: { ...config, enabledSources: { ...config.enabledSources } },
       resolvedLanguage,
       pinnedKey,
-      statusBarText
+      cacheHealth,
+      statusBarText,
+      statusBarTone
     }
     lastState = nextState
     pushStatusBar(nextState)
@@ -501,17 +536,24 @@ export default function activate(orca: OrcaWorkerApi): void {
           ...config,
           enabledSources: { ...config.enabledSources }
         }
+        const nowMs = Date.now()
         const resolvedLanguage = getResolvedLanguage()
+        const cacheHealth = computeCacheHealth(active, {
+          nowMs,
+          cacheTtlMinutes: liveConfig.cacheTtlMinutes,
+          compactRecommendK: liveConfig.compactRecommendK
+        })
         const statusBarText = formatStatusBarText(
           active,
           liveConfig.tokenScope,
           liveConfig.showAgentPrefix,
-          resolvedLanguage
+          resolvedLanguage,
+          cacheHealth
         )
-        const statusBarTone = computeTone(active)
+        const statusBarTone = computeTone(active, cacheHealth)
 
         const state: MetricsStatePayload = {
-          updatedAt: Date.now(),
+          updatedAt: nowMs,
           focusedWorkspace,
           config: liveConfig,
           resolvedLanguage,
@@ -519,6 +561,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           pinnedKey,
           followMode,
           active,
+          cacheHealth,
           sessions: orderedSessions.slice(0, 24),
           statusBarText,
           statusBarTone
@@ -643,23 +686,31 @@ export default function activate(orca: OrcaWorkerApi): void {
             ? lastState.sessions.find((s) => s.key === pinnedKey) || null
             : null
           if (pinned) {
+            const nowMs = Date.now()
             const resolvedLanguage = getResolvedLanguage()
+            const cacheHealth = computeCacheHealth(pinned, {
+              nowMs,
+              cacheTtlMinutes: config.cacheTtlMinutes,
+              compactRecommendK: config.compactRecommendK
+            })
             const statusBarText = formatStatusBarText(
               pinned,
               config.tokenScope,
               config.showAgentPrefix,
-              resolvedLanguage
+              resolvedLanguage,
+              cacheHealth
             )
             lastState = {
               ...lastState,
-              updatedAt: Date.now(),
+              updatedAt: nowMs,
               resolvedLanguage,
               pinnedKey,
               selectedKey: pinned.key,
               followMode: 'pinned',
               active: pinned,
+              cacheHealth,
               statusBarText,
-              statusBarTone: computeTone(pinned)
+              statusBarTone: computeTone(pinned, cacheHealth)
             }
             pushStatusBar(lastState)
             broadcastState(lastState)

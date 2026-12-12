@@ -1,5 +1,6 @@
 import { isPathInside, normFsPath } from './adapters/common.ts'
 import { normalizeNativeIdVariants, workspaceLookupKeys } from './orca-domain.ts'
+import { estimateCostUsd } from './pricing.ts'
 import {
   calcCachePct,
   type AgentSource,
@@ -206,27 +207,7 @@ export function resolveSessionProject(
 const DAY_MS = 86_400_000
 const HEATMAP_DAYS = 365
 
-interface ModelPricePerM {
-  input: number
-  cached: number
-  cacheWrite: number
-  output: number
-}
-
-const MODEL_PRICING: Array<{ pattern: RegExp; price: ModelPricePerM }> = [
-  { pattern: /claude[-_ ]?opus[-_ ]?4/i, price: { input: 15, cached: 1.5, cacheWrite: 18.75, output: 75 } },
-  { pattern: /claude[-_ ]?sonnet[-_ ]?4|claude[-_ ]?3[.-]7[-_ ]?sonnet|claude[-_ ]?3[.-]5[-_ ]?sonnet/i, price: { input: 3, cached: 0.3, cacheWrite: 3.75, output: 15 } },
-  { pattern: /claude[-_ ]?haiku[-_ ]?4|claude[-_ ]?3[.-]5[-_ ]?haiku/i, price: { input: 0.8, cached: 0.08, cacheWrite: 1, output: 4 } },
-  { pattern: /gpt[-_ ]?5[.-]?mini|o4[-_ ]?mini|o3[-_ ]?mini/i, price: { input: 0.25, cached: 0.025, cacheWrite: 0.25, output: 2 } },
-  { pattern: /gpt[-_ ]?5|codex/i, price: { input: 1.25, cached: 0.125, cacheWrite: 1.25, output: 10 } },
-  { pattern: /gpt[-_ ]?4o[-_ ]?mini/i, price: { input: 0.15, cached: 0.075, cacheWrite: 0.15, output: 0.6 } },
-  { pattern: /gpt[-_ ]?4o|gpt[-_ ]?4\.1/i, price: { input: 2, cached: 0.5, cacheWrite: 2, output: 8 } },
-  { pattern: /o3\b|o1\b/i, price: { input: 2, cached: 0.5, cacheWrite: 2, output: 8 } },
-  { pattern: /gemini[-_ ]?(2\.5|3|4)[-_ .]*(flash|lite)/i, price: { input: 0.3, cached: 0.03, cacheWrite: 0.3, output: 2.5 } },
-  { pattern: /gemini[-_ ]?(2\.5|3|4)/i, price: { input: 1.25, cached: 0.125, cacheWrite: 1.25, output: 10 } },
-  { pattern: /deepseek/i, price: { input: 0.27, cached: 0.07, cacheWrite: 0.27, output: 1.1 } },
-  { pattern: /qwen/i, price: { input: 0.4, cached: 0.08, cacheWrite: 0.4, output: 1.6 } }
-]
+export { estimateCostUsd } from './pricing.ts'
 
 export function normalizeHistoryRange(v: unknown): HistoryRange {
   if (v === '7d' || v === '30d' || v === '90d' || v === 'all') return v
@@ -252,26 +233,6 @@ export function toLocalDateKey(ts: number): string {
   const m = String(d.getMonth() + 1).padStart(2, '0')
   const day = String(d.getDate()).padStart(2, '0')
   return `${y}-${m}-${day}`
-}
-
-export function estimateCostUsd(
-  model: string | undefined,
-  input: number,
-  cached: number,
-  cacheWrite: number,
-  output: number
-): number | null {
-  if (!model) return null
-  const matched = MODEL_PRICING.find((p) => p.pattern.test(model))
-  if (!matched) return null
-  const { price } = matched
-  const usd =
-    (Math.max(0, input) * price.input +
-      Math.max(0, cached) * price.cached +
-      Math.max(0, cacheWrite) * price.cacheWrite +
-      Math.max(0, output) * price.output) /
-    1_000_000
-  return Number.isFinite(usd) ? usd : null
 }
 
 function computeStreaks(

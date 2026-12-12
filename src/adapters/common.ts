@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { annotateCacheExpiryTurns } from '../cache-health.ts'
 import {
   calcCachePct,
   type AgentSource,
@@ -237,6 +238,31 @@ export function buildSessionMetrics(params: {
       }
     }
 
+    const firstCall =
+      grp.find((s) => Math.max(0, s.input) + Math.max(0, s.cached) + Math.max(0, s.cacheWrite) > 0) ||
+      grp[0]
+    const lastCall =
+      [...grp]
+        .reverse()
+        .find(
+          (s) =>
+            Math.max(0, s.input) +
+              Math.max(0, s.cached) +
+              Math.max(0, s.cacheWrite) +
+              Math.max(0, s.output) >
+            0
+        ) || grp[grp.length - 1]
+
+    const entryInput = firstCall ? Math.max(0, firstCall.input) : 0
+    const entryCached = firstCall ? Math.max(0, firstCall.cached) : 0
+    const entryCacheWrite = firstCall ? Math.max(0, firstCall.cacheWrite) : 0
+    const endContextTokens = lastCall
+      ? Math.max(0, lastCall.input) +
+        Math.max(0, lastCall.cached) +
+        Math.max(0, lastCall.cacheWrite) +
+        Math.max(0, lastCall.output)
+      : 0
+
     const tps = timedOut > 0 && timedGenMs > 0 ? timedOut / (timedGenMs / 1000) : null
     turns.push({
       turnIndex: tidx,
@@ -252,9 +278,15 @@ export function buildSessionMetrics(params: {
       genMs: sumGenMs > 0 ? sumGenMs : null,
       durMs: sumDurMs > 0 ? sumDurMs : null,
       tps,
-      live
+      live,
+      entryInput,
+      entryCached,
+      entryCacheWrite,
+      endContextTokens
     })
   }
+
+  annotateCacheExpiryTurns(turns)
 
   const lastStep = steps[steps.length - 1]
   const latestContext: ContextSnapshot | null = lastStep

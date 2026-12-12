@@ -564,6 +564,9 @@ let colorCanvasCtx = null
 let themeObserver = null
 let launchFeedbackTimer = null
 let revealCleanupTimer = null
+let cacheHealthBase = null
+let cacheHealthClockOffset = 0
+let cacheHealthTimer = null
 const cleanupCallbacks = []
 const pageMountedAt = Date.now()
 
@@ -1039,7 +1042,11 @@ function setMainTab(tab, opts = {}) {
   }
   syncHeaderTitle()
   if (activeMainTab === 'history') {
+    stopCacheHealthTimer()
     void loadHistory(false)
+  } else {
+    renderCacheHealth(cacheHealthBase)
+    syncCacheHealthTimer()
   }
 }
 
@@ -1867,6 +1874,186 @@ function renderHistory(data, opts = {}) {
   renderModels(data.models || [], data.agents || [], { animateReveal, immediate })
 }
 
+/* ========== Cache Freshness Card & Live 1s Countdown ========== */
+
+function computeClientCacheHealth(base, nowMs) {
+  if (
+    !base ||
+    !base.enabled ||
+    base.status === 'disabled' ||
+    !(base.coldResendTokens > 0) ||
+    !(base.lastActivityAt > 0)
+  ) {
+    return {
+      enabled: Boolean(base && base.enabled),
+      status: 'disabled',
+      coldResendTokens: base?.coldResendTokens || 0,
+      lastActivityAt: base?.lastActivityAt || 0,
+      idleMs: 0,
+      ttlMs: base?.ttlMs || 0,
+      remainingMs: 0,
+      cacheTtlMinutes: base?.cacheTtlMinutes || 0,
+      compactRecommendK: base?.compactRecommendK || 0,
+      coldCostUsd: base?.coldCostUsd ?? null,
+      warmCostUsd: base?.warmCostUsd ?? null,
+      extraCostUsd: base?.extraCostUsd ?? null,
+      suggestCompact: false
+    }
+  }
+
+  if (base.status === 'running') {
+    return base
+  }
+
+  const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now() - cacheHealthClockOffset
+  const ttlMs = base.ttlMs > 0 ? base.ttlMs : Math.round((base.cacheTtlMinutes || 0) * 60_000)
+  const idleMs = Math.max(0, now - base.lastActivityAt)
+  const remainingMs = Math.max(0, ttlMs - idleMs)
+
+  let status
+  if (idleMs >= ttlMs) {
+    status = 'cold'
+  } else if (remainingMs > 0 && remainingMs <= Math.min(60_000, ttlMs * 0.25)) {
+    status = 'expiring'
+  } else {
+    status = 'warm'
+  }
+
+  const compactRecommendK = base.compactRecommendK || 0
+  const suggestCompact =
+    compactRecommendK > 0 &&
+    (status === 'cold' || status === 'expiring') &&
+    base.coldResendTokens >= compactRecommendK * 1000
+
+  return {
+    ...base,
+    status,
+    ttlMs,
+    idleMs,
+    remainingMs,
+    suggestCompact
+  }
+}
+
+function renderCacheHealth(baseHealth, nowMsOverride) {
+  const card = el('cacheHealthCard')
+  const heroBar = el('heroBar')
+  const live = computeClientCacheHealth(baseHealth, nowMsOverride)
+  const lang = activeLang
+  const d = I18N.dict(lang)
+
+  const isCold = live.status === 'cold'
+  if (heroBar) {
+    heroBar.classList.toggle('is-cold', isCold)
+  }
+  if (isCold) {
+    tweener.reset('mCache')
+    setTextIfChanged(el('mCache'), d.cacheHeroCold)
+  } else if (lastState && lastState.active) {
+    const scope = lastState.config?.tokenScope || 'session'
+    const { cachePct } = pickScope(lastState.active, scope)
+    const mCache = el('mCache')
+    if (mCache && (mCache.textContent === I18N.dict('en').cacheHeroCold || mCache.textContent === I18N.dict('zh').cacheHeroCold)) {
+      setTextIfChanged(mCache, I18N.formatCacheShort(cachePct, lang))
+    }
+  }
+
+  if (!card) return live
+
+  if (!live.enabled || live.status === 'disabled' || live.coldResendTokens <= 0) {
+    setStylePropIfChanged(card, 'display', 'none')
+    setClassIfChanged(card, 'card cache-health-card')
+    return live
+  }
+
+  setStylePropIfChanged(card, 'display', 'flex')
+  setClassIfChanged(card, `card cache-health-card state-${live.status}`)
+
+  const pill = el('chStatusPill')
+  if (pill) setClassIfChanged(pill, `ch-pill state-${live.status}`)
+
+  const dot = el('chStatusDot')
+  if (dot) setClassIfChanged(dot, `ch-dot state-${live.status}`)
+
+  setTextIfChanged(
+    el('chStatusText'),
+    I18N.formatCacheStatusText(live.status, live.remainingMs, live.idleMs, lang)
+  )
+
+  const ttlNote = el('chTtlNote')
+  setTextIfChanged(ttlNote, I18N.formatCacheTtlNote(live.cacheTtlMinutes, lang))
+  setTitleIfChanged(ttlNote, d.cacheEstimateNoteTitle)
+
+  setTextIfChanged(
+    el('chResendText'),
+    I18N.formatCacheResend(fmtTokens(live.coldResendTokens), lang)
+  )
+
+  const costEl = el('chCostText')
+  if (live.coldCostUsd != null && live.warmCostUsd != null) {
+    const coldStr = fmtCost(live.coldCostUsd)
+    const warmStr = fmtCost(live.warmCostUsd)
+    if (coldStr !== '-' && warmStr !== '-') {
+      setStylePropIfChanged(costEl, 'display', 'inline')
+      setTextIfChanged(costEl, I18N.formatCacheCostCompare(coldStr, warmStr, lang))
+      setTitleIfChanged(costEl, d.cacheEstimateNoteTitle)
+    } else {
+      setStylePropIfChanged(costEl, 'display', 'none')
+    }
+  } else {
+    setStylePropIfChanged(costEl, 'display', 'none')
+  }
+
+  const adviceBanner = el('chAdviceBanner')
+  if (live.suggestCompact) {
+    setStylePropIfChanged(adviceBanner, 'display', 'flex')
+    setClassIfChanged(adviceBanner, `ch-advice state-${live.status}`)
+    setTextIfChanged(el('chAdviceText'), d.cacheAdviceCompact)
+  } else {
+    setStylePropIfChanged(adviceBanner, 'display', 'none')
+  }
+
+  return live
+}
+
+function stopCacheHealthTimer() {
+  if (cacheHealthTimer !== null) {
+    clearTimeout(cacheHealthTimer)
+    cacheHealthTimer = null
+  }
+}
+
+function shouldRunCacheHealthTimer() {
+  if (activeMainTab !== 'live') return false
+  if (document.hidden || document.visibilityState === 'hidden') return false
+  if (
+    !cacheHealthBase ||
+    !cacheHealthBase.enabled ||
+    cacheHealthBase.status === 'disabled' ||
+    cacheHealthBase.status === 'running' ||
+    !(cacheHealthBase.coldResendTokens > 0) ||
+    !(cacheHealthBase.lastActivityAt > 0)
+  ) {
+    return false
+  }
+  return true
+}
+
+function syncCacheHealthTimer() {
+  if (!shouldRunCacheHealthTimer()) {
+    stopCacheHealthTimer()
+    return
+  }
+  if (cacheHealthTimer !== null) return
+  const tick = () => {
+    cacheHealthTimer = null
+    if (!shouldRunCacheHealthTimer()) return
+    renderCacheHealth(cacheHealthBase)
+    cacheHealthTimer = setTimeout(tick, 1000)
+  }
+  cacheHealthTimer = setTimeout(tick, 1000)
+}
+
 /* ========== Turn & Session Incremental Patchers ========== */
 
 function createTurnRowEl() {
@@ -1884,11 +2071,16 @@ function createTurnRowEl() {
   idxWrap.appendChild(idxText)
 
   const tokWrap = document.createElement('span')
+  tokWrap.className = 'turn-tok-cell'
   const tokVal = document.createElement('span')
   const cacheSpan = document.createElement('span')
   cacheSpan.className = 'muted'
+  const coldBadge = document.createElement('span')
+  coldBadge.className = 'turn-cold-badge'
+  coldBadge.style.display = 'none'
   tokWrap.appendChild(tokVal)
   tokWrap.appendChild(cacheSpan)
+  tokWrap.appendChild(coldBadge)
 
   const ttftSpan = document.createElement('span')
   ttftSpan.className = 'muted'
@@ -1900,15 +2092,39 @@ function createTurnRowEl() {
   row.appendChild(ttftSpan)
   row.appendChild(tpsSpan)
 
-  row._refs = { liveDot, idxText, tokVal, cacheSpan, ttftSpan, tpsSpan }
+  row._refs = { liveDot, idxText, tokVal, cacheSpan, coldBadge, ttftSpan, tpsSpan }
   return row
 }
 
 function renderTurns(session, d) {
   const turnList = el('turnList')
+  const missSummaryEl = el('turnMissSummary')
   if (!session || !session.turns || !session.turns.length) {
     setEmptyState(turnList, d.emptyTurns)
+    if (missSummaryEl) setStylePropIfChanged(missSummaryEl, 'display', 'none')
     return
+  }
+
+  let missCount = 0
+  let missTotal = 0
+  for (const t of session.turns) {
+    if (t.cacheExpiredTokens && t.cacheExpiredTokens > 0) {
+      missCount += 1
+      missTotal += t.cacheExpiredTokens
+    }
+  }
+  if (missSummaryEl) {
+    if (missCount > 0) {
+      const totalStr = fmtTokens(missTotal)
+      setStylePropIfChanged(missSummaryEl, 'display', 'inline-flex')
+      setTextIfChanged(missSummaryEl, I18N.formatTurnMissSummary(missCount, totalStr, activeLang))
+      setTitleIfChanged(
+        missSummaryEl,
+        I18N.formatTurnMissSummaryTitle(missCount, totalStr, activeLang)
+      )
+    } else {
+      setStylePropIfChanged(missSummaryEl, 'display', 'none')
+    }
   }
 
   reconcileKeyedChildren(
@@ -1921,12 +2137,22 @@ function renderTurns(session, d) {
       const total = t.input + t.cached + t.cacheWrite + t.output
       const cp = calcCachePct(t.input, t.cached, t.cacheWrite)
       const isLiveTurn = Boolean(t.live || (session.running && idx === 0))
+      const hasColdMiss = Boolean(t.cacheExpiredTokens && t.cacheExpiredTokens > 0)
 
       row.classList.toggle('is-live', isLiveTurn)
+      row.classList.toggle('has-cache-miss', hasColdMiss)
       setStylePropIfChanged(r.liveDot, 'display', isLiveTurn ? 'inline-block' : 'none')
       setTextIfChanged(r.idxText, `#${t.turnIndex}`)
       setTextIfChanged(r.tokVal, `${fmtTokens(total)} `)
       setTextIfChanged(r.cacheSpan, `· ${I18N.formatCacheShort(cp, activeLang)}`)
+      if (hasColdMiss) {
+        const expStr = fmtTokens(t.cacheExpiredTokens)
+        setStylePropIfChanged(r.coldBadge, 'display', 'inline-flex')
+        setTextIfChanged(r.coldBadge, I18N.formatTurnColdBadge(expStr, activeLang))
+        setTitleIfChanged(r.coldBadge, I18N.formatTurnColdTitle(expStr, activeLang))
+      } else {
+        setStylePropIfChanged(r.coldBadge, 'display', 'none')
+      }
       setTextIfChanged(r.ttftSpan, fmtTtft(t.ttftMs))
       setTextIfChanged(r.tpsSpan, fmtTps(t.tps, t.live))
     }
@@ -2111,13 +2337,24 @@ function render(state, opts = {}) {
     duration: heroDuration,
     immediate
   })
-  tweener.setNumber(
-    'mCache',
-    el('mCache'),
-    cachePct,
-    (v) => I18N.formatCacheShort(Math.round(v), lang),
-    { duration: heroDuration, immediate }
-  )
+
+  cacheHealthBase = state.cacheHealth || null
+  cacheHealthClockOffset =
+    typeof state.updatedAt === 'number' && Number.isFinite(state.updatedAt) && state.updatedAt > 0
+      ? Date.now() - state.updatedAt
+      : 0
+  const liveHealth = renderCacheHealth(cacheHealthBase)
+
+  if (liveHealth.status !== 'cold') {
+    tweener.setNumber(
+      'mCache',
+      el('mCache'),
+      cachePct,
+      (v) => I18N.formatCacheShort(Math.round(v), lang),
+      { duration: heroDuration, immediate }
+    )
+  }
+  syncCacheHealthTimer()
   tweener.setNumber(
     'mTurns',
     el('mTurns'),
@@ -2333,6 +2570,7 @@ function setupThemeListeners() {
 
 function disposePanel() {
   tweener.dispose()
+  stopCacheHealthTimer()
   if (launchFeedbackTimer) {
     clearTimeout(launchFeedbackTimer)
     launchFeedbackTimer = null
@@ -2359,6 +2597,10 @@ window.TurnMetricsUI = {
   reconcileKeyedChildren,
   patchDistContainer,
   scheduleBarWidth,
+  computeClientCacheHealth,
+  renderCacheHealth,
+  syncCacheHealthTimer,
+  stopCacheHealthTimer,
   render,
   renderHistory,
   setMainTab,
@@ -2378,6 +2620,10 @@ async function init() {
     const onVisChange = () => {
       if (document.hidden || document.visibilityState === 'hidden') {
         tweener.snapAll()
+        stopCacheHealthTimer()
+      } else if (activeMainTab === 'live') {
+        renderCacheHealth(cacheHealthBase)
+        syncCacheHealthTimer()
       }
     }
     document.addEventListener('visibilitychange', onVisChange)

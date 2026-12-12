@@ -135,7 +135,12 @@
       recentSessionsTitle: '全部 Agent 近期会话',
       emptySessions: '暂无可用会话',
       workspaceTag: '当前工作区',
-      runningLabel: '运行中'
+      runningLabel: '运行中',
+      cacheHealthTitle: '缓存保鲜预警',
+      cacheRunning: '会话运行中 · 缓存活跃',
+      cacheAdviceCompact: '上下文较大，建议先执行 /compact 压缩或开启新会话，避免冷启动重算',
+      cacheEstimateNoteTitle: '缓存有效期与冷启动费用均为本地预估值，实际以模型服务商为准',
+      cacheHeroCold: '⚠缓存已过'
     },
     en: {
       htmlLang: 'en',
@@ -239,7 +244,12 @@
       recentSessionsTitle: 'Recent Sessions (All Agents)',
       emptySessions: 'No sessions available',
       workspaceTag: 'Workspace',
-      runningLabel: 'Running'
+      runningLabel: 'Running',
+      cacheHealthTitle: 'Cache Freshness',
+      cacheRunning: 'Active · Cache Warm',
+      cacheAdviceCompact: 'Large context — consider /compact or a new chat before sending',
+      cacheEstimateNoteTitle: 'Cache TTL and cold-start cost are local estimates; actual cache retention depends on the provider',
+      cacheHeroCold: '⚠Cold'
     }
   }
 
@@ -400,6 +410,78 @@
     return { label, title }
   }
 
+  function formatDurationShort(ms, opts) {
+    const safeMs = Math.max(0, Number.isFinite(ms) ? ms : 0)
+    const totalSec = opts && opts.roundUp ? Math.ceil(safeMs / 1000) : Math.floor(safeMs / 1000)
+    if (totalSec < 60) return `${totalSec}s`
+    const totalMin = Math.floor(totalSec / 60)
+    if (totalMin < 60) {
+      const sec = totalSec % 60
+      if (opts && opts.includeSecondsUnderTenMin && totalMin < 10 && sec > 0) {
+        return `${totalMin}m ${sec}s`
+      }
+      return `${totalMin}m`
+    }
+    const totalHours = Math.floor(totalMin / 60)
+    if (totalHours < 24) {
+      const remMin = totalMin % 60
+      return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`
+    }
+    return `${Math.floor(totalHours / 24)}d`
+  }
+
+  function formatCacheStatusText(status, remainingMs, idleMs, lang) {
+    const d = dict(lang)
+    if (status === 'running') return d.cacheRunning
+    if (status === 'warm') {
+      const rem = formatDurationShort(remainingMs, { includeSecondsUnderTenMin: true, roundUp: true })
+      return lang === 'en' ? `Cache Warm · ~${rem} left` : `缓存有效 · 约剩 ${rem}`
+    }
+    if (status === 'expiring') {
+      const rem = formatDurationShort(remainingMs, { includeSecondsUnderTenMin: true, roundUp: true })
+      return lang === 'en' ? `Expiring Soon · ~${rem} left` : `即将过期 · 约剩 ${rem}`
+    }
+    const idle = formatDurationShort(idleMs)
+    return lang === 'en' ? `Likely Expired · Idle ${idle}` : `可能已过期 · 已静默 ${idle}`
+  }
+
+  function formatCacheTtlNote(ttlMinutes, lang) {
+    const m = Math.max(0, Math.round(Number(ttlMinutes) || 0))
+    return lang === 'en' ? `Est. ${m}m TTL` : `预估 TTL ${m}m`
+  }
+
+  function formatCacheResend(tokensStr, lang) {
+    return lang === 'en'
+      ? `Next cold resend ~${tokensStr} tokens`
+      : `下次冷发预计重算 ~${tokensStr} tokens`
+  }
+
+  function formatCacheCostCompare(coldStr, warmStr, lang) {
+    return lang === 'en'
+      ? `Cold ~${coldStr} vs Warm ~${warmStr}`
+      : `冷发 ~${coldStr} vs 命中 ~${warmStr}`
+  }
+
+  function formatTurnColdBadge(tokensStr, lang) {
+    return lang === 'en' ? `⚠ Cold ${tokensStr}` : `⚠ 失效重算 ${tokensStr}`
+  }
+
+  function formatTurnColdTitle(tokensStr, lang) {
+    return lang === 'en'
+      ? `Detected prompt cache miss: ~${tokensStr} tokens recomputed uncached`
+      : `检测到本轮发生缓存失效，约 ${tokensStr} tokens 冷启动重算`
+  }
+
+  function formatTurnMissSummary(count, totalTokensStr, lang) {
+    return lang === 'en' ? `⚠ ${count} cold · ${totalTokensStr}` : `⚠ ${count}次失效 · ${totalTokensStr}`
+  }
+
+  function formatTurnMissSummaryTitle(count, totalTokensStr, lang) {
+    return lang === 'en'
+      ? `${count} prompt cache ${plural(count, 'miss', 'misses')} detected in recent turns (~${totalTokensStr} tokens recomputed)`
+      : `近期回合中检测到 ${count} 次缓存失效，累计重算约 ${totalTokensStr} tokens`
+  }
+
   function translateProjectName(projectKey, projectName, lang) {
     if (projectKey === '__unassigned__' || projectName === '未归属项目') {
       return dict(lang).unassignedProject
@@ -443,6 +525,15 @@
     formatEmptyWorkspaceTitle,
     formatSessionMeta,
     formatLangButton,
+    formatDurationShort,
+    formatCacheStatusText,
+    formatCacheTtlNote,
+    formatCacheResend,
+    formatCacheCostCompare,
+    formatTurnColdBadge,
+    formatTurnColdTitle,
+    formatTurnMissSummary,
+    formatTurnMissSummaryTitle,
     translateProjectName,
     translateModelName,
     translateSessionTitle

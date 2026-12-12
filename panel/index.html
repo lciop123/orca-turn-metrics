@@ -192,6 +192,25 @@
 
     <!-- ========== View 2: Live Session ========== -->
     <div id="liveView" class="view-pane" style="display:none">
+      <!-- Cache Freshness & Cold-Start Recompute Warning -->
+      <section class="card cache-health-card" id="cacheHealthCard" style="display:none" aria-live="polite">
+        <div class="ch-head">
+          <span class="ch-pill" id="chStatusPill">
+            <span class="ch-dot" id="chStatusDot" aria-hidden="true"></span>
+            <span id="chStatusText">--</span>
+          </span>
+          <span class="ch-ttl muted" id="chTtlNote"></span>
+        </div>
+        <div class="ch-metrics">
+          <span class="ch-resend" id="chResendText"></span>
+          <span class="ch-cost muted" id="chCostText" style="display:none"></span>
+        </div>
+        <div class="ch-advice" id="chAdviceBanner" style="display:none">
+          <span class="ch-advice-icon" aria-hidden="true">⚠</span>
+          <span id="chAdviceText"></span>
+        </div>
+      </section>
+
       <!-- Scope toggle & status bar prefix -->
       <section class="controls">
         <div class="seg-ctrl" id="scopeCtrl">
@@ -239,7 +258,10 @@
       <!-- Turn breakdown -->
       <section class="card">
         <div class="sec-hd">
-          <span data-i18n="turnBreakdownTitle">Turn Breakdown</span>
+          <div class="sec-hd-left">
+            <span data-i18n="turnBreakdownTitle">Turn Breakdown</span>
+            <span class="turn-miss-summary" id="turnMissSummary" style="display:none"></span>
+          </div>
           <span class="muted" id="turnSummary"></span>
         </div>
         <div class="turn-list" id="turnList">

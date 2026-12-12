@@ -1,8 +1,10 @@
+import { formatDurationShort, formatUsdCompact } from './cache-health.ts'
 import {
   SOURCE_LABELS,
   STATUS_BAR_TOOLTIP_MAX_LEN,
   fmtTokens,
   fmtTps,
+  type CacheHealthInfo,
   type ClickOpenMode,
   type FollowMode,
   type LanguagePreference,
@@ -98,15 +100,62 @@ function clampTooltipSegment(raw: string, maxLen: number): string {
   return `${singleLine.slice(0, maxLen - 1).trimEnd()}…`
 }
 
+function formatTooltipCacheFreshness(
+  cacheHealth: CacheHealthInfo | null | undefined,
+  lang: ResolvedLanguage
+): string {
+  if (!cacheHealth || !cacheHealth.enabled || cacheHealth.status === 'disabled') return ''
+  const tok = fmtTokens(cacheHealth.coldResendTokens)
+  const cost = formatUsdCompact(cacheHealth.coldCostUsd)
+  const costPart = cost ? ` ~${cost}` : ''
+
+  if (lang === 'en') {
+    if (cacheHealth.status === 'running') {
+      return `Cache active (~${tok} ctx)`
+    }
+    if (cacheHealth.status === 'warm') {
+      const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true })
+      return `Cache warm (~${rem} left, ~${tok} ctx)`
+    }
+    if (cacheHealth.status === 'expiring') {
+      const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true })
+      const compactPart = cacheHealth.suggestCompact ? ', try /compact' : ''
+      return `Cache expiring (~${rem} left, ~${tok} cold${costPart}${compactPart})`
+    }
+    const idle = formatDurationShort(cacheHealth.idleMs)
+    const compactPart = cacheHealth.suggestCompact ? ', try /compact' : ''
+    return `Cache likely expired (idle ${idle}, ~${tok} cold${costPart}${compactPart})`
+  }
+
+  if (cacheHealth.status === 'running') {
+    return `缓存活跃(~${tok})`
+  }
+  if (cacheHealth.status === 'warm') {
+    const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true })
+    return `缓存有效(约剩${rem}, ~${tok})`
+  }
+  if (cacheHealth.status === 'expiring') {
+    const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true })
+    const compactPart = cacheHealth.suggestCompact ? ', 建议/compact' : ''
+    return `缓存即将过期(约剩${rem}, 冷发~${tok}${costPart}${compactPart})`
+  }
+  const idle = formatDurationShort(cacheHealth.idleMs)
+  const compactPart = cacheHealth.suggestCompact ? ', 建议/compact' : ''
+  return `缓存可能已过期(静默${idle}, 冷发~${tok}${costPart}${compactPart})`
+}
+
 export function buildStatusBarTooltip(
   session: SessionMetrics | null,
   _scope: TokenScope,
   followMode: FollowMode,
   clickOpenMode: ClickOpenMode,
   focusedName?: string,
-  lang: ResolvedLanguage = 'zh'
+  lang: ResolvedLanguage = 'zh',
+  cacheHealth?: CacheHealthInfo | null
 ): string {
   const safeFocused = focusedName ? clampTooltipSegment(focusedName, 80) : undefined
+  const freshness = session ? formatTooltipCacheFreshness(cacheHealth, lang) : ''
+
   if (lang === 'en') {
     const actionHint =
       clickOpenMode === 'popover' ? 'Click to toggle popover' : 'Click to toggle panel'
@@ -118,14 +167,27 @@ export function buildStatusBarTooltip(
       return clampTooltipSegment(text, STATUS_BAR_TOOLTIP_MAX_LEN)
     }
     const meta = SOURCE_LABELS[session.source]
-    const safeModel = session.model ? clampTooltipSegment(session.model, 80) : ''
+    const safeModel = session.model ? clampTooltipSegment(session.model, freshness ? 48 : 80) : ''
     const head = `${meta.name}${safeModel ? ` · ${safeModel}` : ''}`
     const breakdown = `In ${fmtTokens(session.totals.input)} / Cache ${fmtTokens(session.totals.cached)} / Out ${fmtTokens(session.totals.output)}`
     const avg = session.avgTps ? ` · Avg ${fmtTps(session.avgTps)}` : ''
-    return clampTooltipSegment(
-      `${head} | ${breakdown}${avg} · ${actionHint}`,
-      STATUS_BAR_TOOLTIP_MAX_LEN
-    )
+    if (!freshness) {
+      return clampTooltipSegment(
+        `${head} | ${breakdown}${avg} · ${actionHint}`,
+        STATUS_BAR_TOOLTIP_MAX_LEN
+      )
+    }
+    const candidates = [
+      `${head} | ${breakdown}${avg} · ${freshness} · ${actionHint}`,
+      `${head} | ${breakdown} · ${freshness} · ${actionHint}`,
+      `${meta.name} | ${breakdown} · ${freshness} · ${actionHint}`,
+      `${meta.name} · ${freshness} · ${actionHint}`
+    ]
+    for (const c of candidates) {
+      const clean = c.replace(/[\r\n]+/g, ' ').trim()
+      if (clean.length <= STATUS_BAR_TOOLTIP_MAX_LEN) return clean
+    }
+    return clampTooltipSegment(candidates[candidates.length - 1], STATUS_BAR_TOOLTIP_MAX_LEN)
   }
 
   const actionHint =
@@ -138,12 +200,27 @@ export function buildStatusBarTooltip(
     return clampTooltipSegment(text, STATUS_BAR_TOOLTIP_MAX_LEN)
   }
   const meta = SOURCE_LABELS[session.source]
-  const safeModel = session.model ? clampTooltipSegment(session.model, 80) : ''
+  const safeModel = session.model ? clampTooltipSegment(session.model, freshness ? 48 : 80) : ''
   const head = `${meta.name}${safeModel ? ` · ${safeModel}` : ''}`
   const breakdown = `入 ${fmtTokens(session.totals.input)} / 缓 ${fmtTokens(session.totals.cached)} / 出 ${fmtTokens(session.totals.output)}`
   const avg = session.avgTps ? ` · 均速 ${fmtTps(session.avgTps)}` : ''
-  return clampTooltipSegment(
-    `${head} ｜ ${breakdown}${avg} · ${actionHint}`,
-    STATUS_BAR_TOOLTIP_MAX_LEN
-  )
+  if (!freshness) {
+    return clampTooltipSegment(
+      `${head} ｜ ${breakdown}${avg} · ${actionHint}`,
+      STATUS_BAR_TOOLTIP_MAX_LEN
+    )
+  }
+  const candidates = [
+    `${head} ｜ ${breakdown}${avg} · ${freshness} · ${actionHint}`,
+    `${head} ｜ ${breakdown} · ${freshness} · ${actionHint}`,
+    `${meta.name} ｜ ${breakdown} · ${freshness} · ${actionHint}`,
+    `${meta.name} · ${freshness} · ${actionHint}`
+  ]
+  for (const c of candidates) {
+    const clean = c.replace(/[\r\n]+/g, ' ').trim()
+    if (clean.length <= STATUS_BAR_TOOLTIP_MAX_LEN) return clean
+  }
+  return clampTooltipSegment(candidates[candidates.length - 1], STATUS_BAR_TOOLTIP_MAX_LEN)
 }
+
+export const formatStatusBarTooltip = buildStatusBarTooltip

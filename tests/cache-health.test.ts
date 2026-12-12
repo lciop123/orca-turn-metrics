@@ -1,0 +1,814 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+import { buildSessionMetrics, type RawStep } from '../src/adapters/common.ts'
+import {
+  annotateCacheExpiryTurns,
+  computeCacheHealth,
+  estimateColdVsWarmCost
+} from '../src/cache-health.ts'
+import { estimateCostUsd } from '../src/history.ts'
+import { buildStatusBarTooltip, formatStatusBarTooltip } from '../src/i18n.ts'
+import {
+  ALL_SOURCES,
+  STATUS_BAR_TEXT_MAX_LEN,
+  STATUS_BAR_TOOLTIP_MAX_LEN,
+  formatStatusBarText,
+  type MetricsStatePayload,
+  type SessionMetrics,
+  type TurnMetric
+} from '../src/protocol.ts'
+import activate, {
+  deactivate,
+  normalizeCacheTtlMinutes,
+  normalizeCompactRecommendK
+} from '../src/worker.ts'
+
+const CJK_RE = /[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]/
+
+function makeSession(overrides: Partial<SessionMetrics> = {}): SessionMetrics {
+  const baseTs = 1_700_000_000_000
+  return {
+    key: 'claude:s-cache',
+    source: 'claude',
+    sessionId: 's-cache',
+    title: 'Cache freshness test',
+    model: 'claude-sonnet-4-5',
+    updatedAt: baseTs,
+    running: false,
+    turnCount: 6,
+    totals: {
+      input: 12_000,
+      cached: 180_000,
+      cacheWrite: 15_000,
+      output: 4_500,
+      reasoning: 8_000,
+      totalTokens: 211_500,
+      cachePct: 87
+    },
+    latestTurn: {
+      turnIndex: 6,
+      startedAt: baseTs - 4_000,
+      endedAt: baseTs,
+      model: 'claude-sonnet-4-5',
+      input: 1_200,
+      cached: 58_000,
+      cacheWrite: 1_500,
+      output: 1_000,
+      reasoning: 3_500,
+      ttftMs: 1100,
+      genMs: 2500,
+      durMs: 3600,
+      tps: 85.4,
+      live: false
+    },
+    latestContext: {
+      input: 1_200,
+      cached: 58_000,
+      cacheWrite: 1_500,
+      output: 1_000,
+      reasoning: 3_500,
+      totalTokens: 61_700,
+      cachePct: 96
+    },
+    avgTps: 85.4,
+    avgTtftMs: 1100,
+    turns: [],
+    ...overrides
+  }
+}
+
+test('computeCacheHealth evaluates all freshness states, TTL boundaries, reasoning exclusion, and suggestCompact rules', () => {
+  const t0 = 1_700_000_000_000
+  const s = makeSession({ updatedAt: t0 })
+
+  // 1. Disabled when cacheTtlMinutes = 0
+  const disabled = computeCacheHealth(s, { nowMs: t0 + 600_000, cacheTtlMinutes: 0, compactRecommendK: 50 })
+  assert.equal(disabled.enabled, false)
+  assert.equal(disabled.status, 'disabled')
+  assert.equal(disabled.suggestCompact, false)
+
+  // 2. Disabled when no session or zero context
+  const noSession = computeCacheHealth(null, { nowMs: t0, cacheTtlMinutes: 5, compactRecommendK: 50 })
+  assert.equal(noSession.status, 'disabled')
+  assert.equal(noSession.coldResendTokens, 0)
+
+  const zeroCtx = computeCacheHealth(
+    makeSession({
+      latestContext: { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 5000, totalTokens: 0, cachePct: 0 }
+    }),
+    { nowMs: t0 + 60_000, cacheTtlMinutes: 5, compactRecommendK: 50 }
+  )
+  assert.equal(zeroCtx.coldResendTokens, 0, 'reasoning tokens must be excluded from coldResendTokens')
+  assert.equal(zeroCtx.status, 'disabled')
+
+  // 3. Running -> active/warm, remainingMs = ttlMs, suggestCompact = false
+  const running = computeCacheHealth(makeSession({ running: true, updatedAt: t0 }), {
+    nowMs: t0 + 900_000,
+    cacheTtlMinutes: 5,
+    compactRecommendK: 50
+  })
+  assert.equal(running.status, 'running')
+  assert.equal(running.remainingMs, 300_000)
+  assert.equal(running.suggestCompact, false)
+  assert.equal(running.coldResendTokens, 61_700, 'input+cached+cacheWrite+output excluding 3500 reasoning')
+
+  // 4. Warm (5m TTL, idle 2m -> remaining 3m > 60s)
+  const warm = computeCacheHealth(s, { nowMs: t0 + 120_000, cacheTtlMinutes: 5, compactRecommendK: 50 })
+  assert.equal(warm.status, 'warm')
+  assert.equal(warm.idleMs, 120_000)
+  assert.equal(warm.remainingMs, 180_000)
+  assert.equal(warm.suggestCompact, false)
+
+  // 5. Expiring (5m TTL, remaining <= min(60s, 25% of 300s = 75s) = 60s)
+  const stillWarm = computeCacheHealth(s, { nowMs: t0 + 239_000, cacheTtlMinutes: 5, compactRecommendK: 50 })
+  assert.equal(stillWarm.status, 'warm')
+  assert.equal(stillWarm.remainingMs, 61_000)
+
+  const expiring = computeCacheHealth(s, { nowMs: t0 + 240_000, cacheTtlMinutes: 5, compactRecommendK: 50 })
+  assert.equal(expiring.status, 'expiring')
+  assert.equal(expiring.remainingMs, 60_000)
+  assert.equal(expiring.suggestCompact, true)
+
+  // 6. 1-minute TTL boundary: expiring threshold is min(60s, 15s) = 15s
+  const oneMinWarm = computeCacheHealth(s, { nowMs: t0 + 44_000, cacheTtlMinutes: 1, compactRecommendK: 50 })
+  assert.equal(oneMinWarm.status, 'warm')
+  const oneMinExpiring = computeCacheHealth(s, { nowMs: t0 + 45_000, cacheTtlMinutes: 1, compactRecommendK: 50 })
+  assert.equal(oneMinExpiring.status, 'expiring')
+  assert.equal(oneMinExpiring.remainingMs, 15_000)
+
+  // 7. 60-minute TTL boundary: expiring threshold capped at 60s
+  const sixtyMinWarm = computeCacheHealth(s, { nowMs: t0 + 58 * 60_000, cacheTtlMinutes: 60, compactRecommendK: 50 })
+  assert.equal(sixtyMinWarm.status, 'warm')
+  const sixtyMinExpiring = computeCacheHealth(s, { nowMs: t0 + 59 * 60_000, cacheTtlMinutes: 60, compactRecommendK: 50 })
+  assert.equal(sixtyMinExpiring.status, 'expiring')
+
+  // 8. Cold (idle >= ttlMs)
+  const cold = computeCacheHealth(s, { nowMs: t0 + 300_000, cacheTtlMinutes: 5, compactRecommendK: 50 })
+  assert.equal(cold.status, 'cold')
+  assert.equal(cold.remainingMs, 0)
+  assert.equal(cold.idleMs, 300_000)
+  assert.equal(cold.suggestCompact, true)
+
+  // 9. suggestCompact threshold boundaries (compactRecommendK = 0 disables banner; exact threshold triggers)
+  const bannerOff = computeCacheHealth(s, { nowMs: t0 + 600_000, cacheTtlMinutes: 5, compactRecommendK: 0 })
+  assert.equal(bannerOff.status, 'cold')
+  assert.equal(bannerOff.suggestCompact, false)
+
+  const justBelow = computeCacheHealth(
+    makeSession({
+      latestContext: { input: 49_999, cached: 0, cacheWrite: 0, output: 0, reasoning: 0, totalTokens: 49_999, cachePct: 0 }
+    }),
+    { nowMs: t0 + 600_000, cacheTtlMinutes: 5, compactRecommendK: 50 }
+  )
+  assert.equal(justBelow.suggestCompact, false)
+
+  const exactAt = computeCacheHealth(
+    makeSession({
+      latestContext: { input: 50_000, cached: 0, cacheWrite: 0, output: 0, reasoning: 0, totalTokens: 50_000, cachePct: 0 }
+    }),
+    { nowMs: t0 + 600_000, cacheTtlMinutes: 5, compactRecommendK: 50 }
+  )
+  assert.equal(exactAt.suggestCompact, true)
+})
+
+test('shared pricing helper computes consistent cold vs warm costs for known models and null for unknown models', () => {
+  const t0 = 1_700_000_000_000
+  const s = makeSession({ model: 'claude-sonnet-4-5', updatedAt: t0 })
+  const health = computeCacheHealth(s, { nowMs: t0 + 600_000, cacheTtlMinutes: 5, compactRecommendK: 50 })
+
+  // 61,700 tokens on Claude Sonnet 4: $3/M input, $0.30/M cached
+  assert.ok(health.coldCostUsd != null && Math.abs(health.coldCostUsd - 0.1851) < 1e-6)
+  assert.ok(health.warmCostUsd != null && Math.abs(health.warmCostUsd - 0.01851) < 1e-6)
+  assert.ok(health.extraCostUsd != null && Math.abs(health.extraCostUsd - (0.1851 - 0.01851)) < 1e-6)
+
+  // Single source of truth matches history.ts estimateCostUsd
+  const estDirect = estimateColdVsWarmCost('gpt-5-codex', 100_000)!
+  assert.equal(estDirect.coldCostUsd, estimateCostUsd('gpt-5-codex', 100_000, 0, 0, 0))
+  assert.equal(estDirect.warmCostUsd, estimateCostUsd('gpt-5-codex', 0, 100_000, 0, 0))
+
+  // Unknown model returns null costs
+  const unknown = computeCacheHealth(makeSession({ model: 'my-local-gguf-7b', latestTurn: { ...s.latestTurn!, model: 'my-local-gguf-7b' } }), {
+    nowMs: t0 + 600_000,
+    cacheTtlMinutes: 5,
+    compactRecommendK: 50
+  })
+  assert.equal(unknown.coldCostUsd, null)
+  assert.equal(unknown.warmCostUsd, null)
+  assert.equal(unknown.extraCostUsd, null)
+})
+
+test('formatStatusBarText and formatStatusBarTooltip respect 64/256 limits, preserve warm text, and emit 0 CJK in EN across all 7 agents', () => {
+  const t0 = 1_700_000_000_000
+  const normal = makeSession({ updatedAt: t0 })
+  const warmHealth = computeCacheHealth(normal, { nowMs: t0 + 60_000, cacheTtlMinutes: 5, compactRecommendK: 50 })
+  const coldHealth = computeCacheHealth(normal, { nowMs: t0 + 12 * 60_000, cacheTtlMinutes: 5, compactRecommendK: 50 })
+
+  // Warm status bar preserves exact existing text
+  assert.equal(
+    formatStatusBarText(normal, 'session', false, 'en', warmHealth),
+    formatStatusBarText(normal, 'session', false, 'en')
+  )
+  assert.equal(
+    formatStatusBarText(normal, 'session', false, 'zh', warmHealth),
+    formatStatusBarText(normal, 'session', false, 'zh')
+  )
+
+  // Cold status bar shows compact cold alert
+  const enCold = formatStatusBarText(normal, 'session', false, 'en', coldHealth)
+  assert.match(enCold, /⚠Cold/)
+  assert.doesNotMatch(enCold, CJK_RE)
+  assert.ok(enCold.length <= STATUS_BAR_TEXT_MAX_LEN)
+
+  const zhCold = formatStatusBarText(normal, 'session', false, 'zh', coldHealth)
+  assert.match(zhCold, /⚠(缓存已过|已过期)/)
+  assert.ok(zhCold.length <= STATUS_BAR_TEXT_MAX_LEN)
+
+  // Tooltip includes freshness summary, cost, and /compact hint
+  const enTip = formatStatusBarTooltip(normal, 'session', 'workspace-recent', 'sidebar', 'demo', 'en', coldHealth)
+  assert.match(enTip, /Cache likely expired/)
+  assert.match(enTip, /61\.7k cold/)
+  assert.match(enTip, /try \/compact/)
+  assert.doesNotMatch(enTip, CJK_RE)
+  assert.ok(enTip.length <= STATUS_BAR_TOOLTIP_MAX_LEN)
+
+  const zhTip = buildStatusBarTooltip(normal, 'session', 'workspace-recent', 'popover', 'demo', 'zh', coldHealth)
+  assert.match(zhTip, /缓存可能已过期/)
+  assert.match(zhTip, /建议\/compact/)
+  assert.ok(zhTip.length <= STATUS_BAR_TOOLTIP_MAX_LEN)
+
+  // Stress matrix across ALL 7 agents, EN + ZH, warm/expiring/cold + suggestCompact, extreme numbers + huge model name
+  const extreme = makeSession({
+    model: 'claude-opus-4-ultra-super-long-model-name-'.repeat(8),
+    turnCount: 9999,
+    updatedAt: t0,
+    totals: {
+      input: 500_000_000,
+      cached: 750_000_000,
+      cacheWrite: 10_000_000,
+      output: 25_000_000,
+      reasoning: 0,
+      totalTokens: 1_285_000_000,
+      cachePct: 99
+    },
+    latestContext: {
+      input: 120_000,
+      cached: 850_000,
+      cacheWrite: 20_000,
+      output: 9_900,
+      reasoning: 0,
+      totalTokens: 999_900,
+      cachePct: 86
+    },
+    latestTurn: {
+      turnIndex: 9999,
+      startedAt: t0 - 130_000,
+      endedAt: t0,
+      input: 120_000,
+      cached: 850_000,
+      cacheWrite: 20_000,
+      output: 9_900,
+      reasoning: 0,
+      ttftMs: 125_400,
+      genMs: 3665,
+      durMs: 129_065,
+      tps: 1364.1,
+      live: true
+    },
+    avgTtftMs: 125_400,
+    avgTps: 1364.1
+  })
+
+  const healthModes = [
+    computeCacheHealth(extreme, { nowMs: t0 + 60_000, cacheTtlMinutes: 5, compactRecommendK: 50 }),
+    computeCacheHealth(extreme, { nowMs: t0 + 260_000, cacheTtlMinutes: 5, compactRecommendK: 50 }),
+    computeCacheHealth(extreme, { nowMs: t0 + 20 * 60_000, cacheTtlMinutes: 5, compactRecommendK: 50 })
+  ]
+
+  for (const source of ALL_SOURCES) {
+    const sess = { ...extreme, source }
+    for (const h of healthModes) {
+      for (const scope of ['session', 'turn', 'context'] as const) {
+        for (const prefix of [false, true]) {
+          for (const lang of ['en', 'zh'] as const) {
+            const bar = formatStatusBarText(sess, scope, prefix, lang, h)
+            assert.ok(
+              bar.length <= STATUS_BAR_TEXT_MAX_LEN,
+              `Status bar overflow (${bar.length} > ${STATUS_BAR_TEXT_MAX_LEN}): ${bar}`
+            )
+            assert.doesNotMatch(bar, /[\r\n]/)
+            if (lang === 'en') {
+              assert.doesNotMatch(bar, CJK_RE, `Stray CJK in EN bar: ${bar}`)
+            }
+
+            const tip = formatStatusBarTooltip(sess, scope, 'workspace-active', 'popover', 'ws-long-'.repeat(15), lang, h)
+            assert.ok(
+              tip.length <= STATUS_BAR_TOOLTIP_MAX_LEN,
+              `Tooltip overflow (${tip.length} > ${STATUS_BAR_TOOLTIP_MAX_LEN}): ${tip}`
+            )
+            assert.doesNotMatch(tip, /[\r\n]/)
+            if (lang === 'en') {
+              assert.doesNotMatch(tip, CJK_RE, `Stray CJK in EN tooltip: ${tip}`)
+              assert.match(tip, /Click to toggle popover$/)
+            }
+          }
+        }
+      }
+    }
+  }
+})
+
+test('post-hoc cache-miss detection handles full expiry, partial expiry, /compact drop, and multi-call turns accurately', () => {
+  // 1. Full expiry + partial expiry via direct annotateCacheExpiryTurns (single-call fallback)
+  const makeTurn = (turnIndex: number, overrides: Partial<TurnMetric>): TurnMetric => ({
+    turnIndex,
+    startedAt: turnIndex * 1000,
+    endedAt: turnIndex * 1000 + 500,
+    input: 0,
+    cached: 0,
+    cacheWrite: 0,
+    output: 500,
+    reasoning: 0,
+    ttftMs: 500,
+    genMs: 400,
+    durMs: 900,
+    tps: 50,
+    live: false,
+    ...overrides
+  })
+
+  const turns = annotateCacheExpiryTurns([
+    makeTurn(1, { input: 59_500, cached: 0, output: 500 }), // endContext = 60,000
+    makeTurn(2, { input: 61_000, cached: 0, output: 500 }), // full expiry -> 60,000
+    makeTurn(3, { input: 51_500, cached: 10_000, output: 500 }), // partial expiry -> min(61500, 61500) - 10000 = 51,500
+    makeTurn(4, { input: 14_000, cached: 0, output: 400 }) // /compact prompt drop (14k < 62k*0.85) -> MUST NOT trigger
+  ])
+  assert.equal(turns[0].cacheExpiredTokens, undefined)
+  assert.equal(turns[1].cacheExpiredTokens, 60_000)
+  assert.equal(turns[2].cacheExpiredTokens, 51_500)
+  assert.equal(turns[3].cacheExpiredTokens, undefined)
+
+  // 2. Multi-call turn with differing call counts via buildSessionMetrics (NO false positive!)
+  // Turn 1 has 4 tool calls (summed cached = 207,500, final context = 55,000)
+  // Turn 2 has 1 warm call (entryCached = 54,500) -> MUST NOT be flagged as miss!
+  // Turn 3 has 3 calls where Call 1 had cold cache expiry (entryCached = 0, entryCacheWrite = 56,000)
+  // and Calls 2-3 hit cache -> MUST flag Turn 3 with ~55,900 expired tokens!
+  const steps: RawStep[] = [
+    // Turn 1 (4 calls)
+    { turnIndex: 1, startedAt: 1000, endedAt: 1500, input: 1000, cached: 50_000, cacheWrite: 0, output: 500, reasoning: 0 },
+    { turnIndex: 1, startedAt: 1600, endedAt: 2000, input: 500, cached: 51_500, cacheWrite: 0, output: 500, reasoning: 0 },
+    { turnIndex: 1, startedAt: 2100, endedAt: 2500, input: 500, cached: 52_500, cacheWrite: 0, output: 500, reasoning: 0 },
+    { turnIndex: 1, startedAt: 2600, endedAt: 3000, input: 500, cached: 53_500, cacheWrite: 0, output: 1000, reasoning: 0 },
+    // Turn 2 (1 warm call; endContext = 55,900)
+    { turnIndex: 2, startedAt: 10_000, endedAt: 11_000, input: 1000, cached: 54_500, cacheWrite: 0, output: 400, reasoning: 0 },
+    // Turn 3 (idle 20m -> Call 1 expires cache, Calls 2-3 re-hit cache)
+    { turnIndex: 3, startedAt: 1_211_000, endedAt: 1_213_000, input: 1000, cached: 0, cacheWrite: 55_500, output: 500, reasoning: 0 },
+    { turnIndex: 3, startedAt: 1_214_000, endedAt: 1_215_000, input: 500, cached: 57_000, cacheWrite: 0, output: 500, reasoning: 0 },
+    { turnIndex: 3, startedAt: 1_216_000, endedAt: 1_217_000, input: 500, cached: 58_000, cacheWrite: 0, output: 500, reasoning: 0 }
+  ]
+
+  const built = buildSessionMetrics({
+    source: 'claude',
+    sessionId: 'multi-call',
+    title: 'Multi-call session',
+    model: 'claude-sonnet-4-5',
+    updatedAt: 1_217_000,
+    turnCount: 3,
+    steps
+  })
+  assert.ok(built)
+  const t1 = built.turns.find((t) => t.turnIndex === 1)!
+  const t2 = built.turns.find((t) => t.turnIndex === 2)!
+  const t3 = built.turns.find((t) => t.turnIndex === 3)!
+
+  assert.equal(t1.endContextTokens, 55_000)
+  assert.equal(t2.entryCached, 54_500)
+  assert.equal(t2.cacheExpiredTokens, undefined, 'Multi-call -> single warm call must not false-positive')
+  assert.equal(t3.entryCached, 0)
+  assert.equal(t3.cacheExpiredTokens, 55_900, 'Call 1 cold expiry inside multi-call turn must be caught')
+})
+
+test('worker normalizes cacheTtlMinutes & compactRecommendK and reacts immediately to settings.onDidChange', async () => {
+  assert.equal(normalizeCacheTtlMinutes(undefined), 5)
+  assert.equal(normalizeCacheTtlMinutes(''), 5)
+  assert.equal(normalizeCacheTtlMinutes(0), 0)
+  assert.equal(normalizeCacheTtlMinutes(-5), 0)
+  assert.equal(normalizeCacheTtlMinutes(2000), 1440)
+  assert.equal(normalizeCacheTtlMinutes(15), 15)
+
+  assert.equal(normalizeCompactRecommendK(undefined), 50)
+  assert.equal(normalizeCompactRecommendK(0), 0)
+  assert.equal(normalizeCompactRecommendK(-10), 0)
+  assert.equal(normalizeCompactRecommendK(9999), 2000)
+  assert.equal(normalizeCompactRecommendK(80), 80)
+
+  const settingsStore: Record<string, unknown> = {
+    language: 'en',
+    cacheTtlMinutes: 5,
+    compactRecommendK: 50,
+    enableAntigravity: false,
+    enableClaude: false,
+    enableCodex: false,
+    enableOpenCode: false,
+    enableGemini: false,
+    enablePi: false,
+    enableHermes: false
+  }
+  const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const settingsListeners: Array<() => void> = []
+  const postedStates: MetricsStatePayload[] = []
+
+  const mockOrca: any = {
+    api: { major: 1, minor: 10 },
+    settings: {
+      get: async () => ({ ...settingsStore }),
+      set: async (k: string, v: unknown) => {
+        settingsStore[k] = v
+      },
+      onDidChange: (fn: () => void) => {
+        settingsListeners.push(fn)
+        return { dispose() {} }
+      }
+    },
+    panels: {
+      handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+        rpcHandlers.set(name, fn)
+        return { dispose() {} }
+      },
+      post: (event: string, payload: unknown) => {
+        if (event === 'metrics.updated') postedStates.push(payload as MetricsStatePayload)
+      }
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    host: {
+      has: (method: string) => method === 'statusBar.update',
+      call: async () => ({ ok: true })
+    },
+    log: () => undefined
+  }
+
+  activate(mockOrca)
+  try {
+    const getState = rpcHandlers.get('getState')!
+    const s1 = (await getState(undefined)) as MetricsStatePayload
+    assert.equal(s1.config.cacheTtlMinutes, 5)
+    assert.equal(s1.config.compactRecommendK, 50)
+    assert.equal(s1.cacheHealth.enabled, true)
+    assert.equal(s1.cacheHealth.status, 'disabled') // no active session yet
+
+    settingsStore.cacheTtlMinutes = 0
+    settingsStore.compactRecommendK = 120
+    for (const fn of settingsListeners) fn()
+    await new Promise((r) => setTimeout(r, 30))
+
+    const latest = postedStates[postedStates.length - 1]
+    assert.ok(latest)
+    assert.equal(latest.config.cacheTtlMinutes, 0)
+    assert.equal(latest.config.compactRecommendK, 120)
+    assert.equal(latest.cacheHealth.enabled, false)
+  } finally {
+    deactivate()
+  }
+})
+
+test('worker updates status bar immediately when a real session transitions from warm to cold across refresh ticks', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-cache-worker-'))
+  const realNow = Date.now()
+  const turnTs = realNow - 60_000 // 1 minute ago -> warm under 5m TTL
+  const piFile = path.join(tmpDir, 'sess-warm-cold.jsonl')
+  const lines = [
+    JSON.stringify({ type: 'session', cwd: tmpDir }),
+    JSON.stringify({
+      type: 'message',
+      timestamp: new Date(turnTs - 2000).toISOString(),
+      message: { role: 'user', content: 'Review architecture', timestamp: turnTs - 2000 }
+    }),
+    JSON.stringify({
+      type: 'message',
+      timestamp: new Date(turnTs).toISOString(),
+      message: {
+        role: 'assistant',
+        model: 'claude-sonnet-4-5',
+        timestamp: turnTs,
+        durationMs: 2000,
+        usage: { input: 2000, cacheRead: 58_000, cacheWrite: 0, output: 1000, reasoning: 0 }
+      }
+    })
+  ]
+  fs.writeFileSync(piFile, lines.join('\n') + '\n', 'utf8')
+  const mtimeSec = turnTs / 1000
+  fs.utimesSync(piFile, mtimeSec, mtimeSec)
+
+  const settingsStore: Record<string, unknown> = {
+    language: 'en',
+    cacheTtlMinutes: 5,
+    compactRecommendK: 50,
+    piSessionsPath: tmpDir,
+    enableAntigravity: false,
+    enableClaude: false,
+    enableCodex: false,
+    enableOpenCode: false,
+    enableGemini: false,
+    enablePi: true,
+    enableHermes: false
+  }
+  const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const settingsListeners: Array<() => void> = []
+  const statusUpdates: Array<{ text: string; tone: string; tooltip: string }> = []
+
+  const mockOrca: any = {
+    api: { major: 1, minor: 10 },
+    settings: {
+      get: async () => ({ ...settingsStore }),
+      set: async (k: string, v: unknown) => {
+        settingsStore[k] = v
+      },
+      onDidChange: (fn: () => void) => {
+        settingsListeners.push(fn)
+        return { dispose() {} }
+      }
+    },
+    panels: {
+      handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+        rpcHandlers.set(name, fn)
+        return { dispose() {} }
+      },
+      post: () => undefined
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    host: {
+      has: (method: string) => method === 'statusBar.update',
+      call: async (method: string, params: any) => {
+        if (method === 'statusBar.update') {
+          statusUpdates.push({ text: params.text, tone: params.tone, tooltip: params.tooltip })
+        }
+        return { ok: true }
+      }
+    },
+    log: () => undefined
+  }
+
+  const origDateNow = Date.now
+  let fakeNow = realNow
+  Date.now = () => fakeNow
+
+  activate(mockOrca)
+  try {
+    const getState = rpcHandlers.get('getState')!
+    const refreshRpc = rpcHandlers.get('refresh')!
+
+    const warmState = (await getState(undefined)) as MetricsStatePayload
+    assert.ok(warmState.active)
+    assert.equal(warmState.cacheHealth.status, 'warm')
+    assert.match(warmState.statusBarText, /% cache/)
+    assert.doesNotMatch(warmState.statusBarText, /⚠Cold/)
+
+    const updatesBeforeCold = statusUpdates.length
+    assert.ok(updatesBeforeCold >= 1)
+
+    // Advance time by 10 minutes -> session flips from warm to cold without any file change
+    fakeNow = realNow + 10 * 60_000
+    const coldState = (await refreshRpc(undefined)) as MetricsStatePayload
+    assert.equal(coldState.cacheHealth.status, 'cold')
+    assert.equal(coldState.cacheHealth.suggestCompact, true)
+    assert.match(coldState.statusBarText, /⚠Cold/)
+    assert.equal(coldState.statusBarTone, 'warning')
+    assert.ok(statusUpdates.length > updatesBeforeCold, 'statusBar.update must fire on warm -> cold flip')
+    const lastUpdate = statusUpdates[statusUpdates.length - 1]
+    assert.match(lastUpdate.text, /⚠Cold/)
+    assert.equal(lastUpdate.tone, 'warning')
+    assert.match(lastUpdate.tooltip, /Cache likely expired/)
+    assert.match(lastUpdate.tooltip, /try \/compact/)
+
+    // Setting cacheTtlMinutes = 0 via settings.onDidChange immediately clears cold warning on status bar
+    settingsStore.cacheTtlMinutes = 0
+    for (const fn of settingsListeners) fn()
+    await new Promise((r) => setTimeout(r, 30))
+    const clearedUpdate = statusUpdates[statusUpdates.length - 1]
+    assert.match(clearedUpdate.text, /% cache/)
+    assert.doesNotMatch(clearedUpdate.text, /⚠Cold/)
+  } finally {
+    Date.now = origDateNow
+    deactivate()
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('Live Session UI patches Cache Freshness card in place across warm -> expiring -> cold and renders turn cold badges', () => {
+  const repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const i18nCode = fs.readFileSync(path.join(repoDir, 'panel', 'i18n.js'), 'utf8')
+  const appCode = fs.readFileSync(path.join(repoDir, 'panel', 'app.js'), 'utf8')
+
+  const makeNode = (id = '') => {
+    const classes = new Set<string>()
+    const attrs = new Map<string, string>()
+    const node: any = {
+      id,
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      checked: false,
+      style: { setProperty: () => undefined },
+      dataset: {},
+      children: [] as any[],
+      className: '',
+      parentNode: null as any,
+      classList: {
+        add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+        remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+        toggle: (c: string, force?: boolean) => {
+          const on = force === undefined ? !classes.has(c) : Boolean(force)
+          if (on) classes.add(c)
+          else classes.delete(c)
+          return on
+        },
+        contains: (c: string) => classes.has(c)
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => attrs.delete(k),
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      appendChild: (c: any) => {
+        c.parentNode = node
+        node.children.push(c)
+        return c
+      },
+      insertBefore: (c: any, ref: any) => {
+        c.parentNode = node
+        const idx = ref ? node.children.indexOf(ref) : -1
+        if (idx >= 0) node.children.splice(idx, 0, c)
+        else node.children.push(c)
+        return c
+      },
+      remove: () => undefined
+    }
+    return node
+  }
+
+  const elements = new Map<string, any>()
+  const getEl = (id: string) => {
+    let n = elements.get(id)
+    if (!n) {
+      n = makeNode(id)
+      elements.set(id, n)
+    }
+    return n
+  }
+  const docEl = makeNode('html')
+  const sandbox: any = {
+    URLSearchParams,
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    JSON,
+    Intl,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => undefined,
+    performance: { now: () => 0 },
+    matchMedia: () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }),
+    navigator: { language: 'en-US', languages: ['en-US'] },
+    localStorage: { getItem: () => null, setItem: () => undefined },
+    getComputedStyle: () => ({ getPropertyValue: () => '', visibility: 'visible', color: 'rgb(0,0,0)' }),
+    document: {
+      documentElement: docEl,
+      title: '',
+      hidden: false,
+      visibilityState: 'visible',
+      body: makeNode('body'),
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      createElement: () => makeNode(),
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined
+    },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    location: { search: '' },
+    innerWidth: 340,
+    innerHeight: 680
+  }
+  sandbox.window = sandbox
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(i18nCode, sandbox, { filename: 'panel/i18n.js' })
+  vm.runInNewContext(appCode, sandbox, { filename: 'panel/app.js' })
+
+  const ui = sandbox.TurnMetricsUI
+  const t0 = 1_700_000_000_000
+  const sess = makeSession({
+    updatedAt: t0,
+    turns: [
+      {
+        turnIndex: 6,
+        startedAt: t0 - 4000,
+        endedAt: t0,
+        input: 59_000,
+        cached: 1_000,
+        cacheWrite: 0,
+        output: 1_000,
+        reasoning: 0,
+        ttftMs: 1200,
+        genMs: 2500,
+        durMs: 3700,
+        tps: 78,
+        live: false,
+        cacheExpiredTokens: 58_400
+      }
+    ]
+  })
+  const warmHealth = computeCacheHealth(sess, { nowMs: t0 + 108_000, cacheTtlMinutes: 5, compactRecommendK: 50 })
+
+  ui.render(
+    {
+      updatedAt: t0 + 108_000,
+      focusedWorkspace: null,
+      config: {
+        clickOpenMode: 'sidebar',
+        defaultPanelTab: 'live',
+        popoverAutoClose: true,
+        tokenScope: 'session',
+        panelTheme: 'dark',
+        language: 'en',
+        showAgentPrefix: false,
+        pollIntervalSec: 3,
+        cacheTtlMinutes: 5,
+        compactRecommendK: 50,
+        opencodeDbPath: '',
+        piSessionsPath: '',
+        hermesStatePath: '',
+        enabledSources: {
+          antigravity: true,
+          claude: true,
+          codex: true,
+          opencode: true,
+          gemini: true,
+          pi: true,
+          hermes: true
+        }
+      },
+      resolvedLanguage: 'en',
+      selectedKey: sess.key,
+      pinnedKey: null,
+      followMode: 'workspace-recent',
+      active: sess,
+      cacheHealth: warmHealth,
+      sessions: [sess],
+      statusBarText: formatStatusBarText(sess, 'session', false, 'en', warmHealth),
+      statusBarTone: 'accent'
+    },
+    { immediate: true }
+  )
+
+  try {
+    // 1. Warm state rendered in Live card
+    assert.equal(getEl('cacheHealthCard').style.display, 'flex')
+    assert.match(getEl('chStatusText').textContent, /Cache Warm · ~3m 12s left/)
+    assert.match(getEl('chResendText').textContent, /Next cold resend ~61\.7k tokens/)
+    assert.match(getEl('chCostText').textContent, /Cold ~\$0\.19 vs Warm ~\$0\.02/)
+    assert.equal(getEl('chAdviceBanner').style.display, 'none')
+
+    // 2. Client-side tick transitions warm -> expiring -> cold with suggestCompact banner
+    ui.renderCacheHealth(warmHealth, t0 + 258_000) // 42s remaining -> expiring
+    assert.match(getEl('chStatusText').textContent, /Expiring Soon · ~42s left/)
+    assert.equal(getEl('chAdviceBanner').style.display, 'flex')
+    assert.match(getEl('chAdviceText').textContent, /\/compact/)
+
+    ui.renderCacheHealth(warmHealth, t0 + 12 * 60_000) // idle 12m -> cold
+    assert.match(getEl('chStatusText').textContent, /Likely Expired · Idle 12m/)
+    assert.equal(getEl('mCache').textContent, '⚠Cold')
+    assert.equal(getEl('chAdviceBanner').style.display, 'flex')
+
+    // 3. Post-hoc turn badge & header summary
+    assert.equal(getEl('turnMissSummary').style.display, 'inline-flex')
+    assert.match(getEl('turnMissSummary').textContent, /⚠ 1 cold · 58\.4k/)
+    const row = getEl('turnList').children[0]
+    assert.equal(row._refs.coldBadge.style.display, 'inline-flex')
+    assert.match(row._refs.coldBadge.textContent, /⚠ Cold 58\.4k/)
+
+    // 4. Disabled when cacheTtlMinutes = 0 hides the card cleanly
+    const off = computeCacheHealth(sess, { nowMs: t0 + 12 * 60_000, cacheTtlMinutes: 0, compactRecommendK: 50 })
+    ui.renderCacheHealth(off)
+    assert.equal(getEl('cacheHealthCard').style.display, 'none')
+  } finally {
+    ui.disposePanel()
+  }
+})

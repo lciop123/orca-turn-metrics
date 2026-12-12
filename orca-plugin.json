@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "turn-metrics",
   "name": "Turn Metrics · 对话速率与用量",
-  "version": "1.5.0",
+  "version": "1.6.0",
   "execution": "trusted-worker",
   "description": "Live status bar & companion panel for per-session tokens, cache hit rate, turns, TTFT & tok/s, with a 365-day heatmap, project & model analytics, optional floating popover, Light/Dark/Auto themes & EN/中文 UI across 7 agents (Antigravity, Claude Code, Codex, OpenCode, Gemini CLI, pi, Hermes). 底部状态栏与详情面板实时展示 Token、缓存命中率、回合数、TTFT 与 tok/s，内置 365 天热力图、项目/模型聚合、浅色/深色主题与中英双语。",
   "cover": {
@@ -128,6 +128,20 @@
         "description": "Polling interval in seconds for scanning active sessions (min 2s, default 3s; paired with live events). / 定时扫描间隔（最小 2 秒，默认 3 秒）。",
         "type": "number",
         "default": 3
+      },
+      {
+        "key": "cacheTtlMinutes",
+        "title": "Prompt Cache TTL (Minutes) / 提示词缓存预估有效期（分钟）",
+        "description": "Estimated prompt cache TTL in minutes for freshness countdown & cold-start warning (default 5, range 0–1440; 0 disables cache freshness card & status bar expiry warning). / 提示词缓存预估有效期（默认 5 分钟，范围 0–1440；设为 0 可关闭保鲜卡片与状态栏过期预警）。",
+        "type": "number",
+        "default": 5
+      },
+      {
+        "key": "compactRecommendK",
+        "title": "/compact Recommendation Threshold (k Tokens) / 建议压缩上下文阈值（k Tokens）",
+        "description": "Context size threshold in thousands of tokens (default 50 = 50k, range 0–2000) to suggest /compact or a new chat when cache is expiring or cold. Set 0 to disable the suggestion banner. / 当缓存即将过期或可能已失效时，上下文达到该阈值（单位 k，默认 50 即 50k，范围 0–2000）则建议先执行 /compact 或开启新会话；设为 0 关闭建议提示。",
+        "type": "number",
+        "default": 50
       },
       {
         "key": "opencodeDbPath",
