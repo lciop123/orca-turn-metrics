@@ -122,7 +122,7 @@ function formatTooltipCacheFreshness(
       const compactPart = cacheHealth.suggestCompact ? ', try /compact' : ''
       return `Cache expiring (~${rem} left, may recompute ~${tok}${costPart}${compactPart})`
     }
-    const idle = formatDurationShort(cacheHealth.idleMs)
+    const idle = formatDurationShort(cacheHealth.idleMs, { lang })
     const compactPart = cacheHealth.suggestCompact ? ', try /compact' : ''
     return `Cache likely expired (idle ${idle}, may recompute ~${tok}${costPart}${compactPart})`
   }
@@ -131,15 +131,15 @@ function formatTooltipCacheFreshness(
     return `缓存热(~${tok})`
   }
   if (cacheHealth.status === 'warm') {
-    const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true })
+    const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true, lang })
     return `缓存有效(约剩${rem}, 上下文~${tok})`
   }
   if (cacheHealth.status === 'expiring') {
-    const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true })
+    const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true, lang })
     const compactPart = cacheHealth.suggestCompact ? ', 建议/compact' : ''
     return `缓存快过期(约剩${rem}, 过期续聊预计重算~${tok}${costPart}${compactPart})`
   }
-  const idle = formatDurationShort(cacheHealth.idleMs)
+  const idle = formatDurationShort(cacheHealth.idleMs, { lang })
   const compactPart = cacheHealth.suggestCompact ? ', 建议/compact' : ''
   return `缓存可能已过期(已间隔${idle}, 续聊预计重算~${tok}${costPart}${compactPart})`
 }

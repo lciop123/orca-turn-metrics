@@ -2,6 +2,7 @@ import { estimateColdVsWarmCost, estimateCostUsd, lookupModelPrice } from './pri
 import type {
   CacheFreshnessStatus,
   CacheHealthInfo,
+  ResolvedLanguage,
   SessionMetrics,
   TurnMetric
 } from './protocol.ts'
@@ -67,24 +68,31 @@ export function computeCacheHealth(
   const ttlMs = Math.round(cacheTtlMinutes * 60_000)
   const enabled = featureEnabled && ttlMs > 0
   const coldResendTokens = computeColdResendTokens(session)
-  const lastActivityAt = session ? session.latestTurn?.endedAt || session.updatedAt || 0 : 0
+  const lastActivityAt = session
+    ? session.latestTurn?.endedAt || session.latestTurn?.startedAt || session.updatedAt || 0
+    : 0
   const idleMs = lastActivityAt > 0 ? Math.max(0, nowMs - lastActivityAt) : 0
   const isRunning = Boolean(session?.running || session?.latestTurn?.live)
-  const remainingMs =
-    enabled && lastActivityAt > 0 ? (isRunning ? ttlMs : Math.max(0, ttlMs - idleMs)) : 0
 
   let status: CacheFreshnessStatus
   if (!enabled || coldResendTokens <= 0 || lastActivityAt <= 0) {
     status = 'disabled'
-  } else if (isRunning) {
-    status = 'running'
   } else if (idleMs >= ttlMs) {
     status = 'cold'
-  } else if (remainingMs > 0 && remainingMs <= Math.min(60_000, ttlMs * 0.25)) {
+  } else if (isRunning) {
+    status = 'running'
+  } else if (ttlMs - idleMs > 0 && ttlMs - idleMs <= Math.min(60_000, ttlMs * 0.25)) {
     status = 'expiring'
   } else {
     status = 'warm'
   }
+
+  const remainingMs =
+    enabled && lastActivityAt > 0
+      ? status === 'running'
+        ? ttlMs
+        : Math.max(0, ttlMs - idleMs)
+      : 0
 
   const model = session?.model || session?.latestTurn?.model
   const costEst =
@@ -181,7 +189,7 @@ export function annotateCacheExpiryTurns(turnsChronological: TurnMetric[]): Turn
 
 export function formatDurationShort(
   ms: number,
-  opts?: { includeSecondsUnderTenMin?: boolean; roundUp?: boolean }
+  opts?: { includeSecondsUnderTenMin?: boolean; roundUp?: boolean; lang?: ResolvedLanguage }
 ): string {
   const safeMs = Math.max(0, Number.isFinite(ms) ? ms : 0)
   const totalSec = opts?.roundUp ? Math.ceil(safeMs / 1000) : Math.floor(safeMs / 1000)
@@ -200,7 +208,7 @@ export function formatDurationShort(
     return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`
   }
   const days = Math.floor(totalHours / 24)
-  return `${days}d`
+  return opts?.lang === 'zh' ? `${days}天` : `${days}d`
 }
 
 export function formatUsdCompact(usd: number | null | undefined): string | null {

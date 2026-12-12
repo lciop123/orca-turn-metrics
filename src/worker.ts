@@ -16,7 +16,8 @@ import {
 import {
   loadOrcaDomainIndex,
   normalizeNativeIdVariants,
-  resolveWorkspaceDomainMatch
+  resolveWorkspaceDomainMatch,
+  workspaceLookupKeys
 } from './orca-domain.ts'
 import {
   buildStatusBarTooltip,
@@ -52,6 +53,15 @@ const ITEM_ID = 'metrics'
 const PANEL_ID = 'turn-metrics'
 const PANEL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'panel')
 const ACTIVE_LIVE_POLL_MS = 1000
+const HOST_WORKING_MAX_STALE_MS = 120_000
+const HOST_RUNTIME_MAX_STALE_MS = 30_000
+
+function sameOrcaWorkspace(a?: string | null, b?: string | null): boolean {
+  if (!a || !b) return false
+  const keysA = workspaceLookupKeys(a)
+  const keysB = new Set(workspaceLookupKeys(b))
+  return keysA.some((k) => keysB.has(k))
+}
 
 export function computePollDelayMs(
   pollIntervalSec: number,
@@ -232,14 +242,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   const resolveHostContext = async (): Promise<{
     focusedWorkspace: MetricsStatePayload['focusedWorkspace']
     focusedHint: FocusedSessionHint | null
-    runningPrefixes: Set<string>
+    workingPrefixes: Set<string>
+    runtimeSessionPrefixes: Set<string>
     workspaceSessionPrefixes: Set<string>
     terminalSessionMap: Map<string, string>
     isSharedPathWorkspace: boolean
   }> => {
     let focusedWorkspace: MetricsStatePayload['focusedWorkspace'] = null
     let focusedHint: FocusedSessionHint | null = null
-    const runningPrefixes = new Set<string>()
+    const workingPrefixes = new Set<string>()
+    const runtimeSessionPrefixes = new Set<string>()
     const workspaceSessionPrefixes = new Set<string>()
     const terminalSessionMap = new Map<string, string>()
     let isSharedPathWorkspace = false
@@ -282,14 +294,19 @@ export default function activate(orca: OrcaWorkerApi): void {
           .call('agents.list', focusedWorkspace?.id ? { workspaceId: focusedWorkspace.id } : undefined)
           .catch(() => null)
         for (const a of ag?.agents || []) {
+          const agentWsId = typeof (a as any).workspaceId === 'string' ? (a as any).workspaceId : undefined
+          if (focusedWorkspace?.id && agentWsId && !sameOrcaWorkspace(agentWsId, focusedWorkspace.id)) {
+            continue
+          }
           if (a.terminalId && a.sessionId) {
             terminalSessionMap.set(a.terminalId, a.sessionId)
           }
           if (a.sessionId) {
             for (const v of normalizeNativeIdVariants(a.sessionId)) {
               workspaceSessionPrefixes.add(v)
-              if (a.state === 'working' || a.state === 'blocked' || a.state === 'waiting') {
-                runningPrefixes.add(v)
+              // Only 'working' means actively generating a turn; 'waiting' and 'blocked' are idle/paused tabs.
+              if (a.state === 'working') {
+                workingPrefixes.add(v)
               }
             }
           }
@@ -304,11 +321,15 @@ export default function activate(orca: OrcaWorkerApi): void {
           )
           .catch(() => null)
         for (const s of sl?.sessions || []) {
+          const inFocused =
+            !focusedWorkspace?.id ||
+            !s.workspaceId ||
+            sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)
           for (const v of normalizeNativeIdVariants(s.sessionId)) {
-            if (focusedWorkspace?.id && s.workspaceId === focusedWorkspace.id) {
+            if (focusedWorkspace?.id && s.workspaceId && sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)) {
               workspaceSessionPrefixes.add(v)
             }
-            if (s.running) runningPrefixes.add(v)
+            if (s.running && inFocused) runtimeSessionPrefixes.add(v)
           }
         }
       }
@@ -319,7 +340,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     return {
       focusedWorkspace,
       focusedHint,
-      runningPrefixes,
+      workingPrefixes,
+      runtimeSessionPrefixes,
       workspaceSessionPrefixes,
       terminalSessionMap,
       isSharedPathWorkspace
@@ -496,7 +518,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         const {
           focusedWorkspace,
           focusedHint,
-          runningPrefixes,
+          workingPrefixes,
+          runtimeSessionPrefixes,
           workspaceSessionPrefixes,
           terminalSessionMap,
           isSharedPathWorkspace
@@ -507,10 +530,23 @@ export default function activate(orca: OrcaWorkerApi): void {
         const strictWorkspaceIsolation =
           Boolean(focusedWorkspace?.id) && (domainMatch.hasWorkspaceRecord || isSharedPathWorkspace)
 
-        const sessions = collectAllSessions(config, homeDir, 24, domainMatch.nativeIds).map((s) => ({
-          ...s,
-          running: s.running || matchesSessionIdSet(s, runningPrefixes)
-        }))
+        const scanNowMs = Date.now()
+        const sessions = collectAllSessions(config, homeDir, 24, domainMatch.nativeIds).map((s) => {
+          const lastAct = Math.max(
+            s.updatedAt || 0,
+            s.latestTurn?.endedAt || 0,
+            s.latestTurn?.startedAt || 0
+          )
+          const ageMs = lastAct > 0 ? Math.max(0, scanNowMs - lastAct) : Number.POSITIVE_INFINITY
+          const hostWorking =
+            ageMs < HOST_WORKING_MAX_STALE_MS && matchesSessionIdSet(s, workingPrefixes)
+          const hostRuntimeActive =
+            ageMs < HOST_RUNTIME_MAX_STALE_MS && matchesSessionIdSet(s, runtimeSessionPrefixes)
+          return {
+            ...s,
+            running: s.running || hostWorking || hostRuntimeActive
+          }
+        })
         sessions.sort((a, b) => {
           if (a.running !== b.running) return a.running ? -1 : 1
           return b.updatedAt - a.updatedAt

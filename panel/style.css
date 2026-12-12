@@ -636,28 +636,36 @@ body {
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 6px 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 0 4px;
 }
 
 .controls-right {
-  display: inline-flex;
+  display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .cache-alert-btn {
   white-space: nowrap;
   font-size: 10.5px;
   padding: 2px 7px;
+  flex-shrink: 0;
 }
 
 .seg-ctrl {
   display: inline-flex;
+  flex-wrap: wrap;
   background: var(--control-bg);
   border: 1px solid var(--border);
   border-radius: 6px;
   padding: 2px;
   gap: 2px;
+  max-width: 100%;
 }
 
 .seg-ctrl button {
@@ -686,10 +694,15 @@ body {
   color: var(--muted);
   font-size: 11px;
   cursor: pointer;
+  white-space: nowrap;
+  max-width: 100%;
+  flex-shrink: 0;
 }
 
 .chk input {
+  margin: 0;
   accent-color: var(--accent);
+  flex-shrink: 0;
 }
 
 .card {

@@ -1914,14 +1914,21 @@ function computeClientCacheHealth(base, nowMs) {
     }
   }
 
-  if (base.status === 'running') {
-    return base
-  }
-
   const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now() - cacheHealthClockOffset
   const ttlMs = base.ttlMs > 0 ? base.ttlMs : Math.round((base.cacheTtlMinutes || 0) * 60_000)
   const idleMs = Math.max(0, now - base.lastActivityAt)
   const remainingMs = Math.max(0, ttlMs - idleMs)
+
+  if (base.status === 'running' && idleMs < ttlMs) {
+    return {
+      ...base,
+      status: 'running',
+      ttlMs,
+      idleMs,
+      remainingMs: ttlMs,
+      suggestCompact: false
+    }
+  }
 
   let status
   if (idleMs >= ttlMs) {

@@ -154,9 +154,12 @@ export function scanOpenCodeSessions(
         }
       }
 
-      const isBusy =
-        Boolean(sess.time_busy && (!sess.time_idle || sess.time_busy > sess.time_idle)) ||
-        steps.some((s) => s.live)
+      const nowMs = Date.now()
+      const busyUnclosed = Boolean(
+        sess.time_busy && (!sess.time_idle || sess.time_busy > sess.time_idle)
+      )
+      const busyFresh = busyUnclosed && nowMs - Math.max(latestUpdated, sess.time_busy || 0) < 120_000
+      const isBusy = busyFresh || steps.some((s) => s.live)
 
       const built = buildSessionMetrics({
         source: 'opencode',

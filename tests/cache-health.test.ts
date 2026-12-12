@@ -7,15 +7,18 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import { buildSessionMetrics, type RawStep } from '../src/adapters/common.ts'
+import { parseAntigravityFile } from '../src/adapters/antigravity.ts'
 import { parseClaudeFile } from '../src/adapters/claude.ts'
 import { parseCodexFile } from '../src/adapters/codex.ts'
 import { parseGeminiFile } from '../src/adapters/gemini.ts'
 import { parseHermesFile, scanHermesDb } from '../src/adapters/hermes.ts'
+import { scanOpenCodeSessions } from '../src/adapters/opencode.ts'
 import { parsePiFile } from '../src/adapters/pi.ts'
 import {
   annotateCacheExpiryTurns,
   computeCacheHealth,
-  estimateColdVsWarmCost
+  estimateColdVsWarmCost,
+  formatDurationShort
 } from '../src/cache-health.ts'
 import { estimateCostUsd } from '../src/history.ts'
 import { buildStatusBarTooltip, formatStatusBarTooltip } from '../src/i18n.ts'
@@ -128,9 +131,9 @@ test('computeCacheHealth evaluates all freshness states, TTL boundaries, reasoni
   assert.equal(zeroCtx.coldResendTokens, 0, 'reasoning tokens must be excluded from coldResendTokens')
   assert.equal(zeroCtx.status, 'disabled')
 
-  // 3. Running (or latestTurn.live) -> active/warm, remainingMs = ttlMs, suggestCompact = false
+  // 3. Running (or latestTurn.live) with fresh activity (idleMs < ttlMs) -> 'running'
   const running = computeCacheHealth(makeSession({ running: true, updatedAt: t0 }), {
-    nowMs: t0 + 900_000,
+    nowMs: t0 + 30_000,
     cacheTtlMinutes: 5,
     compactRecommendK: 50
   })
@@ -141,11 +144,23 @@ test('computeCacheHealth evaluates all freshness states, TTL boundaries, reasoni
 
   const liveTurnOnly = computeCacheHealth(
     makeSession({ running: false, updatedAt: t0, latestTurn: { ...s.latestTurn!, live: true } }),
-    { nowMs: t0 + 900_000, cacheTtlMinutes: 5, compactRecommendK: 50 }
+    { nowMs: t0 + 30_000, cacheTtlMinutes: 5, compactRecommendK: 50 }
   )
   assert.equal(liveTurnOnly.status, 'running')
   assert.equal(liveTurnOnly.remainingMs, 300_000)
   assert.equal(liveTurnOnly.suggestCompact, false)
+
+  // 3b. Defense-in-depth: even if session.running is true, idleMs >= ttlMs (e.g. 1 day old) MUST return 'cold'
+  const staleRunning = computeCacheHealth(makeSession({ running: true, updatedAt: t0 }), {
+    nowMs: t0 + 86_400_000,
+    cacheTtlMinutes: 5,
+    compactRecommendK: 50
+  })
+  assert.equal(staleRunning.status, 'cold')
+  assert.equal(staleRunning.remainingMs, 0)
+  assert.equal(staleRunning.suggestCompact, true)
+  assert.equal(formatDurationShort(staleRunning.idleMs, { lang: 'zh' }), '1天')
+  assert.equal(formatDurationShort(staleRunning.idleMs, { lang: 'en' }), '1d')
 
   // 4. Warm (5m TTL, idle 2m -> remaining 3m > 60s)
   const warm = computeCacheHealth(s, { nowMs: t0 + 120_000, cacheTtlMinutes: 5, compactRecommendK: 50 })
@@ -1604,6 +1619,213 @@ test('regression: Hermes DB synthetic distributeByWeights turns do not trigger f
         undefined,
         `Synthetic weighted Hermes turn #${t.turnIndex} must not be flagged as cache expiry`
       )
+    }
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true })
+  }
+})
+
+test('regression: 1-day-old idle/waiting/cross-workspace sessions never report running=true or Cache Hot', async () => {
+  const req = createRequire(import.meta.url)
+  const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string) => any }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tm-stale-running-'))
+  const nowMs = Date.now()
+  const oneDayAgo = nowMs - 26 * 3_600_000
+
+  try {
+    // 1. OpenCode session with unclosed time_busy > time_idle from 1 day ago must NOT report running=true
+    const ocDbPath = path.join(tmpDir, 'opencode.db')
+    const db = new DatabaseSync(ocDbPath)
+    db.exec(`
+      CREATE TABLE session (
+        id TEXT PRIMARY KEY,
+        directory TEXT,
+        title TEXT,
+        model TEXT,
+        time_updated INTEGER,
+        time_busy INTEGER,
+        time_idle INTEGER
+      );
+      CREATE TABLE message (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        type TEXT,
+        time_created INTEGER,
+        time_updated INTEGER,
+        data TEXT
+      );
+    `)
+    db.prepare(
+      `INSERT INTO session (id, directory, title, model, time_updated, time_busy, time_idle) VALUES (?, ?, ?, ?, ?, ?, ?)`
+    ).run('oc-aborted', tmpDir, 'Aborted turn', 'claude-sonnet-4-5', oneDayAgo, oneDayAgo, oneDayAgo - 5000)
+    db.prepare(
+      `INSERT INTO message (id, session_id, type, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)`
+    ).run('m1', 'oc-aborted', 'user', oneDayAgo - 3000, oneDayAgo - 3000, JSON.stringify({ role: 'user' }))
+    db.prepare(
+      `INSERT INTO message (id, session_id, type, time_created, time_updated, data) VALUES (?, ?, ?, ?, ?, ?)`
+    ).run(
+      'm2',
+      'oc-aborted',
+      'assistant',
+      oneDayAgo - 2000,
+      oneDayAgo,
+      JSON.stringify({
+        role: 'assistant',
+        modelID: 'claude-sonnet-4-5',
+        time: { created: oneDayAgo - 2000, completed: oneDayAgo },
+        tokens: { input: 2000, output: 800, cache: { read: 55_000, write: 0 } }
+      })
+    )
+    db.close()
+
+    const ocSessions = scanOpenCodeSessions(tmpDir, ocDbPath, 10)
+    assert.equal(ocSessions.length, 1)
+    assert.equal(ocSessions[0].running, false, 'Stale unclosed OpenCode time_busy must not report running=true')
+
+    // 2. Antigravity session whose .db was checkpointed just now while transcript.jsonl is 1 day old must NOT report running=true
+    const agyConvId = '51dbd41f-4c21-4218-a6fe-526949714c10'
+    const agyLogsDir = path.join(tmpDir, 'brain', agyConvId, '.system_generated', 'logs')
+    const agyConvDir = path.join(tmpDir, 'conversations')
+    fs.mkdirSync(agyLogsDir, { recursive: true })
+    fs.mkdirSync(agyConvDir, { recursive: true })
+    const agyTranscript = path.join(agyLogsDir, 'transcript.jsonl')
+    fs.writeFileSync(
+      agyTranscript,
+      [
+        JSON.stringify({ type: 'USER_INPUT', step_index: 0, created_at: new Date(oneDayAgo - 4000).toISOString(), text: '<USER_REQUEST>你好</USER_REQUEST>' }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          step_index: 1,
+          created_at: new Date(oneDayAgo).toISOString(),
+          model: 'gemini-4-hydrogen-high',
+          input_tokens: 2000,
+          cache_read_tokens: 55_000,
+          output_tokens: 400
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    fs.utimesSync(agyTranscript, oneDayAgo / 1000, oneDayAgo / 1000)
+    // Touch sibling .db file at nowMs (simulating Orca SQLite checkpoint on restart)
+    fs.writeFileSync(path.join(agyConvDir, `${agyConvId}.db`), 'stub')
+    const agySess = parseAntigravityFile(agyTranscript, oneDayAgo)
+    assert.ok(agySess)
+    assert.equal(agySess.running, false, 'Antigravity .db checkpoint must not mark 1-day-old transcript as running')
+    const agyHealth = computeCacheHealth(agySess, { nowMs, cacheTtlMinutes: 5, compactRecommendK: 50 })
+    assert.equal(agyHealth.status, 'cold')
+
+    // 3. Worker host overlay: waiting/blocked agents, loaded agent.listSessions running=true,
+    //    cross-workspace working bots, and stale working flags must NEVER mark a 1-day-old session running=true
+    const piDir = path.join(tmpDir, 'pi-sessions')
+    fs.mkdirSync(piDir, { recursive: true })
+    const piFile = path.join(piDir, 'bug-investigation-sess.jsonl')
+    fs.writeFileSync(
+      piFile,
+      [
+        JSON.stringify({ type: 'session', cwd: 'C:/Users/ASUS/.orca/bots/bug-investigation' }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(oneDayAgo - 3000).toISOString(),
+          message: { role: 'user', content: '你好', timestamp: oneDayAgo - 3000 }
+        }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(oneDayAgo).toISOString(),
+          message: {
+            role: 'assistant',
+            model: 'gemini-4-hydrogen-high',
+            timestamp: oneDayAgo,
+            durationMs: 2000,
+            usage: { input: 2400, cacheRead: 54_000, cacheWrite: 0, output: 1000, reasoning: 0 }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    fs.utimesSync(piFile, oneDayAgo / 1000, oneDayAgo / 1000)
+
+    const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+    const statusUpdates: Array<{ text: string; tone: string; tooltip: string }> = []
+    const mockOrca: any = {
+      api: { major: 1, minor: 10 },
+      settings: {
+        get: async () => ({
+          language: 'zh',
+          enableCacheExpiryWarning: true,
+          cacheTtlMinutes: 5,
+          compactRecommendK: 50,
+          piSessionsPath: piDir,
+          enableAntigravity: false,
+          enableClaude: false,
+          enableCodex: false,
+          enableOpenCode: false,
+          enableGemini: false,
+          enablePi: true,
+          enableHermes: false
+        }),
+        set: async () => undefined,
+        onDidChange: () => ({ dispose() {} })
+      },
+      panels: {
+        handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+          rpcHandlers.set(name, fn)
+          return { dispose() {} }
+        },
+        post: () => undefined
+      },
+      commands: { register: () => ({ dispose() {} }) },
+      events: { on: () => ({ dispose() {} }) },
+      host: {
+        has: (m: string) =>
+          m === 'statusBar.update' ||
+          m === 'workspace.readContext' ||
+          m === 'agents.list' ||
+          m === 'agent.listSessions',
+        call: async (method: string, params: any) => {
+          if (method === 'workspace.readContext') {
+            return { workspaceId: 'ws-bug-inv', displayName: 'bug-investigation' }
+          }
+          if (method === 'agents.list') {
+            return {
+              agents: [
+                // Idle tab in this workspace (waiting for user!) + running bot in ANOTHER workspace
+                { sessionId: 'bug-investigation-sess', workspaceId: 'ws-bug-inv', state: 'waiting' },
+                { sessionId: 'other-bot-sess', workspaceId: 'ws-other-bot', state: 'working' },
+                // Even a stale 'working' state on the 1-day-old session must be blocked by staleness guard
+                { sessionId: 'bug-investigation-sess', workspaceId: 'ws-other-bot', state: 'working' }
+              ]
+            }
+          }
+          if (method === 'agent.listSessions') {
+            return {
+              sessions: [
+                // Orca keeps tab runtime attached (running: true) even though last turn was 1 day ago
+                { sessionId: 'bug-investigation-sess', workspaceId: 'ws-bug-inv', running: true }
+              ]
+            }
+          }
+          if (method === 'statusBar.update') {
+            statusUpdates.push({ text: params.text, tone: params.tone, tooltip: params.tooltip })
+          }
+          return { ok: true }
+        }
+      },
+      log: () => undefined
+    }
+
+    activate(mockOrca)
+    try {
+      const refreshRpc = rpcHandlers.get('refresh')!
+      const st = (await refreshRpc(undefined)) as MetricsStatePayload
+      assert.ok(st.active)
+      assert.equal(st.active.running, false, '1-day-old idle session must NEVER be marked running=true')
+      assert.equal(st.cacheHealth.status, 'cold')
+      assert.equal(st.cacheHealth.suggestCompact, true)
+      assert.equal(st.statusBarTone, 'warning')
+      assert.match(st.statusBarText, /⚠(缓存已过|已过期)/)
+      assert.match(statusUpdates[statusUpdates.length - 1].tooltip, /已间隔1天/)
+    } finally {
+      deactivate()
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true })

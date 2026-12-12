@@ -174,7 +174,10 @@ function discoverBrainDirs(homeDir: string): string[] {
   return dirs
 }
 
-const sessionCache = new Map<string, { sig: string; session: SessionMetrics | null }>()
+const sessionCache = new Map<
+  string,
+  { sig: string; transcriptMtimeMs: number; session: SessionMetrics | null }
+>()
 
 export function parseAntigravityFile(filePath: string, mtimeMs: number): SessionMetrics | null {
   const normPath = filePath.replace(/\\/g, '/')
@@ -190,7 +193,7 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   const cached = sessionCache.get(filePath)
   if (cached && cached.sig === sig) {
     return cached.session
-      ? { ...cached.session, running: Date.now() - cached.session.updatedAt < 8000 }
+      ? { ...cached.session, running: Date.now() - cached.transcriptMtimeMs < 8000 }
       : null
   }
 
@@ -271,7 +274,8 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     if (endTs) prevStepTs = endTs
   }
 
-  const latestUpdate = Math.max(mtimeMs, walSt?.mtimeMs || 0, dbSt?.mtimeMs || 0)
+  const transcriptMtimeMs = Math.max(mtimeMs, st.mtimeMs)
+  const latestUpdate = Math.max(transcriptMtimeMs, walSt?.mtimeMs || 0, dbSt?.mtimeMs || 0)
   const session = buildSessionMetrics({
     source: 'antigravity',
     sessionId: convId,
@@ -279,13 +283,13 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     cwd,
     model,
     updatedAt: latestUpdate,
-    running: Date.now() - latestUpdate < 8000,
+    running: Date.now() - transcriptMtimeMs < 8000,
     turnCount,
     steps
   })
 
   if (sessionCache.size > 150) sessionCache.clear()
-  sessionCache.set(filePath, { sig, session })
+  sessionCache.set(filePath, { sig, transcriptMtimeMs, session })
   return session ? { ...session } : null
 }
 

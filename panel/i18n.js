@@ -435,21 +435,30 @@
       const remMin = totalMin % 60
       return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`
     }
-    return `${Math.floor(totalHours / 24)}d`
+    const days = Math.floor(totalHours / 24)
+    return opts && opts.lang === 'zh' ? `${days}天` : `${days}d`
   }
 
   function formatCacheStatusText(status, remainingMs, idleMs, lang) {
     const d = dict(lang)
     if (status === 'running') return d.cacheRunning
     if (status === 'warm') {
-      const rem = formatDurationShort(remainingMs, { includeSecondsUnderTenMin: true, roundUp: true })
+      const rem = formatDurationShort(remainingMs, {
+        includeSecondsUnderTenMin: true,
+        roundUp: true,
+        lang
+      })
       return lang === 'en' ? `Cache Warm · ~${rem} left` : `缓存有效 · 约剩 ${rem}`
     }
     if (status === 'expiring') {
-      const rem = formatDurationShort(remainingMs, { includeSecondsUnderTenMin: true, roundUp: true })
+      const rem = formatDurationShort(remainingMs, {
+        includeSecondsUnderTenMin: true,
+        roundUp: true,
+        lang
+      })
       return lang === 'en' ? `Cache Expiring · ~${rem} left` : `缓存快过期了 · 约剩 ${rem}`
     }
-    const idle = formatDurationShort(idleMs)
+    const idle = formatDurationShort(idleMs, { lang })
     return lang === 'en' ? `Cache Likely Expired · Idle ${idle}` : `缓存可能已过期 · 已间隔 ${idle}`
   }
 
