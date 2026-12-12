@@ -250,14 +250,16 @@ test('formatStatusBarText and formatStatusBarTooltip respect 64/256 limits, pres
   // Tooltip includes freshness summary, cost, and /compact hint
   const enTip = formatStatusBarTooltip(normal, 'session', 'workspace-recent', 'sidebar', 'demo', 'en', coldHealth)
   assert.match(enTip, /Cache likely expired/)
-  assert.match(enTip, /61\.7k cold/)
+  assert.match(enTip, /may recompute ~61\.7k/)
   assert.match(enTip, /try \/compact/)
   assert.doesNotMatch(enTip, CJK_RE)
   assert.ok(enTip.length <= STATUS_BAR_TOOLTIP_MAX_LEN)
 
   const zhTip = buildStatusBarTooltip(normal, 'session', 'workspace-recent', 'popover', 'demo', 'zh', coldHealth)
   assert.match(zhTip, /缓存可能已过期/)
+  assert.match(zhTip, /续聊预计重算~61\.7k/)
   assert.match(zhTip, /建议\/compact/)
+  assert.doesNotMatch(zhTip, /冷发/)
   assert.ok(zhTip.length <= STATUS_BAR_TOOLTIP_MAX_LEN)
 
   // Stress matrix across ALL 7 agents, EN + ZH, warm/expiring/cold + suggestCompact, extreme numbers + huge model name
@@ -800,30 +802,55 @@ test('Live Session UI patches Cache Freshness card in place across warm -> expir
   )
 
   try {
-    // 1. Warm state rendered in Live card
+    // 1. Warm state rendered in Live card (state-differentiated, plain copy without TTL/冷发)
     assert.equal(getEl('cacheHealthCard').style.display, 'flex')
     assert.match(getEl('chStatusText').textContent, /Cache Warm · ~3m 12s left/)
-    assert.match(getEl('chResendText').textContent, /Next cold resend ~61\.7k tokens/)
-    assert.match(getEl('chCostText').textContent, /Cold ~\$0\.19 vs Warm ~\$0\.02/)
+    assert.equal(getEl('chTtlNote').textContent, 'Est. 5m cache window')
+    assert.match(getEl('chTtlNote').title, /local session logs/)
+    assert.match(getEl('chResendText').textContent, /Current context 61\.7k tokens \(reply soon to keep cache\)/)
+    assert.match(getEl('chCostText').textContent, /Hit ~\$0\.02 · Expired ~\$0\.19/)
     assert.equal(getEl('chAdviceBanner').style.display, 'none')
 
     // 2. Client-side tick transitions warm -> expiring -> cold with suggestCompact banner
     ui.renderCacheHealth(warmHealth, t0 + 258_000) // 42s remaining -> expiring
-    assert.match(getEl('chStatusText').textContent, /Expiring Soon · ~42s left/)
+    assert.match(getEl('chStatusText').textContent, /Cache Expiring · ~42s left/)
+    assert.match(getEl('chResendText').textContent, /If expired, next reply recomputes ~61\.7k tokens/)
+    assert.match(getEl('chCostText').textContent, /Recompute ~\$0\.19 \(vs ~\$0\.02 hit\)/)
     assert.equal(getEl('chAdviceBanner').style.display, 'flex')
-    assert.match(getEl('chAdviceText').textContent, /\/compact/)
+    assert.match(getEl('chAdviceText').textContent, /run \/compact or start a new chat first to save quota/)
 
     ui.renderCacheHealth(warmHealth, t0 + 12 * 60_000) // idle 12m -> cold
-    assert.match(getEl('chStatusText').textContent, /Likely Expired · Idle 12m/)
+    assert.match(getEl('chStatusText').textContent, /Cache Likely Expired · Idle 12m/)
+    assert.match(getEl('chResendText').textContent, /Replying now may recompute ~61\.7k tokens/)
+    assert.match(getEl('chCostText').textContent, /Recompute ~\$0\.19 \(vs ~\$0\.02 hit\)/)
     assert.equal(getEl('mCache').textContent, '⚠Cold')
     assert.equal(getEl('chAdviceBanner').style.display, 'flex')
 
     // 3. Post-hoc turn badge & header summary
     assert.equal(getEl('turnMissSummary').style.display, 'inline-flex')
-    assert.match(getEl('turnMissSummary').textContent, /⚠ 1 cold · 58\.4k/)
+    assert.match(getEl('turnMissSummary').textContent, /⚠ 1 cache miss · 58\.4k/)
     const row = getEl('turnList').children[0]
     assert.equal(row._refs.coldBadge.style.display, 'inline-flex')
-    assert.match(row._refs.coldBadge.textContent, /⚠ Cold 58\.4k/)
+    assert.equal(row._refs.coldBadge.textContent, 'Cache miss 58.4k')
+
+    // 3b. Running state in ZH & EN
+    const runningHealth = computeCacheHealth(
+      { ...sess, running: true },
+      { nowMs: t0 + 5_000, cacheTtlMinutes: 5, compactRecommendK: 50 }
+    )
+    ui.renderCacheHealth(runningHealth)
+    assert.equal(getEl('chStatusText').textContent, 'Active · Cache Hot')
+    assert.match(getEl('chResendText').textContent, /reuses cache while active/)
+    assert.match(getEl('chCostText').textContent, /Hit ~\$0\.02 · Expired ~\$0\.19/)
+
+    ui.applyPanelLanguage('zh', 'zh')
+    ui.renderCacheHealth(runningHealth)
+    assert.equal(getEl('chStatusText').textContent, '正在对话 · 缓存热')
+    assert.equal(getEl('chTtlNote').textContent, '5 分钟保鲜估算')
+    assert.match(getEl('chTtlNote').title, /本机真实日志/)
+    assert.match(getEl('chResendText').textContent, /当前上下文 61\.7k tokens（继续聊可直接复用缓存）/)
+    assert.match(getEl('chCostText').textContent, /命中约 \$0\.02 · 过期重算约 \$0\.19/)
+    ui.applyPanelLanguage('en', 'en')
 
     // 4. Disabled when cacheTtlMinutes = 0 hides the card cleanly
     const off = computeCacheHealth(sess, { nowMs: t0 + 12 * 60_000, cacheTtlMinutes: 0, compactRecommendK: 50 })
@@ -1316,16 +1343,16 @@ test('regression: worker getState refreshes stale updatedAt/cacheHealth and pane
     // Advance client clock 150s -> now 5m30s idle (cold)
     panelNow += 150_000
     ui.renderCacheHealth(warmAt3m)
-    assert.match(getEl('chStatusText').textContent, /Likely Expired · Idle 5m/)
+    assert.match(getEl('chStatusText').textContent, /Cache Likely Expired · Idle 5m/)
 
     // Simulate local re-render with stale updatedAt (e.g., langBtn / locale.host)
     ui.applyPanelLanguage('zh', 'zh')
     ui.render({ ...initialPayload, resolvedLanguage: 'zh' }, { immediate: true, preserveClockOffset: true })
-    assert.match(getEl('chStatusText').textContent, /可能已过期 · 已静默 5m/)
+    assert.match(getEl('chStatusText').textContent, /缓存可能已过期 · 已间隔 5m/)
 
     // Even without explicit preserveClockOffset, same state.updatedAt must not drift clock offset
     ui.render({ ...initialPayload, resolvedLanguage: 'en' }, { immediate: true })
-    assert.match(getEl('chStatusText').textContent, /Likely Expired · Idle 5m/)
+    assert.match(getEl('chStatusText').textContent, /Cache Likely Expired · Idle 5m/)
   } finally {
     ui.disposePanel()
   }

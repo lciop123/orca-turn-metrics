@@ -1987,7 +1987,7 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
 
   setTextIfChanged(
     el('chResendText'),
-    I18N.formatCacheResend(fmtTokens(live.coldResendTokens), lang)
+    I18N.formatCacheResend(live.status, fmtTokens(live.coldResendTokens), lang)
   )
 
   const costEl = el('chCostText')
@@ -1996,7 +1996,7 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
     const warmStr = fmtCost(live.warmCostUsd)
     if (coldStr !== '-' && warmStr !== '-') {
       setStylePropIfChanged(costEl, 'display', 'inline')
-      setTextIfChanged(costEl, I18N.formatCacheCostCompare(coldStr, warmStr, lang))
+      setTextIfChanged(costEl, I18N.formatCacheCostCompare(live.status, coldStr, warmStr, lang))
       setTitleIfChanged(costEl, d.cacheEstimateNoteTitle)
     } else {
       setStylePropIfChanged(costEl, 'display', 'none')

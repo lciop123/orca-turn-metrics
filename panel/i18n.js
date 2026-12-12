@@ -137,9 +137,9 @@
       workspaceTag: '当前工作区',
       runningLabel: '运行中',
       cacheHealthTitle: '缓存保鲜预警',
-      cacheRunning: '会话运行中 · 缓存活跃',
-      cacheAdviceCompact: '上下文较大，建议先执行 /compact 压缩或开启新会话，避免冷启动重算',
-      cacheEstimateNoteTitle: '缓存有效期与冷启动费用均为本地预估值，实际以模型服务商为准',
+      cacheRunning: '正在对话 · 缓存热',
+      cacheAdviceCompact: '上下文较大，建议先执行 /compact 压缩或新开会话，省额度',
+      cacheEstimateNoteTitle: '上下文 token 量来自本机真实日志；缓存保鲜时长与费用为按设定时间和模型公开单价估算，仅供参考。',
       cacheHeroCold: '⚠缓存已过'
     },
     en: {
@@ -246,9 +246,9 @@
       workspaceTag: 'Workspace',
       runningLabel: 'Running',
       cacheHealthTitle: 'Cache Freshness',
-      cacheRunning: 'Active · Cache Warm',
-      cacheAdviceCompact: 'Large context — consider /compact or a new chat before sending',
-      cacheEstimateNoteTitle: 'Cache TTL and cold-start cost are local estimates; actual cache retention depends on the provider',
+      cacheRunning: 'Active · Cache Hot',
+      cacheAdviceCompact: 'Large context — run /compact or start a new chat first to save quota',
+      cacheEstimateNoteTitle: 'Context tokens come from local session logs; cache window and cost are estimates based on configured window and public model pricing.',
       cacheHeroCold: '⚠Cold'
     }
   }
@@ -439,47 +439,69 @@
     }
     if (status === 'expiring') {
       const rem = formatDurationShort(remainingMs, { includeSecondsUnderTenMin: true, roundUp: true })
-      return lang === 'en' ? `Expiring Soon · ~${rem} left` : `即将过期 · 约剩 ${rem}`
+      return lang === 'en' ? `Cache Expiring · ~${rem} left` : `缓存快过期了 · 约剩 ${rem}`
     }
     const idle = formatDurationShort(idleMs)
-    return lang === 'en' ? `Likely Expired · Idle ${idle}` : `可能已过期 · 已静默 ${idle}`
+    return lang === 'en' ? `Cache Likely Expired · Idle ${idle}` : `缓存可能已过期 · 已间隔 ${idle}`
   }
 
   function formatCacheTtlNote(ttlMinutes, lang) {
     const m = Math.max(0, Math.round(Number(ttlMinutes) || 0))
-    return lang === 'en' ? `Est. ${m}m TTL` : `预估 TTL ${m}m`
+    return lang === 'en' ? `Est. ${m}m cache window` : `${m} 分钟保鲜估算`
   }
 
-  function formatCacheResend(tokensStr, lang) {
+  function formatCacheResend(status, tokensStr, lang) {
+    if (status === 'running') {
+      return lang === 'en'
+        ? `Current context ${tokensStr} tokens (reuses cache while active)`
+        : `当前上下文 ${tokensStr} tokens（继续聊可直接复用缓存）`
+    }
+    if (status === 'warm') {
+      return lang === 'en'
+        ? `Current context ${tokensStr} tokens (reply soon to keep cache)`
+        : `当前上下文 ${tokensStr} tokens（趁热续聊省额度）`
+    }
+    if (status === 'expiring') {
+      return lang === 'en'
+        ? `If expired, next reply recomputes ~${tokensStr} tokens`
+        : `过期后再发预计重算 ~${tokensStr} tokens`
+    }
     return lang === 'en'
-      ? `Next cold resend ~${tokensStr} tokens`
-      : `下次冷发预计重算 ~${tokensStr} tokens`
+      ? `Replying now may recompute ~${tokensStr} tokens`
+      : `现在续聊预计重算 ~${tokensStr} tokens`
   }
 
-  function formatCacheCostCompare(coldStr, warmStr, lang) {
+  function formatCacheCostCompare(status, coldStr, warmStr, lang) {
+    if (status === 'running' || status === 'warm') {
+      return lang === 'en'
+        ? `Hit ~${warmStr} · Expired ~${coldStr}`
+        : `命中约 ${warmStr} · 过期重算约 ${coldStr}`
+    }
     return lang === 'en'
-      ? `Cold ~${coldStr} vs Warm ~${warmStr}`
-      : `冷发 ~${coldStr} vs 命中 ~${warmStr}`
+      ? `Recompute ~${coldStr} (vs ~${warmStr} hit)`
+      : `重算约 ${coldStr}（命中仅 ${warmStr}）`
   }
 
   function formatTurnColdBadge(tokensStr, lang) {
-    return lang === 'en' ? `⚠ Cold ${tokensStr}` : `⚠ 失效重算 ${tokensStr}`
+    return lang === 'en' ? `Cache miss ${tokensStr}` : `缓存失效重算 ${tokensStr}`
   }
 
   function formatTurnColdTitle(tokensStr, lang) {
     return lang === 'en'
-      ? `Detected prompt cache miss: ~${tokensStr} tokens recomputed uncached`
-      : `检测到本轮发生缓存失效，约 ${tokensStr} tokens 冷启动重算`
+      ? `Prompt cache miss on this turn: ~${tokensStr} tokens recomputed uncached`
+      : `本轮触发了缓存失效重算，约 ${tokensStr} tokens 未命中缓存`
   }
 
   function formatTurnMissSummary(count, totalTokensStr, lang) {
-    return lang === 'en' ? `⚠ ${count} cold · ${totalTokensStr}` : `⚠ ${count}次失效 · ${totalTokensStr}`
+    return lang === 'en'
+      ? `⚠ ${count} cache ${plural(count, 'miss', 'misses')} · ${totalTokensStr}`
+      : `⚠ ${count}次缓存失效 · ${totalTokensStr}`
   }
 
   function formatTurnMissSummaryTitle(count, totalTokensStr, lang) {
     return lang === 'en'
       ? `${count} prompt cache ${plural(count, 'miss', 'misses')} detected in recent turns (~${totalTokensStr} tokens recomputed)`
-      : `近期回合中检测到 ${count} 次缓存失效，累计重算约 ${totalTokensStr} tokens`
+      : `近期回合中发生了 ${count} 次缓存失效，累计重算约 ${totalTokensStr} tokens`
   }
 
   function translateProjectName(projectKey, projectName, lang) {

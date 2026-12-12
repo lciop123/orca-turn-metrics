@@ -111,37 +111,37 @@ function formatTooltipCacheFreshness(
 
   if (lang === 'en') {
     if (cacheHealth.status === 'running') {
-      return `Cache active (~${tok} ctx)`
+      return `Cache hot (~${tok} tokens)`
     }
     if (cacheHealth.status === 'warm') {
       const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true })
-      return `Cache warm (~${rem} left, ~${tok} ctx)`
+      return `Cache warm (~${rem} left, ~${tok} tokens)`
     }
     if (cacheHealth.status === 'expiring') {
       const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true })
       const compactPart = cacheHealth.suggestCompact ? ', try /compact' : ''
-      return `Cache expiring (~${rem} left, ~${tok} cold${costPart}${compactPart})`
+      return `Cache expiring (~${rem} left, may recompute ~${tok}${costPart}${compactPart})`
     }
     const idle = formatDurationShort(cacheHealth.idleMs)
     const compactPart = cacheHealth.suggestCompact ? ', try /compact' : ''
-    return `Cache likely expired (idle ${idle}, ~${tok} cold${costPart}${compactPart})`
+    return `Cache likely expired (idle ${idle}, may recompute ~${tok}${costPart}${compactPart})`
   }
 
   if (cacheHealth.status === 'running') {
-    return `缓存活跃(~${tok})`
+    return `缓存热(~${tok})`
   }
   if (cacheHealth.status === 'warm') {
     const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true })
-    return `缓存有效(约剩${rem}, ~${tok})`
+    return `缓存有效(约剩${rem}, 上下文~${tok})`
   }
   if (cacheHealth.status === 'expiring') {
     const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true })
     const compactPart = cacheHealth.suggestCompact ? ', 建议/compact' : ''
-    return `缓存即将过期(约剩${rem}, 冷发~${tok}${costPart}${compactPart})`
+    return `缓存快过期(约剩${rem}, 过期续聊预计重算~${tok}${costPart}${compactPart})`
   }
   const idle = formatDurationShort(cacheHealth.idleMs)
   const compactPart = cacheHealth.suggestCompact ? ', 建议/compact' : ''
-  return `缓存可能已过期(静默${idle}, 冷发~${tok}${costPart}${compactPart})`
+  return `缓存可能已过期(已间隔${idle}, 续聊预计重算~${tok}${costPart}${compactPart})`
 }
 
 export function buildStatusBarTooltip(
