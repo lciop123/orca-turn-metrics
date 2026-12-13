@@ -159,7 +159,8 @@
       chFieldWindowPlaceholder: '0 = 按模型自动',
       chEditorHint: '窗口 0 = 按模型自动（DeepSeek 60m · Gemini 10m · 其余 5m）· 阈值 0 = 关闭',
       chSaveBtn: '保存',
-      chResetBtn: '默认'
+      chResetBtn: '默认',
+      settingsSaveFailed: '保存设置失败，已保留或恢复原设置，请重试'
     },
     en: {
       htmlLang: 'en',
@@ -287,7 +288,8 @@
       chFieldWindowPlaceholder: '0 = auto by model',
       chEditorHint: 'Window 0 = auto by model (DeepSeek 60m · Gemini 10m · others 5m) · 0k = off',
       chSaveBtn: 'Save',
-      chResetBtn: 'Reset'
+      chResetBtn: 'Reset',
+      settingsSaveFailed: 'Failed to save setting. Please try again.'
     }
   }
 
@@ -533,13 +535,13 @@
   function formatCacheResend(status, tokensStr, lang) {
     if (status === 'running') {
       return lang === 'en'
-        ? `Current context ${tokensStr} tokens (reuses cache while active)`
-        : `当前上下文 ${tokensStr} tokens（继续聊可直接复用缓存）`
+        ? `Est. prompt resend ${tokensStr} tokens (reuses cache while active)`
+        : `预计复用量 ${tokensStr} tokens（继续聊可直接复用缓存）`
     }
     if (status === 'warm') {
       return lang === 'en'
-        ? `Current context ${tokensStr} tokens (reply soon to keep cache)`
-        : `当前上下文 ${tokensStr} tokens（趁热续聊省额度）`
+        ? `Est. prompt resend ${tokensStr} tokens (reply soon to keep cache)`
+        : `预计复用量 ${tokensStr} tokens（趁热续聊省额度）`
     }
     if (status === 'expiring') {
       return lang === 'en'

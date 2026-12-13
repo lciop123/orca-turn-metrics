@@ -567,10 +567,12 @@ let heatmapMonthSpans = []
 let heatmapDidDrag = false
 let historyReqSeq = 0
 let langReqSeq = 0
-let scopeReqSeq = 0
-let presetReqSeq = 0
-let prefixReqSeq = 0
+let configMutationSeq = 0
+let lastAppliedStateSeq = 0
 let pendingLangPref = null
+let settingsNoticeTimer = null
+let settingsNoticeVisible = false
+let chEditorErrorVisible = false
 let launchNoBrowserActive = false
 let colorCanvasCtx = null
 let themeObserver = null
@@ -819,6 +821,15 @@ function applyStaticTranslations() {
   const sAvgEl = el('sAvg')
   if (sAvgEl) {
     setTitleIfChanged(sAvgEl, lastState?.active ? `${d.ttftTooltip}\n${d.tpsTooltip}` : '')
+  }
+
+  const noticeEl = el('settingsNotice')
+  if (noticeEl && settingsNoticeVisible) {
+    setTextIfChanged(noticeEl, d.settingsSaveFailed)
+  }
+  const chErrEl = el('chEditorError')
+  if (chErrEl && chEditorErrorVisible) {
+    setTextIfChanged(chErrEl, d.settingsSaveFailed)
   }
 
   const presetCtrl = el('presetCtrl')
@@ -2088,8 +2099,51 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
   return live
 }
 
+function showSettingsNotice(msg) {
+  const d = I18N.dict(activeLang)
+  const text = msg || d.settingsSaveFailed
+  const noticeEl = el('settingsNotice')
+  settingsNoticeVisible = true
+  if (noticeEl) {
+    setTextIfChanged(noticeEl, text)
+    setStylePropIfChanged(noticeEl, 'display', 'block')
+  }
+  if (settingsNoticeTimer) clearTimeout(settingsNoticeTimer)
+  settingsNoticeTimer = setTimeout(() => {
+    settingsNoticeTimer = null
+    clearSettingsNotice()
+  }, 4000)
+}
+
+function clearSettingsNotice() {
+  settingsNoticeVisible = false
+  if (settingsNoticeTimer) {
+    clearTimeout(settingsNoticeTimer)
+    settingsNoticeTimer = null
+  }
+  const noticeEl = el('settingsNotice')
+  if (noticeEl) {
+    setStylePropIfChanged(noticeEl, 'display', 'none')
+    setTextIfChanged(noticeEl, '')
+  }
+}
+
+function setChEditorError(visible) {
+  chEditorErrorVisible = Boolean(visible)
+  const errEl = el('chEditorError')
+  if (!errEl) return
+  if (chEditorErrorVisible) {
+    setTextIfChanged(errEl, I18N.dict(activeLang).settingsSaveFailed)
+    setStylePropIfChanged(errEl, 'display', 'block')
+  } else {
+    setStylePropIfChanged(errEl, 'display', 'none')
+    setTextIfChanged(errEl, '')
+  }
+}
+
 function setChConfigEditorOpen(open) {
   chConfigOpen = Boolean(open)
+  setChEditorError(false)
   const editor = el('chConfigEditor')
   const btn = el('chConfigBtn')
   if (editor) setStylePropIfChanged(editor, 'display', chConfigOpen ? 'flex' : 'none')
@@ -2133,13 +2187,25 @@ async function saveChConfigEditor(resetToDefaults = false) {
     nextCompact = Number.isFinite(parsedC) ? Math.min(2000, Math.max(0, Math.round(parsedC))) : 120
     nextTtl = Number.isFinite(parsedT) ? Math.min(1440, Math.max(0, Math.round(parsedT))) : 0
   }
-  setChConfigEditorOpen(false)
-  if (!bridge.canRequest()) return
-  const next = await bridge.request('setCacheExpiryConfig', {
-    compactRecommendK: nextCompact,
-    cacheTtlMinutes: nextTtl
-  })
-  if (next) render(next, { immediate: true })
+  if (!bridge.canRequest()) {
+    setChConfigEditorOpen(false)
+    return
+  }
+  const seq = ++configMutationSeq
+  setChEditorError(false)
+  try {
+    const next = await bridge.request('setCacheExpiryConfig', {
+      compactRecommendK: nextCompact,
+      cacheTtlMinutes: nextTtl
+    })
+    clearSettingsNotice()
+    setChConfigEditorOpen(false)
+    if (seq === configMutationSeq && next) render(next, { immediate: true })
+  } catch {
+    // Keep editor open with user's edited input values preserved and show clear bilingual error notice
+    setChEditorError(true)
+    showSettingsNotice()
+  }
 }
 
 function stopCacheHealthTimer() {
@@ -2440,6 +2506,17 @@ function syncModeButtons(cfg) {
 
 function render(state, opts = {}) {
   if (!state) return
+  if (
+    !opts.forceStateSeq &&
+    typeof state.stateSeq === 'number' &&
+    state.stateSeq > 0 &&
+    state.stateSeq < lastAppliedStateSeq
+  ) {
+    return
+  }
+  if (typeof state.stateSeq === 'number' && state.stateSeq > lastAppliedStateSeq) {
+    lastAppliedStateSeq = state.stateSeq
+  }
   lastState = state
   setLiveSkeletonState(false)
 
@@ -2804,6 +2881,10 @@ function disposePanel() {
     clearTimeout(revealCleanupTimer)
     revealCleanupTimer = null
   }
+  if (settingsNoticeTimer) {
+    clearTimeout(settingsNoticeTimer)
+    settingsNoticeTimer = null
+  }
   closeSseSource()
   for (const fn of cleanupCallbacks) {
     try {
@@ -2968,8 +3049,17 @@ async function init() {
   el('popoverModeBtn').addEventListener('click', async () => {
     if (!bridge.canRequest()) return
     const nextMode = currentClickMode === 'popover' ? 'sidebar' : 'popover'
-    const next = await bridge.request('setClickOpenMode', { mode: nextMode })
-    render(next)
+    const seq = ++configMutationSeq
+    try {
+      const next = await bridge.request('setClickOpenMode', { mode: nextMode })
+      clearSettingsNotice()
+      if (seq === configMutationSeq && next) render(next)
+    } catch {
+      showSettingsNotice()
+      if (seq === configMutationSeq && lastState) {
+        render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
+      }
+    }
   })
 
   el('refreshBtn').addEventListener('click', async () => {
@@ -3025,16 +3115,18 @@ async function init() {
     const btn = ev.target.closest('button[data-scope]')
     if (!btn || !bridge.canRequest()) return
     const nextScope = btn.dataset.scope
-    const seq = ++scopeReqSeq
+    const seq = ++configMutationSeq
     for (const b of el('scopeCtrl').querySelectorAll('button')) {
       b.classList.toggle('on', b.dataset.scope === nextScope)
     }
     try {
       const updated = await bridge.request('setScope', { scope: nextScope })
-      if (seq === scopeReqSeq && updated) render(updated, { immediate: true })
+      clearSettingsNotice()
+      if (seq === configMutationSeq && updated) render(updated, { immediate: true })
     } catch {
-      if (seq === scopeReqSeq && lastState) {
-        render(lastState, { immediate: true, preserveClockOffset: true })
+      showSettingsNotice()
+      if (seq === configMutationSeq && lastState) {
+        render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
       }
     }
   })
@@ -3045,16 +3137,18 @@ async function init() {
       const btn = ev.target.closest('button[data-preset]')
       if (!btn || !bridge.canRequest()) return
       const nextPreset = btn.dataset.preset
-      const seq = ++presetReqSeq
+      const seq = ++configMutationSeq
       for (const b of presetCtrlEl.querySelectorAll('button')) {
         b.classList.toggle('on', b.dataset.preset === nextPreset)
       }
       try {
         const updated = await bridge.request('setStatusBarPreset', { preset: nextPreset })
-        if (seq === presetReqSeq && updated) render(updated, { immediate: true })
+        clearSettingsNotice()
+        if (seq === configMutationSeq && updated) render(updated, { immediate: true })
       } catch {
-        if (seq === presetReqSeq && lastState) {
-          render(lastState, { immediate: true, preserveClockOffset: true })
+        showSettingsNotice()
+        if (seq === configMutationSeq && lastState) {
+          render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
         }
       }
     })
@@ -3063,13 +3157,15 @@ async function init() {
   el('prefixChk').addEventListener('change', async (ev) => {
     if (!bridge.canRequest()) return
     const nextShow = Boolean(ev.target.checked)
-    const seq = ++prefixReqSeq
+    const seq = ++configMutationSeq
     try {
       const updated = await bridge.request('togglePrefix', { show: nextShow })
-      if (seq === prefixReqSeq && updated) render(updated, { immediate: true })
+      clearSettingsNotice()
+      if (seq === configMutationSeq && updated) render(updated, { immediate: true })
     } catch {
-      if (seq === prefixReqSeq && lastState) {
-        render(lastState, { immediate: true, preserveClockOffset: true })
+      showSettingsNotice()
+      if (seq === configMutationSeq && lastState) {
+        render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
       }
     }
   })
@@ -3079,8 +3175,17 @@ async function init() {
     cacheAlertBtn.addEventListener('click', async () => {
       if (!bridge.canRequest()) return
       const nextEnabled = !currentCacheAlertEnabled
-      const next = await bridge.request('setCacheExpiryWarningEnabled', { enabled: nextEnabled })
-      if (next) render(next, { immediate: true })
+      const seq = ++configMutationSeq
+      try {
+        const next = await bridge.request('setCacheExpiryWarningEnabled', { enabled: nextEnabled })
+        clearSettingsNotice()
+        if (seq === configMutationSeq && next) render(next, { immediate: true })
+      } catch {
+        showSettingsNotice()
+        if (seq === configMutationSeq && lastState) {
+          render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
+        }
+      }
     })
   }
 

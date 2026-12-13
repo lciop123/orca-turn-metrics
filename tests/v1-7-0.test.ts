@@ -1923,3 +1923,486 @@ test('P2 #9 & Nit #11 regression: worker reverts on settings.set error, panel gu
 
   sandbox.TurnMetricsUI.disposePanel()
 })
+
+// ========== Round-2 Review Regression Tests (P1 #1-#2, P2 #3-#6) ==========
+
+test('Round-2 P1 #1: incremental JSONL detects equal-length mid-file rewrite between unchanged >320B head and >320B tail via prefix SHA-256', () => {
+  withTempDir((dir) => {
+    clearCodexCache()
+    const file = path.join(dir, 'rollout-12121212-1212-1212-1212-121212121212.jsonl')
+    const fixedMtime = 1_700_000_000_000
+
+    // >320 bytes unchanged head
+    const headLine = JSON.stringify({
+      type: 'session_meta',
+      timestamp: '2026-12-13T10:00:00.000Z',
+      payload: { id: '12121212-1212-1212-1212-121212121212', cwd: 'E:/head/' + 'h'.repeat(300) }
+    })
+    assert.ok(Buffer.byteLength(headLine, 'utf8') > 320)
+
+    // Middle line that will be overwritten equal-length: 100 -> 900
+    const mkMid = (outTok: number, totTok: number) =>
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-13T10:00:02.000Z',
+        payload: {
+          type: 'token_count',
+          info: {
+            last_token_usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: outTok },
+            total_token_usage: { total_tokens: totTok }
+          }
+        }
+      })
+
+    // >320 bytes unchanged tail before committedOffset
+    const tailLine = JSON.stringify({
+      type: 'event_msg',
+      timestamp: '2026-12-13T10:00:03.000Z',
+      payload: { type: 'user_message', message: 'tail-anchor-' + 't'.repeat(320) }
+    })
+    assert.ok(Buffer.byteLength(tailLine, 'utf8') > 320)
+
+    const initial = `${headLine}\n${mkMid(100, 1100)}\n${tailLine}\n`
+    fs.writeFileSync(file, initial, 'utf8')
+    const r0 = parseCodexFile(file, fixedMtime)!
+    assert.equal(r0.totals.output, 100)
+    assert.equal(getCodexCacheStats(file)?.lastReadMode, 'full')
+
+    // Overwrite middle line equal-length (100 -> 900, 1100 -> 1900) while keeping head (>320B) & tail (>320B) identical, AND append 50
+    const appendedLine = JSON.stringify({
+      type: 'event_msg',
+      timestamp: '2026-12-13T10:00:06.000Z',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_token_usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: 50 },
+          total_token_usage: { total_tokens: 2950 }
+        }
+      }
+    })
+    const modified = `${headLine}\n${mkMid(900, 1900)}\n${tailLine}\n${appendedLine}\n`
+    assert.equal(Buffer.byteLength(mkMid(100, 1100), 'utf8'), Buffer.byteLength(mkMid(900, 1900), 'utf8'))
+    fs.writeFileSync(file, modified, 'utf8')
+
+    const r1 = parseCodexFile(file, fixedMtime)!
+    assert.equal(getCodexCacheStats(file)?.lastReadMode, 'full')
+    assert.equal(r1.totals.output, 950)
+  })
+})
+
+test('Round-2 P1 #2: Hermes mixed session residual (remOut + remReas) preserves totals without fabricating turn reasoning or zeroing latestContext', () => {
+  withTempDir((dir) => {
+    const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string) => any }
+    const dbPath = path.join(dir, 'state.db')
+    const db = new DatabaseSync(dbPath)
+    const nowSec = Math.floor(Date.now() / 1000)
+    db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        model TEXT,
+        started_at REAL,
+        ended_at REAL,
+        message_count INTEGER DEFAULT 0,
+        input_tokens INTEGER DEFAULT 0,
+        output_tokens INTEGER DEFAULT 0,
+        cache_read_tokens INTEGER DEFAULT 0,
+        reasoning_tokens INTEGER DEFAULT 0
+      );
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT,
+        timestamp REAL,
+        usage TEXT
+      );
+    `)
+    // Session totals: output=400, reasoning=100; 2 messages each output=150 without reasoning; last real call input=120k
+    db.prepare(
+      `INSERT INTO sessions (id, title, model, started_at, ended_at, message_count, input_tokens, output_tokens, cache_read_tokens, reasoning_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run('h-mixed-res', 'Mixed residual', 'claude-sonnet-4-5', nowSec - 600, nowSec - 500, 4, 150_000, 400, 10_000, 100)
+    db.prepare(`INSERT INTO messages (session_id, role, content, timestamp, usage) VALUES (?, 'user', 'Turn 1', ?, NULL)`).run('h-mixed-res', nowSec - 590)
+    db.prepare(`INSERT INTO messages (session_id, role, content, timestamp, usage) VALUES (?, 'assistant', 'Resp 1', ?, ?)`).run(
+      'h-mixed-res',
+      nowSec - 580,
+      JSON.stringify({ input_tokens: 30_000, cache_read_tokens: 5_000, output_tokens: 150 })
+    )
+    db.prepare(`INSERT INTO messages (session_id, role, content, timestamp, usage) VALUES (?, 'user', 'Turn 2', ?, NULL)`).run('h-mixed-res', nowSec - 520)
+    db.prepare(`INSERT INTO messages (session_id, role, content, timestamp, usage) VALUES (?, 'assistant', 'Resp 2', ?, ?)`).run(
+      'h-mixed-res',
+      nowSec - 500,
+      JSON.stringify({ input_tokens: 120_000, cache_read_tokens: 5_000, output_tokens: 150 })
+    )
+    db.close()
+
+    const list = scanHermesDb(dbPath, 10)
+    assert.equal(list.length, 1)
+    const s = list[0]
+    assert.equal(s.totals.output, 400)
+    assert.equal(s.totals.reasoning, 100)
+    assert.equal(s.latestTurn?.reasoning, 0)
+    assert.equal(s.latestContext?.input, 120_000)
+    assert.equal(s.latestContext?.cached, 5_000)
+
+    const health = computeCacheHealth(s, {
+      nowMs: (nowSec + 100) * 1000,
+      cacheTtlMinutes: 5,
+      compactRecommendK: 120
+    })
+    assert.equal(health.status, 'cold')
+    assert.equal(health.coldResendTokens, 125_150)
+    assert.equal(health.suggestCompact, true)
+  })
+})
+
+test('Round-2 P2 #3: short read in IncrementalJsonlCache does NOT commit truncated data to cache', () => {
+  withTempDir((dir) => {
+    const file = path.join(dir, 'short.jsonl')
+    // 13 bytes total: "line1\nline2\n" = 12 bytes, make it 13 bytes: "line1\nline22\n"
+    fs.writeFileSync(file, 'line1\nline22\n', 'utf8')
+    let simulateShortRead = true
+    let shortCalls = 0
+    const cache = new IncrementalJsonlCache<{ lines: string[] }, { lines: string[] }>({
+      createState: () => ({ lines: [] }),
+      cloneState: (s) => ({ lines: [...s.lines] }),
+      feedLine: (s, line) => {
+        s.lines.push(line)
+      },
+      buildResult: (s) => ({ lines: [...s.lines] }),
+      readSync: (fd, buf, offset, length, position) => {
+        if (simulateShortRead) {
+          shortCalls++
+          if (shortCalls === 1) {
+            return fs.readSync(fd, buf, offset, Math.min(6, length), position)
+          }
+          // Return 0 (EOF) immediately after first 6 bytes to simulate short read
+          return 0
+        }
+        return fs.readSync(fd, buf, offset, length, position)
+      }
+    })
+
+    const now = Date.now()
+    const rShort = cache.parse(file, now)
+    assert.deepEqual(rShort, { lines: ['line1'] })
+    // Critical: incomplete short-read result MUST NOT be committed to cache!
+    assert.equal(cache.getEntryStats(file), null)
+
+    // Subsequent poll with unchanged file stat reads cleanly and caches full 2 lines
+    simulateShortRead = false
+    const rFull = cache.parse(file, now)
+    assert.deepEqual(rFull, { lines: ['line1', 'line22'] })
+    assert.equal(cache.getEntryStats(file)?.lastReadMode, 'full')
+  })
+})
+
+test('Round-2 P2 #4: worker serializes concurrent settings writes in arrival order with monotonic stateSeq', async () => {
+  const settingsStore: Record<string, unknown> = {
+    language: 'en',
+    statusBarPreset: 'full',
+    tokenScope: 'session',
+    enableAntigravity: false,
+    enableClaude: false,
+    enableCodex: false,
+    enableOpenCode: false,
+    enableGemini: false,
+    enablePi: false,
+    enableHermes: false
+  }
+  const writeLog: Array<{ key: string; value: unknown }> = []
+  const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const postedSeqs: number[] = []
+  let firstWriteGate: (() => void) | null = null
+
+  const mockOrca: any = {
+    api: { major: 1, minor: 10 },
+    settings: {
+      get: async () => ({ ...settingsStore }),
+      set: async (k: string, v: unknown) => {
+        if (k === 'statusBarPreset' && v === 'minimal') {
+          await new Promise<void>((r) => {
+            firstWriteGate = r
+          })
+        }
+        writeLog.push({ key: k, value: v })
+        settingsStore[k] = v
+      },
+      onDidChange: () => ({ dispose() {} })
+    },
+    panels: {
+      handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+        rpcHandlers.set(name, fn)
+        return { dispose() {} }
+      },
+      post: (_ev: string, payload: any) => {
+        if (typeof payload?.stateSeq === 'number') postedSeqs.push(payload.stateSeq)
+      }
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    host: { has: () => false, call: async () => ({ ok: true }) },
+    log: () => undefined
+  }
+
+  activate(mockOrca)
+  try {
+    const getState = rpcHandlers.get('getState')!
+    const setPreset = rpcHandlers.get('setStatusBarPreset')!
+    const setScope = rpcHandlers.get('setScope')!
+    await getState(undefined)
+
+    // Fire 3 concurrent cross-key/same-key mutations while the first write is blocked
+    const p1 = setPreset({ preset: 'minimal' }) as Promise<MetricsStatePayload>
+    const p2 = setPreset({ preset: 'standard' }) as Promise<MetricsStatePayload>
+    const p3 = setScope({ scope: 'turn' }) as Promise<MetricsStatePayload>
+
+    await new Promise((r) => setTimeout(r, 15))
+    assert.ok(firstWriteGate, 'first write should be waiting')
+    firstWriteGate!()
+
+    const [s1, s2, s3] = await Promise.all([p1, p2, p3])
+    // Writes MUST have persisted strictly in arrival order: minimal -> standard -> turn
+    assert.deepEqual(writeLog, [
+      { key: 'statusBarPreset', value: 'minimal' },
+      { key: 'statusBarPreset', value: 'standard' },
+      { key: 'tokenScope', value: 'turn' }
+    ])
+    assert.equal(settingsStore.statusBarPreset, 'standard')
+    assert.equal(settingsStore.tokenScope, 'turn')
+    // Final snapshot reflects BOTH latest preset and latest scope with strictly increasing stateSeq
+    assert.equal(s3.config.statusBarPreset, 'standard')
+    assert.equal(s3.config.tokenScope, 'turn')
+    assert.ok((s1.stateSeq || 0) < (s2.stateSeq || 0))
+    assert.ok((s2.stateSeq || 0) < (s3.stateSeq || 0))
+    for (let i = 1; i < postedSeqs.length; i++) {
+      assert.ok(postedSeqs[i] >= postedSeqs[i - 1])
+    }
+  } finally {
+    deactivate()
+  }
+})
+
+test('Round-2 P2 #5 & #6: panel catches save errors preserving edited form values with bilingual notice, ignores stale stateSeq, and labels warm cache as Est. prompt resend', async () => {
+  const repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const i18nCode = fs.readFileSync(path.join(repoDir, 'panel', 'i18n.js'), 'utf8')
+  const appCode = fs.readFileSync(path.join(repoDir, 'panel', 'app.js'), 'utf8')
+
+  const makeNode = (id = '') => {
+    const classes = new Set<string>()
+    const attrs = new Map<string, string>()
+    const listeners = new Map<string, Array<(ev: any) => void>>()
+    const node: any = {
+      id,
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      value: '',
+      checked: false,
+      style: { setProperty: () => undefined },
+      dataset: {},
+      children: [] as any[],
+      className: '',
+      parentNode: null as any,
+      classList: {
+        add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+        remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+        toggle: (c: string, force?: boolean) => {
+          const on = force === undefined ? !classes.has(c) : Boolean(force)
+          if (on) classes.add(c)
+          else classes.delete(c)
+          return on
+        },
+        contains: (c: string) => classes.has(c)
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => attrs.delete(k),
+      addEventListener: (ev: string, fn: (e: any) => void) => {
+        const list = listeners.get(ev) || []
+        list.push(fn)
+        listeners.set(ev, list)
+      },
+      dispatch: (ev: string, payload: any = {}) =>
+        Promise.all([...(listeners.get(ev) || [])].map((fn) => fn(payload))),
+      querySelectorAll: () => node.children,
+      appendChild: (c: any) => {
+        c.parentNode = node
+        node.children.push(c)
+        return c
+      },
+      insertBefore: (c: any, ref: any) => {
+        c.parentNode = node
+        const idx = ref ? node.children.indexOf(ref) : -1
+        if (idx >= 0) node.children.splice(idx, 0, c)
+        else node.children.push(c)
+        return c
+      },
+      remove: () => undefined
+    }
+    return node
+  }
+
+  const elements = new Map<string, any>()
+  const getEl = (id: string) => {
+    let n = elements.get(id)
+    if (!n) {
+      n = makeNode(id)
+      elements.set(id, n)
+    }
+    return n
+  }
+  const presetCtrl = getEl('presetCtrl')
+  for (const p of ['minimal', 'standard', 'full']) {
+    const b = makeNode(`preset-${p}`)
+    b.dataset.preset = p
+    b.closest = () => b
+    presetCtrl.appendChild(b)
+  }
+
+  const baseNow = Date.now()
+  const freshSess = makeSession({
+    updatedAt: baseNow - 60_000,
+    latestTurn: {
+      ...makeSession().latestTurn!,
+      startedAt: baseNow - 64_000,
+      endedAt: baseNow - 60_000
+    }
+  })
+
+  const makeState = (seq: number, preset: StatusBarPreset = 'full', lang: 'en' | 'zh' = 'en') => ({
+    updatedAt: baseNow,
+    stateSeq: seq,
+    focusedWorkspace: null,
+    config: {
+      clickOpenMode: 'sidebar',
+      defaultPanelTab: 'live',
+      popoverAutoClose: true,
+      tokenScope: 'session',
+      statusBarPreset: preset,
+      panelTheme: 'dark',
+      language: lang,
+      showAgentPrefix: false,
+      enableCacheExpiryWarning: true,
+      cacheTtlMinutes: 0,
+      compactRecommendK: 120
+    },
+    resolvedLanguage: lang,
+    selectedKey: freshSess.key,
+    pinnedKey: null,
+    followMode: 'workspace-recent',
+    active: freshSess,
+    cacheHealth: computeCacheHealth(freshSess, { nowMs: baseNow, cacheTtlMinutes: 5, compactRecommendK: 120 }),
+    sessions: [freshSess],
+    statusBarText: formatStatusBarText(freshSess, 'session', false, lang, null, preset),
+    statusBarTone: 'accent'
+  })
+
+  const docEl = makeNode('html')
+  const sandbox: any = {
+    URLSearchParams,
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    JSON,
+    Intl,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => undefined,
+    performance: { now: () => 0 },
+    matchMedia: () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }),
+    navigator: { language: 'en-US', languages: ['en-US'] },
+    localStorage: { getItem: () => null, setItem: () => undefined },
+    getComputedStyle: () => ({ getPropertyValue: () => '', visibility: 'visible', color: 'rgb(0,0,0)' }),
+    document: {
+      documentElement: docEl,
+      title: '',
+      hidden: false,
+      visibilityState: 'visible',
+      body: makeNode('body'),
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      createElement: () => makeNode(),
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined
+    },
+    orca: {
+      locale: 'en-US',
+      on: () => ({ dispose() {} }),
+      plugin: {
+        on: () => ({ dispose() {} }),
+        request: async (name: string) => {
+          if (name === 'getState') return makeState(10, 'standard', 'en')
+          if (
+            name === 'setCacheExpiryConfig' ||
+            name === 'setClickOpenMode' ||
+            name === 'setCacheExpiryWarningEnabled'
+          ) {
+            throw new Error('settings_write_failed')
+          }
+          return makeState(10, 'standard', 'en')
+        }
+      }
+    },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    location: { search: '' },
+    innerWidth: 360,
+    innerHeight: 600
+  }
+  sandbox.window = sandbox
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(i18nCode, sandbox, { filename: 'panel/i18n.js' })
+  vm.runInNewContext(appCode, sandbox, { filename: 'panel/app.js' })
+  try {
+    await new Promise((r) => setTimeout(r, 20))
+
+    // P2 #4: stale stateSeq (5 < 10) must be ignored and NOT overwrite 'standard' with 'full'
+    sandbox.TurnMetricsUI.render(makeState(5, 'full', 'en'), { immediate: true })
+    assert.equal(presetCtrl.children[1].classList.contains('on'), true)
+    assert.equal(presetCtrl.children[2].classList.contains('on'), false)
+
+    // P2 #6: Cache Card warm label says "Est. prompt resend" in EN and "预计复用量" in ZH
+    assert.match(getEl('chResendText').textContent, /Est\. prompt resend/)
+    assert.doesNotMatch(getEl('chResendText').textContent, /Current context/)
+    assert.doesNotMatch(getEl('chResendText').textContent, CJK_RE)
+
+    // P2 #5: saveChConfigEditor failure keeps editor open, preserves user's edited input values, and shows bilingual error
+    sandbox.TurnMetricsUI.setChConfigEditorOpen(true)
+    getEl('chCompactInput').value = '180'
+    getEl('chTtlInput').value = '15'
+    await getEl('chSaveBtn').dispatch('click')
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(getEl('chConfigEditor').style.display, 'flex')
+    assert.equal(getEl('chCompactInput').value, '180')
+    assert.equal(getEl('chTtlInput').value, '15')
+    assert.equal(getEl('chEditorError').style.display, 'block')
+    assert.match(getEl('chEditorError').textContent, /Failed to save setting/)
+    assert.equal(getEl('settingsNotice').style.display, 'block')
+
+    // Switching to ZH translates the visible error notice & cache resend label cleanly
+    sandbox.TurnMetricsUI.applyPanelLanguage('zh', 'zh')
+    assert.match(getEl('chEditorError').textContent, /保存设置失败/)
+    sandbox.TurnMetricsUI.render(makeState(11, 'standard', 'zh'), { immediate: true })
+    assert.match(getEl('chResendText').textContent, /预计复用量/)
+    assert.doesNotMatch(getEl('chResendText').textContent, /当前上下文/)
+
+    // popoverModeBtn and cacheAlertToggleBtn catch errors cleanly without unhandled rejections
+    await getEl('popoverModeBtn').dispatch('click')
+    await getEl('cacheAlertToggleBtn').dispatch('click')
+    assert.equal(getEl('settingsNotice').style.display, 'block')
+  } finally {
+    sandbox.TurnMetricsUI.disposePanel()
+  }
+})

@@ -67,6 +67,7 @@
       <span class="vsep"></span>
       <div class="seg-val" id="mTps">-- tok/s</div>
     </section>
+    <div class="settings-notice" id="settingsNotice" role="alert" style="display:none"></div>
 
     <!-- Main tabs: Usage History / Live Session -->
     <nav class="main-tabs" id="mainTabs" aria-label="Main views">
@@ -223,6 +224,7 @@
               <input class="ch-input" id="chTtlInput" type="number" min="0" max="1440" step="1" inputmode="numeric" placeholder="0 = auto">
             </label>
           </div>
+          <div class="ch-editor-error" id="chEditorError" role="alert" style="display:none"></div>
           <div class="ch-editor-foot">
             <span class="ch-editor-hint muted" id="chEditorHint" data-i18n="chEditorHint">Window 0 = auto by model (DeepSeek 60m · Gemini 10m · others 5m) · 0k = off</span>
             <div class="ch-editor-actions">

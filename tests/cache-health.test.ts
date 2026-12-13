@@ -920,7 +920,7 @@ test('Live Session UI patches Cache Freshness card in place across warm -> expir
     assert.match(getEl('chStatusText').textContent, /Cache Warm · ~3m 12s left/)
     assert.equal(getEl('chTtlNote').textContent, 'Est. 5m · 50k')
     assert.match(getEl('chConfigBtn').title, /local logs/)
-    assert.match(getEl('chResendText').textContent, /Current context 61\.7k tokens \(reply soon to keep cache\)/)
+    assert.match(getEl('chResendText').textContent, /Est\. prompt resend 61\.7k tokens \(reply soon to keep cache\)/)
     assert.match(getEl('chCostText').textContent, /Hit ~\$0\.02 · Expired ~\$0\.19/)
     assert.equal(getEl('chAdviceBanner').style.display, 'none')
 
@@ -964,7 +964,7 @@ test('Live Session UI patches Cache Freshness card in place across warm -> expir
     assert.equal(getEl('chTtlNote').textContent, '自动 10m · 阈值 120k')
     assert.match(getEl('chConfigBtn').title, /模型厂家 Gemini 自动采用 10 分钟保鲜估算/)
     assert.match(getEl('chConfigBtn').title, /本机真实日志/)
-    assert.match(getEl('chResendText').textContent, /当前上下文 61\.7k tokens（继续聊可直接复用缓存）/)
+    assert.match(getEl('chResendText').textContent, /预计复用量 61\.7k tokens（继续聊可直接复用缓存）/)
     assert.match(getEl('chCostText').textContent, /命中约 <\$0\.01 · 过期重算约 \$0\.08/)
 
     // 3b-2. DeepSeek 60m Auto badge + tooltip in ZH & EN

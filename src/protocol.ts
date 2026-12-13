@@ -168,6 +168,8 @@ export interface PluginConfig {
 
 export interface MetricsStatePayload {
   updatedAt: number
+  /** Monotonic state revision assigned by worker so out-of-order replies/broadcasts never overwrite newer UI state. */
+  stateSeq?: number
   focusedWorkspace: {
     id?: string
     name?: string

@@ -196,7 +196,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastEventFocusedHint: FocusedSessionHint | null = null
   const lastEventSessionByWorkspace = new Map<string, string>()
   const pendingPings = new Map<string, () => void>()
-  const settingWriteSeq = new Map<string, number>()
+  let settingsWriteChain: Promise<void> = Promise.resolve()
+  let pendingSettingWrites = 0
+  let stateSeq = 0
   let pingSeq = 0
   let lastHostTheme: 'light' | 'dark' | null = null
   let lastHostLocale: string | null = null
@@ -502,6 +504,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const nextState: MetricsStatePayload = {
       ...lastState,
       updatedAt: nowMs,
+      stateSeq: ++stateSeq,
       config: { ...config, enabledSources: { ...config.enabledSources } },
       resolvedLanguage,
       pinnedKey,
@@ -607,6 +610,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
         const state: MetricsStatePayload = {
           updatedAt: nowMs,
+          stateSeq: ++stateSeq,
           focusedWorkspace,
           config: liveConfig,
           resolvedLanguage,
@@ -740,42 +744,50 @@ export default function activate(orca: OrcaWorkerApi): void {
     return {
       ...state,
       updatedAt: nowMs,
+      stateSeq: ++stateSeq,
       cacheHealth,
       statusBarText,
       statusBarTone
     }
   }
 
-  const persistSettingChanges = async (
-    seqKey: string,
+  const persistSettingChanges = (
+    label: string,
     patch: Partial<PluginConfig>,
     writes: Array<[string, unknown]>
   ): Promise<MetricsStatePayload> => {
-    await initialSettingsReady
-    const seq = (settingWriteSeq.get(seqKey) || 0) + 1
-    settingWriteSeq.set(seqKey, seq)
-    const prevConfig: PluginConfig = {
-      ...config,
-      enabledSources: { ...config.enabledSources }
-    }
-    config = { ...config, ...patch }
-    const optimistic = applyConfigToLastState()
-    try {
-      await Promise.all(writes.map(([k, v]) => orca.settings.set(k, v)))
-      if (settingWriteSeq.get(seqKey) !== seq && lastState) {
-        return cleanJson(lastState)
+    pendingSettingWrites++
+    const run = async (): Promise<MetricsStatePayload> => {
+      await initialSettingsReady
+      const prevConfig: PluginConfig = {
+        ...config,
+        enabledSources: { ...config.enabledSources }
       }
-      return cleanJson(optimistic || (await refresh()))
-    } catch (err) {
-      if (settingWriteSeq.get(seqKey) === seq) {
+      config = { ...config, ...patch }
+      applyConfigToLastState()
+      try {
+        for (const [k, v] of writes) {
+          await orca.settings.set(k, v)
+        }
+        const latest = applyConfigToLastState() || (await refresh())
+        return cleanJson(latest)
+      } catch (err) {
         config = prevConfig
         await syncSettings()
         applyConfigToLastState()
+        const msg = err instanceof Error ? err.message : String(err)
+        orca.log(`[settings] failed to persist ${label}: ${msg}`)
+        throw err
+      } finally {
+        pendingSettingWrites = Math.max(0, pendingSettingWrites - 1)
       }
-      const msg = err instanceof Error ? err.message : String(err)
-      orca.log(`[settings] failed to persist ${seqKey}: ${msg}`)
-      throw err
     }
+    const task = settingsWriteChain.then(run, run)
+    settingsWriteChain = task.then(
+      () => undefined,
+      () => undefined
+    )
+    return task
   }
 
   const handleRpc = async (name: string, input?: unknown): Promise<unknown> => {
@@ -827,6 +839,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             lastState = {
               ...lastState,
               updatedAt: nowMs,
+              stateSeq: ++stateSeq,
               resolvedLanguage,
               pinnedKey,
               selectedKey: pinned.key,
@@ -1026,12 +1039,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     }),
     orca.settings.onDidChange(() => {
       historyCache = null
-      void syncSettings().then(() => {
-        if (stopped) return
-        restartPollTimer()
-        applyConfigToLastState()
-        void refresh()
-      })
+      const runSync = () =>
+        syncSettings().then(() => {
+          if (stopped) return
+          restartPollTimer()
+          applyConfigToLastState()
+          void refresh()
+        })
+      if (pendingSettingWrites > 0) {
+        void settingsWriteChain
+          .catch(() => undefined)
+          .then(() => {
+            if (!stopped) return runSync()
+          })
+      } else {
+        void runSync()
+      }
     })
   )
 

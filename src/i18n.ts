@@ -112,11 +112,11 @@ function formatTooltipCacheFreshness(
 
   if (lang === 'en') {
     if (cacheHealth.status === 'running') {
-      return `Cache hot (~${tok} tokens)`
+      return `Cache hot (~${tok} resend)`
     }
     if (cacheHealth.status === 'warm') {
       const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true })
-      return `Cache warm (~${rem} left, ~${tok} tokens)`
+      return `Cache warm (~${rem} left, ~${tok} resend)`
     }
     if (cacheHealth.status === 'expiring') {
       const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true })
@@ -133,7 +133,7 @@ function formatTooltipCacheFreshness(
   }
   if (cacheHealth.status === 'warm') {
     const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true, lang })
-    return `缓存有效(约剩${rem}, 上下文~${tok})`
+    return `缓存有效(约剩${rem}, 预计复用~${tok})`
   }
   if (cacheHealth.status === 'expiring') {
     const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true, lang })

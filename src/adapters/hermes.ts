@@ -14,6 +14,7 @@ import {
   parseIsoMs,
   statSafe,
   walkFiles,
+  type ExtraSessionTotals,
   type RawStep
 } from './common.ts'
 
@@ -539,9 +540,10 @@ export function scanHermesDb(
 
       const steps: RawStep[] = [...msgSteps]
       let usedSyntheticWeights = false
-      let extraSessionReasoning = 0
+      let extraSessionTotals: ExtraSessionTotals | undefined
       if (steps.length > 0 && sessUsage.hasBreakdown) {
-        // Reconcile if session totals are strictly larger than recorded per-message sums
+        // Reconcile unattributed session totals without fabricating synthetic steps
+        // (preserves real per-turn reasoning attribution and real latestContext for cache health).
         const sumIn = steps.reduce((a, s) => a + s.input, 0)
         const sumCached = steps.reduce((a, s) => a + s.cached, 0)
         const sumWrite = steps.reduce((a, s) => a + s.cacheWrite, 0)
@@ -552,26 +554,14 @@ export function scanHermesDb(
         const remWrite = Math.max(0, sessUsage.cacheWrite - sumWrite)
         const remOut = Math.max(0, sessUsage.output - sumOut)
         const remReas = Math.max(0, sessUsage.reasoning - sumReas)
-        if (remIn + remCached + remWrite + remOut > 0) {
-          const stepReas = Math.min(remOut, remReas)
-          extraSessionReasoning = Math.max(0, remReas - stepReas)
-          steps.push({
-            turnIndex: Math.max(1, effectiveTurnCount, steps[steps.length - 1].turnIndex),
-            startedAt: effectiveUpdatedAt || startedAt,
-            endedAt: effectiveUpdatedAt || startedAt,
-            model,
+        if (remIn + remCached + remWrite + remOut + remReas > 0) {
+          extraSessionTotals = {
             input: remIn,
             cached: remCached,
             cacheWrite: remWrite,
             output: remOut,
-            reasoning: stepReas,
-            ttftMs: null,
-            durMs: null
-          })
-        } else if (remReas > 0) {
-          // Session totals include reasoning tokens without per-message breakdown:
-          // surface them in session totals without fabricating per-turn attribution.
-          extraSessionReasoning = remReas
+            reasoning: remReas
+          }
         }
       } else if (steps.length === 0 && sessUsage.hasBreakdown) {
         if (fallbackTurns.length > 0) {
@@ -650,7 +640,7 @@ export function scanHermesDb(
         turnCount: effectiveTurnCount,
         steps,
         skipCacheExpiryDetection: usedSyntheticWeights,
-        extraSessionReasoning
+        extraSessionTotals
       })
       if (built) {
         out.push(built)

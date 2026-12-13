@@ -1,3 +1,4 @@
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -261,9 +262,17 @@ export class LruCache<K, V> {
   }
 }
 
-const ANCHOR_SAMPLE_BYTES = 256
+const HASH_CHUNK_BYTES = 65_536
 
 export type JsonlReadMode = 'hit' | 'incremental' | 'full'
+
+export type ReadSyncFn = (
+  fd: number,
+  buffer: NodeJS.ArrayBufferView,
+  offset: number,
+  length: number,
+  position: number | null
+) => number
 
 export interface IncrementalJsonlEntry<TState, TResult> {
   size: number
@@ -273,9 +282,7 @@ export interface IncrementalJsonlEntry<TState, TResult> {
   ino: bigint
   dev: bigint
   committedOffset: number
-  headerSample: Buffer
-  tailSample: Buffer
-  tailOffset: number
+  committedPrefixHash: string
   state: TState
   result: TResult
   lastReadMode: JsonlReadMode
@@ -288,32 +295,54 @@ export interface IncrementalJsonlOptions<TState, TResult> {
   feedLine: (state: TState, line: string) => void
   buildResult: (state: TState, filePath: string, mtimeMs: number, st: fs.BigIntStats) => TResult
   refreshHit?: (cached: TResult, mtimeMs: number, st: fs.BigIntStats) => TResult
+  readSync?: ReadSyncFn
 }
 
-function readExact(fd: number, buf: Buffer, length: number, position: number): number {
+function readExact(
+  fd: number,
+  buf: Buffer,
+  length: number,
+  position: number,
+  readFn: ReadSyncFn
+): number {
   let total = 0
   while (total < length) {
-    const n = fs.readSync(fd, buf, total, length - total, position + total)
+    const n = readFn(fd, buf, total, length - total, position + total)
     if (n <= 0) break
     total += n
   }
   return total
 }
 
-function readSampleAt(fd: number, offset: number, length: number): Buffer | null {
-  if (length <= 0) return Buffer.alloc(0)
-  const buf = Buffer.allocUnsafe(length)
-  const got = readExact(fd, buf, length, offset)
-  if (got !== length) return null
-  return buf
+function hashFilePrefix(
+  fd: number,
+  length: number,
+  readFn: ReadSyncFn
+): { digest: string; hasher: crypto.Hash } | null {
+  const hasher = crypto.createHash('sha256')
+  if (length <= 0) {
+    return { digest: hasher.copy().digest('hex'), hasher }
+  }
+  const chunkBuf = Buffer.allocUnsafe(Math.min(HASH_CHUNK_BYTES, length))
+  let pos = 0
+  while (pos < length) {
+    const want = Math.min(chunkBuf.length, length - pos)
+    const got = readExact(fd, chunkBuf, want, pos, readFn)
+    if (got !== want) return null
+    hasher.update(got === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, got))
+    pos += got
+  }
+  return { digest: hasher.copy().digest('hex'), hasher }
 }
 
 export class IncrementalJsonlCache<TState, TResult> {
   private readonly cache: LruCache<string, IncrementalJsonlEntry<TState, TResult>>
   private readonly opts: IncrementalJsonlOptions<TState, TResult>
+  private readonly readFn: ReadSyncFn
 
   constructor(opts: IncrementalJsonlOptions<TState, TResult>) {
     this.opts = opts
+    this.readFn = opts.readSync ?? fs.readSync
     this.cache = new LruCache(opts.maxEntries ?? 150)
   }
 
@@ -368,32 +397,23 @@ export class IncrementalJsonlCache<TState, TResult> {
       let canIncremental = Boolean(
         hit &&
           hit.committedOffset > 0 &&
-          hit.headerSample.length > 0 &&
-          hit.tailSample.length > 0 &&
+          hit.committedPrefixHash &&
           fSt.size > hit.sizeBig &&
           fileSize >= hit.committedOffset &&
           (hit.ino === 0n || fSt.ino === 0n || (hit.ino === fSt.ino && hit.dev === fSt.dev))
       )
 
+      let verifiedPrefixHasher: crypto.Hash | null = null
       if (canIncremental && hit) {
-        const headLen = hit.headerSample.length
-        const tailLen = hit.tailSample.length
-        if (fileSize < headLen || fileSize < hit.tailOffset + tailLen) {
+        const verified = hashFilePrefix(fd, hit.committedOffset, this.readFn)
+        if (!verified || verified.digest !== hit.committedPrefixHash) {
           canIncremental = false
         } else {
-          const headBuf = readSampleAt(fd, 0, headLen)
-          if (!headBuf || Buffer.compare(headBuf, hit.headerSample) !== 0) {
-            canIncremental = false
-          } else {
-            const tailBuf = readSampleAt(fd, hit.tailOffset, tailLen)
-            if (!tailBuf || Buffer.compare(tailBuf, hit.tailSample) !== 0) {
-              canIncremental = false
-            }
-          }
+          verifiedPrefixHasher = verified.hasher
         }
       }
 
-      const executeParse = (incremental: boolean): TResult => {
+      const executeParse = (incremental: boolean, prefixHasher: crypto.Hash | null): TResult => {
         const mode: JsonlReadMode = incremental ? 'incremental' : 'full'
         // Parse transactionally onto a fresh/cloned state so a mid-parse error never mutates cached hit.state
         const state =
@@ -402,11 +422,12 @@ export class IncrementalJsonlCache<TState, TResult> {
 
         const toRead = Math.max(0, fileSize - readStart)
         const deltaBuf = toRead > 0 ? Buffer.allocUnsafe(toRead) : Buffer.alloc(0)
-        const actualRead = toRead > 0 ? readExact(fd, deltaBuf, toRead, readStart) : 0
-        if (incremental && actualRead < toRead) {
-          return executeParse(false)
+        const actualRead = toRead > 0 ? readExact(fd, deltaBuf, toRead, readStart, this.readFn) : 0
+        const isShortRead = actualRead < toRead
+        if (isShortRead && incremental) {
+          return executeParse(false, null)
         }
-        const slice = actualRead < toRead ? deltaBuf.subarray(0, actualRead) : deltaBuf
+        const slice = isShortRead ? deltaBuf.subarray(0, actualRead) : deltaBuf
 
         const lastNl = slice.lastIndexOf(0x0a)
         let committedOffset = readStart
@@ -428,26 +449,29 @@ export class IncrementalJsonlCache<TState, TResult> {
           }
         }
 
-        let headerSample = Buffer.alloc(0)
-        let tailSample = Buffer.alloc(0)
-        let tailOffset = 0
+        const result = this.opts.buildResult(evalState, filePath, mtimeMs, fSt)
+
+        // Never commit incomplete/short-read data to cache so the next poll re-reads cleanly
+        if (isShortRead) {
+          this.cache.delete(filePath)
+          return this.opts.refreshHit ? this.opts.refreshHit(result, mtimeMs, fSt) : result
+        }
+
+        let committedPrefixHash = ''
         if (committedOffset > 0) {
-          const headTargetLen = Math.min(ANCHOR_SAMPLE_BYTES, committedOffset)
-          const headSampleRead = readSampleAt(fd, 0, headTargetLen)
-          const tailTargetLen = Math.min(ANCHOR_SAMPLE_BYTES, committedOffset)
-          tailOffset = committedOffset - tailTargetLen
-          const tailSampleRead = readSampleAt(fd, tailOffset, tailTargetLen)
-          if (headSampleRead && tailSampleRead) {
-            headerSample = headSampleRead
-            tailSample = tailSampleRead
+          if (incremental && prefixHasher) {
+            if (lastNl >= 0) {
+              prefixHasher.update(slice.subarray(0, lastNl + 1))
+            }
+            committedPrefixHash = prefixHasher.digest('hex')
           } else {
-            // Short read on anchor sample -> force full re-read on next poll
-            committedOffset = 0
-            tailOffset = 0
+            committedPrefixHash = crypto
+              .createHash('sha256')
+              .update(slice.subarray(0, committedOffset))
+              .digest('hex')
           }
         }
 
-        const result = this.opts.buildResult(evalState, filePath, mtimeMs, fSt)
         this.cache.set(filePath, {
           size: fileSize,
           sizeBig: fSt.size,
@@ -456,9 +480,7 @@ export class IncrementalJsonlCache<TState, TResult> {
           ino: fSt.ino,
           dev: fSt.dev,
           committedOffset,
-          headerSample,
-          tailSample,
-          tailOffset,
+          committedPrefixHash,
           state,
           result,
           lastReadMode: mode
@@ -466,7 +488,7 @@ export class IncrementalJsonlCache<TState, TResult> {
         return this.opts.refreshHit ? this.opts.refreshHit(result, mtimeMs, fSt) : result
       }
 
-      return executeParse(canIncremental)
+      return executeParse(canIncremental, verifiedPrefixHasher)
     } catch {
       this.cache.delete(filePath)
       if (!hit) return null
@@ -481,6 +503,14 @@ export class IncrementalJsonlCache<TState, TResult> {
   }
 }
 
+export interface ExtraSessionTotals {
+  input?: number
+  cached?: number
+  cacheWrite?: number
+  output?: number
+  reasoning?: number
+}
+
 export function buildSessionMetrics(params: {
   source: AgentSource
   sessionId: string
@@ -493,8 +523,8 @@ export function buildSessionMetrics(params: {
   turnCount: number
   steps: RawStep[]
   skipCacheExpiryDetection?: boolean
-  /** Session-level reasoning tokens reported without per-turn attribution (e.g. Hermes DB). */
-  extraSessionReasoning?: number
+  /** Session-level residual tokens reported without per-turn attribution (added only to totals, never fabricating steps or altering latestContext). */
+  extraSessionTotals?: ExtraSessionTotals
 }): SessionMetrics | null {
   const { steps } = params
   if (!steps.length && params.turnCount <= 0) return null
@@ -655,8 +685,13 @@ export function buildSessionMetrics(params: {
   const turnsNewestFirst = [...turns].reverse().slice(0, 30)
   const effectiveTurnCount = Math.max(params.turnCount, turns.length)
 
-  const extraReas = Math.max(0, Number(params.extraSessionReasoning || 0))
-  const finalTotReas = extraReas > 0 ? Math.min(totOut, totReas + extraReas) : totReas
+  const extra = params.extraSessionTotals
+  const finalIn = totIn + Math.max(0, Number(extra?.input || 0))
+  const finalCached = totCached + Math.max(0, Number(extra?.cached || 0))
+  const finalWrite = totWrite + Math.max(0, Number(extra?.cacheWrite || 0))
+  const finalOut = totOut + Math.max(0, Number(extra?.output || 0))
+  const extraReas = Math.max(0, Number(extra?.reasoning || 0))
+  const finalTotReas = extraReas > 0 ? Math.min(finalOut, totReas + extraReas) : totReas
 
   return {
     key: `${params.source}:${params.sessionId}`,
@@ -670,13 +705,13 @@ export function buildSessionMetrics(params: {
     running: Boolean(params.running),
     turnCount: effectiveTurnCount,
     totals: {
-      input: totIn,
-      cached: totCached,
-      cacheWrite: totWrite,
-      output: totOut,
+      input: finalIn,
+      cached: finalCached,
+      cacheWrite: finalWrite,
+      output: finalOut,
       reasoning: finalTotReas,
-      totalTokens: totIn + totCached + totWrite + totOut,
-      cachePct: calcCachePct(totIn, totCached, totWrite)
+      totalTokens: finalIn + finalCached + finalWrite + finalOut,
+      cachePct: calcCachePct(finalIn, finalCached, finalWrite)
     },
     latestTurn: turnsNewestFirst[0] || null,
     latestContext,
