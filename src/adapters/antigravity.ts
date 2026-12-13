@@ -11,6 +11,7 @@ import {
   normalizeModelName,
   orcaAppDataRoots,
   parseIsoMs,
+  resolveEffectiveUpdatedAt,
   statSafe,
   type RawStep
 } from './common.ts'
@@ -203,8 +204,22 @@ function discoverBrainDirs(homeDir: string): string[] {
 
 const sessionCache = new LruCache<
   string,
-  { sig: string; transcriptMtimeMs: number; session: SessionMetrics | null }
+  { sig: string; liveStepStartMs: number; session: SessionMetrics | null }
 >(150)
+
+export function clearAntigravityCache(): void {
+  sessionCache.clear()
+  dbMemo.clear()
+}
+
+function isAntigravitySessionRunning(
+  updatedAt: number,
+  liveStepStartMs: number,
+  nowMs = Date.now()
+): boolean {
+  if (liveStepStartMs > 0 && nowMs - liveStepStartMs < 120_000) return true
+  return updatedAt > 0 && nowMs - updatedAt < 8000
+}
 
 export function parseAntigravityFile(filePath: string, mtimeMs: number): SessionMetrics | null {
   const normPath = filePath.replace(/\\/g, '/')
@@ -221,7 +236,9 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   if (cached && cached.sig === sig) {
     return cloneSessionMetrics(
       cached.session,
-      cached.session ? Date.now() - cached.transcriptMtimeMs < 8000 : undefined
+      cached.session
+        ? isAntigravitySessionRunning(cached.session.updatedAt, cached.liveStepStartMs)
+        : undefined
     )
   }
 
@@ -231,7 +248,17 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   let turnCount = 0
   let model: string | undefined
   let prevStepTs = 0
+  let lastEventTs = 0
   const steps: RawStep[] = []
+
+  let liveStepStartMs = 0
+  for (const timing of dbInfo.timings.values()) {
+    const dbTs = Math.max(timing.endMs || 0, timing.firstMs || 0, timing.startMs || 0)
+    if (dbTs > lastEventTs) lastEventTs = dbTs
+    if (timing.startMs && !timing.endMs && timing.startMs > liveStepStartMs) {
+      liveStepStartMs = timing.startMs
+    }
+  }
 
   let raw = ''
   try {
@@ -259,6 +286,8 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     const stepIdx = Number(row.step_index ?? -1)
     const createdMs = parseIsoMs(row.created_at)
     const dbt = stepIdx >= 0 ? dbInfo.timings.get(stepIdx) : undefined
+    const rowEventTs = Math.max(dbt?.endMs || 0, dbt?.firstMs || 0, dbt?.startMs || 0, createdMs || 0)
+    if (rowEventTs > lastEventTs) lastEventTs = rowEventTs
     const ts = dbt?.startMs || createdMs || prevStepTs
 
     if (row.type === 'USER_INPUT') {
@@ -285,11 +314,13 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
         ? ts - prevStepTs
         : undefined
     const durMs = dbt?.durMs ?? fallbackDur
-    const endTs = dbt?.endMs || (ts && durMs ? ts + durMs : ts)
+    const stepStartTs = dbt?.startMs || (fallbackDur != null ? prevStepTs : ts)
+    const endTs = dbt?.endMs || (dbt?.durMs && ts ? ts + dbt.durMs : ts)
+    if (endTs > lastEventTs) lastEventTs = endTs
 
     steps.push({
       turnIndex: turnIdx,
-      startedAt: ts,
+      startedAt: stepStartTs,
       endedAt: endTs,
       model: rowModel,
       input: Math.max(0, Number(row.input_tokens || 0)),
@@ -305,20 +336,20 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   }
 
   const transcriptMtimeMs = Math.max(mtimeMs, st.mtimeMs)
-  const latestUpdate = Math.max(transcriptMtimeMs, walSt?.mtimeMs || 0, dbSt?.mtimeMs || 0)
+  const effectiveUpdatedAt = resolveEffectiveUpdatedAt(steps, transcriptMtimeMs, lastEventTs)
   const session = buildSessionMetrics({
     source: 'antigravity',
     sessionId: convId,
     title: title || `Antigravity ${convId.slice(0, 8)}`,
     cwd,
     model,
-    updatedAt: latestUpdate,
-    running: Date.now() - transcriptMtimeMs < 8000,
+    updatedAt: effectiveUpdatedAt,
+    running: isAntigravitySessionRunning(effectiveUpdatedAt, liveStepStartMs),
     turnCount,
     steps
   })
 
-  sessionCache.set(filePath, { sig, transcriptMtimeMs, session })
+  sessionCache.set(filePath, { sig, liveStepStartMs, session })
   return cloneSessionMetrics(session)
 }
 

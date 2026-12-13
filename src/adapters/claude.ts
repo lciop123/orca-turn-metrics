@@ -8,6 +8,7 @@ import {
   listRecentFiles,
   normalizeModelName,
   parseIsoMs,
+  resolveEffectiveUpdatedAt,
   walkFiles,
   type RawStep
 } from './common.ts'
@@ -48,6 +49,7 @@ interface ClaudeParseState {
   branch?: string
   title: string
   turnCount: number
+  lastEventTs: number
   lastReqTs: number
   lastReqId: string
   lastReqModel?: string
@@ -60,6 +62,7 @@ function createClaudeState(filePath: string): ClaudeParseState {
     sessionId: path.basename(filePath, '.jsonl'),
     title: '',
     turnCount: 0,
+    lastEventTs: 0,
     lastReqTs: 0,
     lastReqId: '',
     reqById: new Map(),
@@ -88,6 +91,7 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
   }
 
   const ts = parseIsoMs(row.timestamp)
+  if (ts > state.lastEventTs) state.lastEventTs = ts
   if (typeof row.cwd === 'string' && row.cwd) state.cwd = row.cwd
   if (typeof row.gitBranch === 'string' && row.gitBranch) state.branch = row.gitBranch
   if (typeof row.sessionId === 'string' && row.sessionId) state.sessionId = row.sessionId
@@ -205,14 +209,15 @@ const claudeCache = new IncrementalJsonlCache<ClaudeParseState, SessionMetrics |
         genMs
       }
     })
+    const updatedAt = resolveEffectiveUpdatedAt(steps, mtimeMs, state.lastEventTs)
     return buildSessionMetrics({
       source: 'claude',
       sessionId: state.sessionId,
       title: state.title || `Claude ${state.sessionId.slice(0, 8)}`,
       cwd: state.cwd,
       branch: state.branch,
-      updatedAt: mtimeMs,
-      running: Date.now() - mtimeMs < 8000,
+      updatedAt,
+      running: Date.now() - updatedAt < 8000,
       turnCount: state.turnCount,
       steps
     })

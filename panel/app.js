@@ -617,6 +617,10 @@ let settingsNoticeKey = 'settingsSaveFailed'
 let chEditorErrorVisible = false
 let chEditorErrorKey = 'settingsSaveFailed'
 let currentEffectiveSections = [...STATUS_BAR_SECTIONS]
+let sectionMutationSeq = 0
+let pendingSectionMutations = 0
+let optimisticPreset = null
+let optimisticSections = null
 let launchNoBrowserActive = false
 let colorCanvasCtx = null
 let themeObserver = null
@@ -886,11 +890,15 @@ function applyStaticTranslations() {
   if (sectionCtrl) {
     setTitleIfChanged(sectionCtrl, d.sectionCtrlTitle)
     setAttrIfChanged(sectionCtrl, 'aria-label', d.sectionCtrlTitle)
-    syncSectionPills(
-      normalizeStatusBarPresetUi(lastState?.config?.statusBarPreset),
-      lastState?.config?.statusBarSections,
-      activeLang
-    )
+    const displayPreset =
+      pendingSectionMutations > 0 && optimisticPreset
+        ? optimisticPreset
+        : normalizeStatusBarPresetUi(lastState?.config?.statusBarPreset)
+    const displaySections =
+      pendingSectionMutations > 0 && optimisticSections
+        ? optimisticSections
+        : lastState?.config?.statusBarSections
+    syncSectionPills(displayPreset, displaySections, activeLang)
   }
 
   const mainTabs = el('mainTabs')
@@ -2666,14 +2674,21 @@ function render(state, opts = {}) {
     btn.classList.toggle('on', btn.dataset.scope === scope)
   }
 
-  const preset = normalizeStatusBarPresetUi(state.config?.statusBarPreset)
+  const holdOptimisticSections =
+    pendingSectionMutations > 0 && optimisticPreset !== null && !opts.clearOptimisticSections
+  const preset = holdOptimisticSections
+    ? optimisticPreset
+    : normalizeStatusBarPresetUi(state.config?.statusBarPreset)
+  const sectionsForUi = holdOptimisticSections
+    ? optimisticSections
+    : state.config?.statusBarSections
   const presetCtrl = el('presetCtrl')
   if (presetCtrl) {
     for (const btn of presetCtrl.querySelectorAll('button')) {
       btn.classList.toggle('on', btn.dataset.preset === preset)
     }
   }
-  syncSectionPills(preset, state.config?.statusBarSections, lang)
+  syncSectionPills(preset, sectionsForUi, lang)
 
   const { tokens, cachePct } = pickScope(s, scope)
   const heroDuration = 260
@@ -3231,18 +3246,48 @@ async function init() {
       if (!btn || !bridge.canRequest()) return
       const nextPreset = normalizeStatusBarPresetUi(btn.dataset.preset)
       const seq = ++configMutationSeq
+      const secSeq = ++sectionMutationSeq
+      const nextCustomSections =
+        nextPreset === 'custom'
+          ? optimisticSections || normalizeStatusBarSectionsUi(lastState?.config?.statusBarSections)
+          : lastState?.config?.statusBarSections
+      pendingSectionMutations++
+      optimisticPreset = nextPreset
+      optimisticSections =
+        nextPreset === 'custom' ? [...normalizeStatusBarSectionsUi(nextCustomSections)] : null
       for (const b of presetCtrlEl.querySelectorAll('button')) {
         b.classList.toggle('on', b.dataset.preset === nextPreset)
       }
-      syncSectionPills(nextPreset, lastState?.config?.statusBarSections, activeLang)
+      syncSectionPills(nextPreset, nextCustomSections, activeLang)
       try {
         const updated = await bridge.request('setStatusBarPreset', { preset: nextPreset })
         clearSettingsNotice()
-        if (seq === configMutationSeq && updated) render(updated, { immediate: true })
+        if (secSeq === sectionMutationSeq) {
+          optimisticPreset = null
+          optimisticSections = null
+        }
+        if (seq === configMutationSeq && secSeq === sectionMutationSeq && updated) {
+          render(updated, { immediate: true, clearOptimisticSections: true })
+        }
       } catch (err) {
         showSettingsNotice(err)
-        if (seq === configMutationSeq && lastState) {
-          render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
+        if (secSeq === sectionMutationSeq) {
+          optimisticPreset = null
+          optimisticSections = null
+          if (lastState) {
+            render(lastState, {
+              immediate: true,
+              preserveClockOffset: true,
+              forceStateSeq: true,
+              clearOptimisticSections: true
+            })
+          }
+        }
+      } finally {
+        pendingSectionMutations = Math.max(0, pendingSectionMutations - 1)
+        if (pendingSectionMutations === 0) {
+          optimisticPreset = null
+          optimisticSections = null
         }
       }
     })
@@ -3264,6 +3309,10 @@ async function init() {
       }
       const nextSections = STATUS_BAR_SECTIONS.filter((s) => activeSet.has(s))
       const seq = ++configMutationSeq
+      const secSeq = ++sectionMutationSeq
+      pendingSectionMutations++
+      optimisticPreset = 'custom'
+      optimisticSections = [...nextSections]
       if (presetCtrlEl) {
         for (const b of presetCtrlEl.querySelectorAll('button')) {
           b.classList.toggle('on', b.dataset.preset === 'custom')
@@ -3276,11 +3325,32 @@ async function init() {
           sections: nextSections
         })
         clearSettingsNotice()
-        if (seq === configMutationSeq && updated) render(updated, { immediate: true })
+        if (secSeq === sectionMutationSeq) {
+          optimisticPreset = null
+          optimisticSections = null
+        }
+        if (seq === configMutationSeq && secSeq === sectionMutationSeq && updated) {
+          render(updated, { immediate: true, clearOptimisticSections: true })
+        }
       } catch (err) {
         showSettingsNotice(err)
-        if (seq === configMutationSeq && lastState) {
-          render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
+        if (secSeq === sectionMutationSeq) {
+          optimisticPreset = null
+          optimisticSections = null
+          if (lastState) {
+            render(lastState, {
+              immediate: true,
+              preserveClockOffset: true,
+              forceStateSeq: true,
+              clearOptimisticSections: true
+            })
+          }
+        }
+      } finally {
+        pendingSectionMutations = Math.max(0, pendingSectionMutations - 1)
+        if (pendingSectionMutations === 0) {
+          optimisticPreset = null
+          optimisticSections = null
         }
       }
     })

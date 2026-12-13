@@ -12,6 +12,7 @@ import {
   normFsPath,
   normalizeModelName,
   parseIsoMs,
+  resolveEffectiveUpdatedAt,
   statSafe,
   walkFiles,
   type ExtraSessionTotals,
@@ -796,9 +797,9 @@ const hermesJsonlCache = new IncrementalJsonlCache<HermesFileState, SessionMetri
   cloneState: cloneHermesFileState,
   feedLine: feedHermesJsonlLine,
   buildResult: (state, _filePath, mtimeMs) => {
-    const latestUpdated = Math.max(mtimeMs, state.maxMsgTs)
+    const latestUpdated = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.maxMsgTs)
     const resolvedSteps = state.steps.map((s) =>
-      s.endedAt ? s : { ...s, endedAt: mtimeMs }
+      s.endedAt ? s : { ...s, endedAt: latestUpdated }
     )
     return buildSessionMetrics({
       source: 'hermes',
@@ -869,13 +870,13 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
     if (m) applyHermesMessage(state, m)
   }
 
-  const latestUpdated = Math.max(mtimeMs, state.maxMsgTs)
+  const latestUpdated = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.maxMsgTs)
   if (state.steps.length === 0) {
     const docUsage = extractUsageFields(parseJsonObj(doc.usage) || parseJsonObj(doc.token_usage) || doc)
     if (docUsage.hasBreakdown) {
       state.steps.push({
         turnIndex: Math.max(1, state.turnCount),
-        startedAt: state.prevTriggerTs || mtimeMs,
+        startedAt: state.prevTriggerTs || latestUpdated,
         endedAt: latestUpdated || mtimeMs,
         model: state.model,
         input: docUsage.input,
@@ -889,7 +890,7 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
     }
   }
 
-  const resolvedSteps = state.steps.map((s) => (s.endedAt ? s : { ...s, endedAt: mtimeMs }))
+  const resolvedSteps = state.steps.map((s) => (s.endedAt ? s : { ...s, endedAt: latestUpdated }))
   const session = buildSessionMetrics({
     source: 'hermes',
     sessionId: state.sessionId,

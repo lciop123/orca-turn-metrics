@@ -8,6 +8,7 @@ import {
   listRecentFiles,
   normalizeModelName,
   parseIsoMs,
+  resolveEffectiveUpdatedAt,
   walkFiles,
   type RawStep
 } from './common.ts'
@@ -35,6 +36,7 @@ interface PiParseState {
   title: string
   turnCount: number
   model?: string
+  lastEventTs: number
   prevUserTs: number
   steps: RawStep[]
 }
@@ -44,6 +46,7 @@ function createPiState(filePath: string): PiParseState {
     sessionId: path.basename(filePath, '.jsonl'),
     title: '',
     turnCount: 0,
+    lastEventTs: 0,
     prevUserTs: 0,
     steps: []
   }
@@ -77,6 +80,7 @@ function feedPiLine(state: PiParseState, line: string): void {
   if (!msg) return
   const role = String(msg.role || '')
   const at = parseIsoMs(msg.timestamp) || parseIsoMs(entry.timestamp)
+  if (at > state.lastEventTs) state.lastEventTs = at
 
   if (role === 'user' || role === 'synthetic') {
     state.turnCount++
@@ -122,18 +126,20 @@ const piCache = new IncrementalJsonlCache<PiParseState, SessionMetrics | null>({
   createState: createPiState,
   cloneState: clonePiState,
   feedLine: feedPiLine,
-  buildResult: (state, _filePath, mtimeMs) =>
-    buildSessionMetrics({
+  buildResult: (state, _filePath, mtimeMs) => {
+    const updatedAt = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.lastEventTs)
+    return buildSessionMetrics({
       source: 'pi',
       sessionId: state.sessionId,
       title: state.title || `pi ${state.sessionId.slice(0, 8)}`,
       cwd: state.cwd,
       model: state.model,
-      updatedAt: mtimeMs,
-      running: Date.now() - mtimeMs < 8000,
+      updatedAt,
+      running: Date.now() - updatedAt < 8000,
       turnCount: state.turnCount,
       steps: state.steps
-    }),
+    })
+  },
   refreshHit: (session) =>
     cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
 })

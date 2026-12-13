@@ -9,6 +9,7 @@ import {
   normalizeModelName,
   orcaAppDataRoots,
   parseIsoMs,
+  resolveEffectiveUpdatedAt,
   statSafe,
   walkFiles,
   type RawStep
@@ -83,6 +84,7 @@ interface CodexParseState {
   title: string
   turnCount: number
   sawTaskStarted: boolean
+  lastEventTs: number
   lastCallStartTs: number
   firstActivityTs: number
   firstVisibleTextTs: number
@@ -98,6 +100,7 @@ function createCodexState(filePath: string): CodexParseState {
     title: '',
     turnCount: 0,
     sawTaskStarted: false,
+    lastEventTs: 0,
     lastCallStartTs: 0,
     firstActivityTs: 0,
     firstVisibleTextTs: 0,
@@ -127,6 +130,7 @@ function feedCodexLine(state: CodexParseState, line: string): void {
     return
   }
   const ts = parseIsoMs(row.timestamp)
+  if (ts > state.lastEventTs) state.lastEventTs = ts
   const payload = (row.payload || {}) as Record<string, unknown>
 
   if (row.type === 'session_meta') {
@@ -286,19 +290,21 @@ const codexCache = new IncrementalJsonlCache<CodexParseState, SessionMetrics | n
   createState: createCodexState,
   cloneState: cloneCodexState,
   feedLine: feedCodexLine,
-  buildResult: (state, _filePath, mtimeMs) =>
-    buildSessionMetrics({
+  buildResult: (state, _filePath, mtimeMs) => {
+    const updatedAt = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.lastEventTs)
+    return buildSessionMetrics({
       source: 'codex',
       sessionId: state.sessionId,
       title: state.title || `Codex ${state.sessionId.slice(0, 8)}`,
       cwd: state.cwd,
       branch: state.branch,
       model: state.model,
-      updatedAt: mtimeMs,
-      running: Date.now() - mtimeMs < 8000,
+      updatedAt,
+      running: Date.now() - updatedAt < 8000,
       turnCount: state.turnCount,
       steps: state.steps
-    }),
+    })
+  },
   refreshHit: (session) =>
     cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
 })

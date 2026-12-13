@@ -9,6 +9,7 @@ import {
   listRecentFiles,
   normalizeModelName,
   parseIsoMs,
+  resolveEffectiveUpdatedAt,
   statSafe,
   walkFiles,
   type RawStep
@@ -101,14 +102,15 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
     if (ts) prevTs = ts
   }
 
+  const updatedAt = resolveEffectiveUpdatedAt(steps, mtimeMs, prevTs)
   const session = buildSessionMetrics({
     source: 'gemini',
     sessionId,
     title: title || `Gemini ${sessionId.slice(0, 8)}`,
     cwd,
     model,
-    updatedAt: mtimeMs,
-    running: Date.now() - mtimeMs < 8000,
+    updatedAt,
+    running: Date.now() - updatedAt < 8000,
     turnCount,
     steps
   })

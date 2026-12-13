@@ -511,6 +511,26 @@ export interface ExtraSessionTotals {
   reasoning?: number
 }
 
+/**
+ * Derives a session's authoritative `updatedAt` timestamp from recorded step/turn
+ * or event timestamps, preventing background file/DB `mtime` touches on an idle
+ * session from hijacking `updatedAt`, `running`, or `pickActiveSession`.
+ * Falls back to `fallbackMtimeMs` only when no recorded timestamp exists.
+ */
+export function resolveEffectiveUpdatedAt(
+  steps: readonly RawStep[],
+  fallbackMtimeMs: number,
+  lastEventTs = 0
+): number {
+  let maxStepTs = 0
+  for (const s of steps) {
+    if (s.endedAt > maxStepTs) maxStepTs = s.endedAt
+    if (s.startedAt > maxStepTs) maxStepTs = s.startedAt
+  }
+  const recorded = Math.max(maxStepTs, Number.isFinite(lastEventTs) && lastEventTs > 0 ? lastEventTs : 0)
+  return recorded > 0 ? recorded : fallbackMtimeMs
+}
+
 export function buildSessionMetrics(params: {
   source: AgentSource
   sessionId: string

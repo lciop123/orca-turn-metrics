@@ -147,7 +147,7 @@ function formatTooltipCacheFreshness(
 
 export function buildStatusBarTooltip(
   session: SessionMetrics | null,
-  _scope: TokenScope,
+  scope: TokenScope,
   followMode: FollowMode,
   clickOpenMode: ClickOpenMode,
   focusedName?: string,
@@ -156,6 +156,7 @@ export function buildStatusBarTooltip(
 ): string {
   const safeFocused = focusedName ? clampTooltipSegment(focusedName, 80) : undefined
   const freshness = session ? formatTooltipCacheFreshness(cacheHealth, lang) : ''
+  const isNonSessionScope = scope !== 'session'
 
   if (lang === 'en') {
     const actionHint =
@@ -174,22 +175,32 @@ export function buildStatusBarTooltip(
     const head = `${meta.name}${safeModel ? ` · ${safeModel}` : ''}`
     const reas = Math.max(0, session.totals.reasoning || 0)
     const reasPct = calcReasoningPct(session.totals.output, reas)
-    const baseBreakdown = `In ${fmtTokens(session.totals.input)} / Cache ${fmtTokens(session.totals.cached)} / Out ${fmtTokens(session.totals.output)}`
+    const scopePrefixLong = isNonSessionScope ? 'Session total: ' : ''
+    const scopePrefixShort = isNonSessionScope ? 'Session: ' : ''
+    const rawBreakdown = `In ${fmtTokens(session.totals.input)} / Cache ${fmtTokens(session.totals.cached)} / Out ${fmtTokens(session.totals.output)}`
+    const baseBreakdown = `${scopePrefixLong}${rawBreakdown}`
+    const shortBreakdown = `${scopePrefixShort}${rawBreakdown}`
     const breakdownWithReas =
       reas > 0 ? `${baseBreakdown} (Reasoning ${fmtTokens(reas)}, ${reasPct}%)` : baseBreakdown
+    const shortWithReas =
+      reas > 0 ? `${shortBreakdown} (Reasoning ${fmtTokens(reas)}, ${reasPct}%)` : shortBreakdown
     const avg = session.avgTps ? ` · Avg ${fmtTps(session.avgTps)}` : ''
     const candidates = freshness
       ? [
           ...(reas > 0 ? [`${head} | ${breakdownWithReas}${avg} · ${freshness} · ${actionHint}`] : []),
-          ...(reas > 0 ? [`${head} | ${breakdownWithReas} · ${freshness} · ${actionHint}`] : []),
+          ...(reas > 0 && isNonSessionScope ? [`${head} | ${shortWithReas}${avg} · ${freshness} · ${actionHint}`] : []),
+          ...(reas > 0 ? [`${head} | ${shortWithReas} · ${freshness} · ${actionHint}`] : []),
           `${head} | ${baseBreakdown}${avg} · ${freshness} · ${actionHint}`,
-          `${head} | ${baseBreakdown} · ${freshness} · ${actionHint}`,
-          `${meta.name} | ${baseBreakdown} · ${freshness} · ${actionHint}`,
+          ...(isNonSessionScope ? [`${head} | ${shortBreakdown}${avg} · ${freshness} · ${actionHint}`] : []),
+          `${head} | ${shortBreakdown} · ${freshness} · ${actionHint}`,
+          `${meta.name} | ${shortBreakdown} · ${freshness} · ${actionHint}`,
           `${meta.name} · ${freshness} · ${actionHint}`
         ]
       : [
           ...(reas > 0 ? [`${head} | ${breakdownWithReas}${avg} · ${actionHint}`] : []),
-          `${head} | ${baseBreakdown}${avg} · ${actionHint}`
+          ...(reas > 0 && isNonSessionScope ? [`${head} | ${shortWithReas}${avg} · ${actionHint}`] : []),
+          `${head} | ${baseBreakdown}${avg} · ${actionHint}`,
+          ...(isNonSessionScope ? [`${head} | ${shortBreakdown}${avg} · ${actionHint}`] : [])
         ]
     for (const c of candidates) {
       const clean = c.replace(/[\r\n]+/g, ' ').trim()
@@ -214,7 +225,8 @@ export function buildStatusBarTooltip(
   const head = `${meta.name}${safeModel ? ` · ${safeModel}` : ''}`
   const reas = Math.max(0, session.totals.reasoning || 0)
   const reasPct = calcReasoningPct(session.totals.output, reas)
-  const baseBreakdown = `入 ${fmtTokens(session.totals.input)} / 缓 ${fmtTokens(session.totals.cached)} / 出 ${fmtTokens(session.totals.output)}`
+  const scopePrefixZh = isNonSessionScope ? '会话累计：' : ''
+  const baseBreakdown = `${scopePrefixZh}入 ${fmtTokens(session.totals.input)} / 缓 ${fmtTokens(session.totals.cached)} / 出 ${fmtTokens(session.totals.output)}`
   const breakdownWithReas =
     reas > 0 ? `${baseBreakdown}（思考 ${fmtTokens(reas)}，${reasPct}%）` : baseBreakdown
   const avg = session.avgTps ? ` · 均速 ${fmtTps(session.avgTps)}` : ''

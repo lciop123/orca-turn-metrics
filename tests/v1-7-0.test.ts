@@ -7,6 +7,10 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
 import {
+  clearAntigravityCache,
+  parseAntigravityFile
+} from '../src/adapters/antigravity.ts'
+import {
   clearClaudeCache,
   getClaudeCacheStats,
   parseClaudeFile
@@ -54,6 +58,7 @@ import {
   type StatusBarPreset,
   type StatusBarSection
 } from '../src/protocol.ts'
+import { pickActiveSession } from '../src/selection.ts'
 import activate, { deactivate } from '../src/worker.ts'
 
 const req = createRequire(import.meta.url)
@@ -3201,4 +3206,448 @@ test('Item #8 (P2): deactivate() while writes are queued stops follow-up setting
   } finally {
     deactivate()
   }
+})
+
+// ========== Live-Caught P1 (antigravity mtime hijack) + Final 2 P2s + 2 Nits ==========
+
+test('Live-caught P1: Antigravity (and other file adapters) ignore background file/DB mtime touch on finished sessions and do not hijack pickActiveSession', () => {
+  withTempDir((dir) => {
+    clearAntigravityCache()
+    clearCodexCache()
+    const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string) => any }
+
+    const now = Date.now()
+    const agyTurnStart = now - 2 * 3_600_000 - 5000 // 2h ago
+    const agyTurnEnd = now - 2 * 3_600_000 // 2h ago (older!)
+    const codexTurnStart = now - 110 * 60_000 - 5000 // 1h50m ago
+    const codexTurnEnd = now - 110 * 60_000 // 1h50m ago (newer!)
+    const wsPath = 'C:/Users/ASUS/orca/workspaces/测试111/ningyo'
+
+    // Build Antigravity session structure: <root>/brain/<convId>/.system_generated/logs/transcript_full.jsonl
+    // + <root>/conversations/<convId>.db
+    const convId = 'agy-old-11111111-2222-3333-4444-555555555555'
+    const logsDir = path.join(dir, 'brain', convId, '.system_generated', 'logs')
+    const convDir = path.join(dir, 'conversations')
+    fs.mkdirSync(logsDir, { recursive: true })
+    fs.mkdirSync(convDir, { recursive: true })
+
+    const transcriptPath = path.join(logsDir, 'transcript_full.jsonl')
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({
+          step_index: 0,
+          type: 'USER_INPUT',
+          created_at: new Date(agyTurnStart).toISOString(),
+          text: `Command Working Directory: ${wsPath}\n<USER_REQUEST>\nShared title\n</USER_REQUEST>`
+        }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 5500,
+          cache_read_tokens: 19500,
+          output_tokens: 500,
+          created_at: new Date(agyTurnEnd).toISOString()
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+
+    const dbPath = path.join(convDir, `${convId}.db`)
+    const db = new DatabaseSync(dbPath)
+    db.exec(`
+      CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+    `)
+    db.prepare('INSERT INTO trajectory_metadata_blob VALUES (?, ?)').run(
+      'main',
+      Buffer.from(`file:///${wsPath}`, 'utf8')
+    )
+    db.close()
+
+    // Background touch: BOTH transcript and .db mtime bumped to `now` (2h after last turn ended!)
+    fs.utimesSync(transcriptPath, now / 1000, now / 1000)
+    fs.utimesSync(dbPath, now / 1000, now / 1000)
+
+    const agy1 = parseAntigravityFile(transcriptPath, now)!
+    assert.ok(agy1)
+    assert.equal(agy1.updatedAt, agyTurnEnd, 'updatedAt must come from last turn/event timestamp, not background file/DB mtime')
+    assert.equal(agy1.running, false, 'finished 2h-old session must NOT flip running=true on mtime touch')
+
+    // Cache hit must also preserve updatedAt and running=false
+    const agy2 = parseAntigravityFile(transcriptPath, now)!
+    assert.equal(agy2.updatedAt, agyTurnEnd)
+    assert.equal(agy2.running, false)
+
+    // Cache card idle time matches updatedAt age (no "3m ago" vs "Idle 2h" contradiction!)
+    const agyHealth = computeCacheHealth(agy1, { nowMs: now, cacheTtlMinutes: 10, compactRecommendK: 120 })
+    assert.equal(agyHealth.status, 'cold')
+    assert.equal(agyHealth.idleMs, now - agy1.updatedAt)
+
+    // Build newer Codex session in the same workspace (endedAt = now - 1h50m)
+    const codexFile = path.join(dir, 'rollout-cccccccc-1111-2222-3333-444444444444.jsonl')
+    fs.writeFileSync(
+      codexFile,
+      [
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: new Date(codexTurnStart - 1000).toISOString(),
+          payload: { id: 'cccccccc-1111-2222-3333-444444444444', cwd: wsPath }
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: new Date(codexTurnStart).toISOString(),
+          payload: { type: 'task_started' }
+        }),
+        JSON.stringify({
+          type: 'turn_context',
+          timestamp: new Date(codexTurnStart).toISOString(),
+          payload: { model: 'gpt-6.3-astra' }
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: new Date(codexTurnStart + 1000).toISOString(),
+          payload: { type: 'agent_message', message: 'Hello' }
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: new Date(codexTurnEnd).toISOString(),
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: {
+                input_tokens: 148000,
+                cached_input_tokens: 140000,
+                output_tokens: 300,
+                reasoning_output_tokens: 33
+              },
+              total_token_usage: { total_tokens: 148300 }
+            }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    // Even if Codex file mtime is older (codexTurnEnd) while Antigravity file mtime is `now`:
+    fs.utimesSync(codexFile, codexTurnEnd / 1000, codexTurnEnd / 1000)
+    const cdx = parseCodexFile(codexFile, codexTurnEnd)!
+    assert.ok(cdx)
+    assert.equal(cdx.updatedAt, codexTurnEnd)
+    assert.equal(cdx.running, false)
+
+    // Codex must win pickActiveSession over older Antigravity even if Antigravity appears first in array!
+    const picked = pickActiveSession([agy1, cdx], {
+      pinnedKey: null,
+      focusedPath: wsPath,
+      hasFocusedWorkspace: true,
+      workspaceSessionPrefixes: new Set()
+    })
+    assert.equal(picked.session?.key, cdx.key)
+    assert.equal(picked.followMode, 'workspace-recent')
+  })
+})
+
+test('P2 #1: rapid multi-section pill toggles (turns off -> cache off -> intermediate broadcast -> speed off) never re-enable cache', async () => {
+  const repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const i18nCode = fs.readFileSync(path.join(repoDir, 'panel', 'i18n.js'), 'utf8')
+  const appCode = fs.readFileSync(path.join(repoDir, 'panel', 'app.js'), 'utf8')
+
+  const makeNode = (id = '') => {
+    const classes = new Set<string>()
+    const attrs = new Map<string, string>()
+    const listeners = new Map<string, Array<(ev: any) => void>>()
+    const node: any = {
+      id,
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      value: '',
+      checked: false,
+      style: { setProperty: () => undefined },
+      dataset: {},
+      children: [] as any[],
+      className: '',
+      parentNode: null as any,
+      classList: {
+        add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+        remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+        toggle: (c: string, force?: boolean) => {
+          const on = force === undefined ? !classes.has(c) : Boolean(force)
+          if (on) classes.add(c)
+          else classes.delete(c)
+          return on
+        },
+        contains: (c: string) => classes.has(c)
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => attrs.delete(k),
+      addEventListener: (ev: string, fn: (e: any) => void) => {
+        const list = listeners.get(ev) || []
+        list.push(fn)
+        listeners.set(ev, list)
+      },
+      dispatch: async (ev: string, payload: any = {}) => {
+        for (const fn of [...(listeners.get(ev) || [])]) await fn(payload)
+      },
+      querySelectorAll: () => node.children,
+      appendChild: (c: any) => {
+        c.parentNode = node
+        node.children.push(c)
+        return c
+      },
+      insertBefore: (c: any, ref: any) => {
+        c.parentNode = node
+        const idx = ref ? node.children.indexOf(ref) : -1
+        if (idx >= 0) node.children.splice(idx, 0, c)
+        else node.children.push(c)
+        return c
+      },
+      remove: () => {
+        if (!node.parentNode) return
+        const idx = node.parentNode.children.indexOf(node)
+        if (idx >= 0) node.parentNode.children.splice(idx, 1)
+        node.parentNode = null
+      }
+    }
+    return node
+  }
+
+  const elements = new Map<string, any>()
+  const getEl = (id: string) => {
+    let n = elements.get(id)
+    if (!n) {
+      n = makeNode(id)
+      elements.set(id, n)
+    }
+    return n
+  }
+
+  const presetCtrl = getEl('presetCtrl')
+  for (const p of ['minimal', 'standard', 'full', 'custom']) {
+    const b = makeNode(`preset-${p}`)
+    b.dataset.preset = p
+    b.closest = () => b
+    presetCtrl.appendChild(b)
+  }
+
+  const sectionCtrl = getEl('sectionCtrl')
+  const sectionButtons = new Map<string, any>()
+  for (const sec of ALL_STATUS_BAR_SECTIONS) {
+    const b = makeNode(`sec-${sec}`)
+    b.dataset.section = sec
+    b.closest = () => b
+    sectionCtrl.appendChild(b)
+    sectionButtons.set(sec, b)
+  }
+
+  const sess = makeSession()
+  let stateSeq = 1
+  const makeState = (preset: StatusBarPreset, sections: StatusBarSection[]) => ({
+    updatedAt: Date.now(),
+    stateSeq: stateSeq++,
+    focusedWorkspace: null,
+    config: {
+      clickOpenMode: 'sidebar',
+      defaultPanelTab: 'live',
+      popoverAutoClose: true,
+      tokenScope: 'session',
+      statusBarPreset: preset,
+      statusBarSections: [...sections],
+      panelTheme: 'dark',
+      language: 'en',
+      showAgentPrefix: false,
+      enableCacheExpiryWarning: true
+    },
+    resolvedLanguage: 'en',
+    selectedKey: sess.key,
+    pinnedKey: null,
+    followMode: 'workspace-recent',
+    active: sess,
+    cacheHealth: null,
+    sessions: [sess],
+    statusBarText: formatStatusBarText(sess, 'session', false, 'en', null, preset, sections),
+    statusBarTone: 'accent'
+  })
+
+  const submittedSections: StatusBarSection[][] = []
+  const resolvers: Array<() => void> = []
+  const eventHandlers = new Map<string, Array<(p: any) => void>>()
+  const docEl = makeNode('html')
+
+  const sandbox: any = {
+    URLSearchParams,
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    JSON,
+    Intl,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => undefined,
+    performance: { now: () => 0 },
+    matchMedia: () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }),
+    navigator: { language: 'en-US', languages: ['en-US'] },
+    localStorage: { getItem: () => null, setItem: () => undefined },
+    getComputedStyle: () => ({ getPropertyValue: () => '', visibility: 'visible', color: 'rgb(0,0,0)' }),
+    document: {
+      documentElement: docEl,
+      title: '',
+      hidden: false,
+      visibilityState: 'visible',
+      body: makeNode('body'),
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      createElement: () => makeNode(),
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined
+    },
+    orca: {
+      locale: 'en-US',
+      on: () => ({ dispose() {} }),
+      plugin: {
+        on: (ev: string, fn: (p: any) => void) => {
+          const list = eventHandlers.get(ev) || []
+          list.push(fn)
+          eventHandlers.set(ev, list)
+          return { dispose() {} }
+        },
+        request: (name: string, input: any) => {
+          if (name === 'getState') return Promise.resolve(makeState('full', [...ALL_STATUS_BAR_SECTIONS]))
+          if (name === 'setStatusBarSections') {
+            const copy = Array.from(input.sections as StatusBarSection[])
+            submittedSections.push(copy)
+            return new Promise((resolve) => {
+              resolvers.push(() => resolve(makeState('custom', copy)))
+            })
+          }
+          return Promise.resolve(makeState('full', [...ALL_STATUS_BAR_SECTIONS]))
+        }
+      }
+    },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    location: { search: '' },
+    innerWidth: 360,
+    innerHeight: 600
+  }
+  sandbox.window = sandbox
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(i18nCode, sandbox, { filename: 'panel/i18n.js' })
+  vm.runInNewContext(appCode, sandbox, { filename: 'panel/app.js' })
+  try {
+    await new Promise((r) => setTimeout(r, 20))
+
+    // 1. Click 'turns' OFF (RPC #1 stays pending)
+    const p1 = sectionCtrl.dispatch('click', { target: sectionButtons.get('turns') })
+    // 2. Click 'cache' OFF (RPC #2 stays pending)
+    const p2 = sectionCtrl.dispatch('click', { target: sectionButtons.get('cache') })
+
+    // 3. Intermediate broadcast from RPC #1 arrives while RPC #2 is still in flight (cache still ON in broadcast!)
+    const broadcastFromClick1 = makeState('custom', ['tokens', 'cache', 'reasoning', 'ttft', 'speed'])
+    for (const fn of eventHandlers.get('metrics.updated') || []) fn(broadcastFromClick1)
+    // Cache pill MUST stay OFF despite intermediate broadcast
+    assert.equal(sectionButtons.get('cache').classList.contains('on'), false)
+
+    // Resolve RPC #1 while RPC #2 is still pending
+    resolvers[0]()
+    await p1
+    assert.equal(sectionButtons.get('cache').classList.contains('on'), false)
+
+    // 4. Click 'speed' OFF -> must submit ['tokens', 'reasoning', 'ttft'] (cache STILL OFF!)
+    const p3 = sectionCtrl.dispatch('click', { target: sectionButtons.get('speed') })
+
+    assert.equal(submittedSections.length, 3)
+    assert.deepEqual(submittedSections[0], ['tokens', 'cache', 'reasoning', 'ttft', 'speed'])
+    assert.deepEqual(submittedSections[1], ['tokens', 'reasoning', 'ttft', 'speed'])
+    assert.deepEqual(submittedSections[2], ['tokens', 'reasoning', 'ttft'])
+
+    // Settle RPC #2 and RPC #3
+    resolvers[1]()
+    await p2
+    resolvers[2]()
+    await p3
+
+    assert.equal(sectionButtons.get('tokens').classList.contains('on'), true)
+    assert.equal(sectionButtons.get('cache').classList.contains('on'), false)
+    assert.equal(sectionButtons.get('reasoning').classList.contains('on'), true)
+    assert.equal(sectionButtons.get('turns').classList.contains('on'), false)
+    assert.equal(sectionButtons.get('ttft').classList.contains('on'), true)
+    assert.equal(sectionButtons.get('speed').classList.contains('on'), false)
+  } finally {
+    sandbox.TurnMetricsUI.disposePanel()
+  }
+})
+
+test('P2 #2: status bar tooltip explicitly labels session cumulative totals when tokenScope is turn or context', () => {
+  const s = makeSession({
+    source: 'codex',
+    totals: {
+      input: 1000,
+      cached: 9000,
+      output: 500,
+      reasoning: 250, // 50% session cumulative
+      totalTokens: 10500,
+      cachePct: 90
+    },
+    latestTurn: {
+      index: 4,
+      startedAt: 1_700_000_000_000,
+      endedAt: 1_700_000_004_000,
+      durationMs: 4000,
+      ttftMs: 1200,
+      tps: 126.8,
+      input: 300,
+      cached: 2700,
+      cacheWrite: 0,
+      output: 200,
+      reasoning: 150, // 75% in turn scope
+      totalTokens: 3200
+    }
+  })
+
+  for (const scope of ['turn', 'context'] as const) {
+    const enTip = buildStatusBarTooltip(s, scope, 'workspace-recent', 'sidebar', 'repo', 'en')
+    const zhTip = buildStatusBarTooltip(s, scope, 'workspace-recent', 'sidebar', 'repo', 'zh')
+    assert.match(enTip, /Session( total)?: In 1\.0k \/ Cache 9\.0k \/ Out 500 \(Reasoning 250, 50%\)/)
+    assert.doesNotMatch(enTip, CJK_RE)
+    assert.ok(enTip.length <= STATUS_BAR_TOOLTIP_MAX_LEN)
+    assert.match(zhTip, /会话累计：入 1\.0k \/ 缓 9\.0k \/ 出 500（思考 250，50%）/)
+    assert.ok(zhTip.length <= STATUS_BAR_TOOLTIP_MAX_LEN)
+  }
+
+  // Session scope keeps concise breakdown without redundant prefix
+  const enSessTip = buildStatusBarTooltip(s, 'session', 'workspace-recent', 'sidebar', 'repo', 'en')
+  assert.doesNotMatch(enSessTip, /Session total:/)
+  assert.match(enSessTip, /In 1\.0k \/ Cache 9\.0k \/ Out 500 \(Reasoning 250, 50%\)/)
+})
+
+test('Nit #1 & #2: orca-plugin.json names all 4 presets consistently and panel unreported reasoning tooltip uses honest non-definitive wording', () => {
+  const repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const manifest = JSON.parse(fs.readFileSync(path.join(repoDir, 'orca-plugin.json'), 'utf8'))
+  assert.match(manifest.description, /Minimal\/Standard\/Full\/Custom/)
+  assert.match(manifest.description, /极简\/日常\/完整\/自定义/)
+  assert.doesNotMatch(manifest.description, /极简\/标准\/完整/)
+
+  const i18nCode = fs.readFileSync(path.join(repoDir, 'panel', 'i18n.js'), 'utf8')
+  const sandbox: any = { window: {} }
+  sandbox.globalThis = sandbox
+  vm.runInNewContext(i18nCode, sandbox, { filename: 'panel/i18n.js' })
+  const { DICT } = sandbox.TurnMetricsI18n
+  assert.match(DICT.zh.reasoningNotLoggedTitle, /未记录到独立的非零思考 Token/)
+  assert.match(DICT.zh.reasoningNotLoggedTitle, /可能本次思考为 0/)
+  assert.match(DICT.en.reasoningNotLoggedTitle, /No separate non-zero reasoning tokens logged/)
+  assert.match(DICT.en.reasoningNotLoggedTitle, /may be 0 or not reported separately/)
+  assert.doesNotMatch(DICT.en.reasoningNotLoggedTitle, CJK_RE)
 })
