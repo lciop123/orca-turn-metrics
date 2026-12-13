@@ -567,6 +567,9 @@ let heatmapMonthSpans = []
 let heatmapDidDrag = false
 let historyReqSeq = 0
 let langReqSeq = 0
+let scopeReqSeq = 0
+let presetReqSeq = 0
+let prefixReqSeq = 0
 let pendingLangPref = null
 let launchNoBrowserActive = false
 let colorCanvasCtx = null
@@ -813,6 +816,10 @@ function applyStaticTranslations() {
   if (mTtft) setTitleIfChanged(mTtft, d.ttftTooltip)
   const mTps = el('mTps')
   if (mTps) setTitleIfChanged(mTps, d.tpsTooltip)
+  const sAvgEl = el('sAvg')
+  if (sAvgEl) {
+    setTitleIfChanged(sAvgEl, lastState?.active ? `${d.ttftTooltip}\n${d.tpsTooltip}` : '')
+  }
 
   const presetCtrl = el('presetCtrl')
   if (presetCtrl) {
@@ -2392,7 +2399,7 @@ function renderSessions(sessions, selectedKey, d) {
         fmtTokens(item.totals.totalTokens),
         item.totals.cachePct,
         item.turnCount,
-        fmtTps(item.latestTurn?.tps ?? item.avgTps, Boolean(item.latestTurn?.live)),
+        fmtTps(item.latestTurn ? item.latestTurn.tps : item.avgTps, Boolean(item.latestTurn?.live)),
         activeLang
       )
       setTextIfChanged(r.metaEl, metaLine)
@@ -2547,7 +2554,7 @@ function render(state, opts = {}) {
     { duration: heroDuration, immediate }
   )
 
-  const ttftVal = s?.latestTurn?.ttftMs ?? s?.avgTtftMs ?? null
+  const ttftVal = s ? (s.latestTurn ? s.latestTurn.ttftMs : s.avgTtftMs) ?? null : null
   tweener.setNumber('mTtft', el('mTtft'), ttftVal, (v) => fmtTtft(v), {
     duration: heroDuration,
     immediate,
@@ -2555,7 +2562,7 @@ function render(state, opts = {}) {
     fallback: 'TTFT --'
   })
 
-  const tpsVal = s?.latestTurn?.tps ?? s?.avgTps ?? null
+  const tpsVal = s ? (s.latestTurn ? s.latestTurn.tps : s.avgTps) ?? null : null
   const tpsLive = Boolean(s?.latestTurn?.live)
   tweener.setNumber(
     'mTps',
@@ -2614,6 +2621,7 @@ function render(state, opts = {}) {
       } else {
         setStylePropIfChanged(sReasoningEl, 'display', 'none')
         setTextIfChanged(sReasoningEl, '')
+        setTitleIfChanged(sReasoningEl, '')
       }
     }
 
@@ -2654,8 +2662,10 @@ function render(state, opts = {}) {
     if (sReasoningEmpty) {
       setStylePropIfChanged(sReasoningEmpty, 'display', 'none')
       setTextIfChanged(sReasoningEmpty, '')
+      setTitleIfChanged(sReasoningEmpty, '')
     }
     setTextIfChanged(el('sAvg'), '--')
+    setTitleIfChanged(el('sAvg'), '')
     setTextIfChanged(el('turnSummary'), '')
     renderTurns(null, d)
   }
@@ -3014,7 +3024,19 @@ async function init() {
   el('scopeCtrl').addEventListener('click', async (ev) => {
     const btn = ev.target.closest('button[data-scope]')
     if (!btn || !bridge.canRequest()) return
-    render(await bridge.request('setScope', { scope: btn.dataset.scope }))
+    const nextScope = btn.dataset.scope
+    const seq = ++scopeReqSeq
+    for (const b of el('scopeCtrl').querySelectorAll('button')) {
+      b.classList.toggle('on', b.dataset.scope === nextScope)
+    }
+    try {
+      const updated = await bridge.request('setScope', { scope: nextScope })
+      if (seq === scopeReqSeq && updated) render(updated, { immediate: true })
+    } catch {
+      if (seq === scopeReqSeq && lastState) {
+        render(lastState, { immediate: true, preserveClockOffset: true })
+      }
+    }
   })
 
   const presetCtrlEl = el('presetCtrl')
@@ -3022,13 +3044,34 @@ async function init() {
     presetCtrlEl.addEventListener('click', async (ev) => {
       const btn = ev.target.closest('button[data-preset]')
       if (!btn || !bridge.canRequest()) return
-      render(await bridge.request('setStatusBarPreset', { preset: btn.dataset.preset }))
+      const nextPreset = btn.dataset.preset
+      const seq = ++presetReqSeq
+      for (const b of presetCtrlEl.querySelectorAll('button')) {
+        b.classList.toggle('on', b.dataset.preset === nextPreset)
+      }
+      try {
+        const updated = await bridge.request('setStatusBarPreset', { preset: nextPreset })
+        if (seq === presetReqSeq && updated) render(updated, { immediate: true })
+      } catch {
+        if (seq === presetReqSeq && lastState) {
+          render(lastState, { immediate: true, preserveClockOffset: true })
+        }
+      }
     })
   }
 
   el('prefixChk').addEventListener('change', async (ev) => {
     if (!bridge.canRequest()) return
-    render(await bridge.request('togglePrefix', { show: ev.target.checked }))
+    const nextShow = Boolean(ev.target.checked)
+    const seq = ++prefixReqSeq
+    try {
+      const updated = await bridge.request('togglePrefix', { show: nextShow })
+      if (seq === prefixReqSeq && updated) render(updated, { immediate: true })
+    } catch {
+      if (seq === prefixReqSeq && lastState) {
+        render(lastState, { immediate: true, preserveClockOffset: true })
+      }
+    }
   })
 
   const cacheAlertBtn = el('cacheAlertToggleBtn')

@@ -3,6 +3,7 @@ import type { SessionMetrics } from '../protocol.ts'
 import {
   IncrementalJsonlCache,
   buildSessionMetrics,
+  cloneSessionMetrics,
   defaultHomeDir,
   listRecentFiles,
   normalizeModelName,
@@ -60,7 +61,9 @@ function feedPiLine(state: PiParseState, line: string): void {
   if (!trimmed) return
   let entry: Record<string, unknown>
   try {
-    entry = JSON.parse(trimmed) as Record<string, unknown>
+    const parsed: unknown = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    entry = parsed as Record<string, unknown>
   } catch {
     return
   }
@@ -132,7 +135,7 @@ const piCache = new IncrementalJsonlCache<PiParseState, SessionMetrics | null>({
       steps: state.steps
     }),
   refreshHit: (session) =>
-    session ? { ...session, running: Date.now() - session.updatedAt < 8000 } : null
+    cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
 })
 
 export function parsePiFile(filePath: string, mtimeMs: number): SessionMetrics | null {

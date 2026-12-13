@@ -364,9 +364,10 @@ export function formatStatusBarText(
   const latest = session.latestTurn
   const tok = fmtTokens(tokens)
   const turns = session.turnCount
-  const ttftStr = fmtTtft(latest?.ttftMs ?? session.avgTtftMs)
+  const ttftRaw = latest ? latest.ttftMs : session.avgTtftMs
+  const ttftStr = fmtTtft(ttftRaw)
   const ttftShort = ttftStr.replace(/^TTFT /, 'T ')
-  const tpsRaw = latest?.tps ?? session.avgTps
+  const tpsRaw = latest ? latest.tps : session.avgTps
   const hasTps = tpsRaw != null && Number.isFinite(tpsRaw) && tpsRaw > 0
   const tpsStr = fmtTps(tpsRaw, Boolean(latest?.live))
   const tpsShort = tpsStr.replace(/ tok\/s$/, ' t/s')

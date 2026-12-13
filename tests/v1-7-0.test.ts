@@ -17,18 +17,21 @@ import {
   parseCodexFile
 } from '../src/adapters/codex.ts'
 import {
+  IncrementalJsonlCache,
   LruCache,
   MAX_PLAUSIBLE_TPS,
   MIN_TPS_GEN_MS,
   MIN_TPS_OUTPUT_TOKENS,
   buildSessionMetrics,
-  computeReliableTps
+  computeReliableTps,
+  effectiveGenMs
 } from '../src/adapters/common.ts'
 import { parseGeminiFile } from '../src/adapters/gemini.ts'
 import {
   clearHermesFileCaches,
   getHermesJsonlCacheStats,
-  parseHermesFile
+  parseHermesFile,
+  scanHermesDb
 } from '../src/adapters/hermes.ts'
 import { scanOpenCodeSessions } from '../src/adapters/opencode.ts'
 import { clearPiCache, getPiCacheStats, parsePiFile } from '../src/adapters/pi.ts'
@@ -625,7 +628,7 @@ test('incremental JSONL reading matches fresh full parse across appends, partial
       JSON.stringify({
         type: 'response_item',
         timestamp: '2026-12-13T12:00:01.700Z',
-        payload: { type: 'message', role: 'assistant' }
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Replaced reply' }] }
       }),
       JSON.stringify({
         type: 'event_msg',
@@ -1277,4 +1280,646 @@ test('Live Session UI displays reasoning tokens & ratio when present, hides when
   assert.equal(getEl('sReasoning').style.display, 'none')
   assert.equal(getEl('turnList').children[0]._refs.reasBadge.style.display, 'none')
   ui.disposePanel()
+})
+
+// ========== Review Regression Tests (P1 #1-#4, P2 #5-#10, Nit #11) ==========
+
+test('P1 #1 regression: incremental JSONL detects mid-file rewrite past byte 256 and same-size overwrite via tail anchor + nanosecond stat', () => {
+  withTempDir((dir) => {
+    clearCodexCache()
+    const file = path.join(dir, 'rollout-77777777-7777-7777-7777-777777777777.jsonl')
+    const fixedMtime = 1_700_000_000_000
+
+    // Header line > 300 bytes so bytes [0..256) remain identical across edits
+    const header = JSON.stringify({
+      type: 'session_meta',
+      timestamp: '2026-12-13T10:00:00.000Z',
+      payload: {
+        id: '77777777-7777-7777-7777-777777777777',
+        cwd: 'E:/repo/' + 'x'.repeat(280),
+        git: { branch: 'main' }
+      }
+    })
+    assert.ok(Buffer.byteLength(header, 'utf8') > 300)
+
+    const mkTurn = (outTok: number, totalTok: number, tsEnd: string) =>
+      [
+        JSON.stringify({ type: 'event_msg', timestamp: '2026-12-13T10:00:01.000Z', payload: { type: 'task_started' } }),
+        JSON.stringify({ type: 'turn_context', timestamp: '2026-12-13T10:00:01.000Z', payload: { model: 'gpt-5-codex' } }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: tsEnd,
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: outTok },
+              total_token_usage: { total_tokens: totalTok }
+            }
+          }
+        })
+      ].join('\n')
+
+    const initial = `${header}\n${mkTurn(100, 1100, '2026-12-13T10:00:03.000Z')}\n`
+    fs.writeFileSync(file, initial, 'utf8')
+    const r0 = parseCodexFile(file, fixedMtime)!
+    assert.equal(r0.totals.output, 100)
+    assert.equal(getCodexCacheStats(file)?.lastReadMode, 'full')
+
+    // Case A: First >300 bytes UNCHANGED, bytes after 256 rewritten in-place (100 -> 250) AND extra line appended
+    const extraLine = JSON.stringify({
+      type: 'event_msg',
+      timestamp: '2026-12-13T10:00:06.000Z',
+      payload: {
+        type: 'token_count',
+        info: {
+          last_token_usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: 300 },
+          total_token_usage: { total_tokens: 2550 }
+        }
+      }
+    })
+    const rewrittenAndAppended = `${header}\n${mkTurn(250, 1250, '2026-12-13T10:00:03.000Z')}\n${extraLine}\n`
+    fs.writeFileSync(file, rewrittenAndAppended, 'utf8')
+    const rRewritten = parseCodexFile(file, fixedMtime)!
+    // Tail anchor mismatch MUST trigger full re-read -> 250 + 300 = 550 (NOT stale 100 + 300 = 400!)
+    assert.equal(getCodexCacheStats(file)?.lastReadMode, 'full')
+    assert.equal(rRewritten.totals.output, 550)
+
+    // Case B: Same-size in-place rewrite (250 -> 450, 1250 -> 1450, exact same byte length) with different mtime
+    const sameSizeContent = `${header}\n${mkTurn(450, 1450, '2026-12-13T10:00:03.000Z')}\n${extraLine}\n`
+    assert.equal(Buffer.byteLength(sameSizeContent, 'utf8'), Buffer.byteLength(rewrittenAndAppended, 'utf8'))
+    fs.writeFileSync(file, sameSizeContent, 'utf8')
+    const bump = new Date(Date.now() + 2000)
+    fs.utimesSync(file, bump, bump)
+    const rSameSize = parseCodexFile(file, fixedMtime)!
+    assert.equal(getCodexCacheStats(file)?.lastReadMode, 'full')
+    assert.equal(rSameSize.totals.output, 750)
+  })
+})
+
+test('P1 #2 regression: sub-300ms positive generation window is preserved for outlier/short-window guard (no durMs fallback bypass)', () => {
+  // effectiveGenMs preserves real positive window < 300ms instead of falling back to durMs
+  assert.equal(effectiveGenMs(900, 1000), 100)
+  assert.equal(effectiveGenMs(800, 1000), 200)
+  // Invalid / missing ttftMs still falls back to durMs
+  assert.equal(effectiveGenMs(null, 1000), 1000)
+  assert.equal(effectiveGenMs(1000, 1000), 1000)
+
+  // Exact review case: 900ms first activity, 1000ms token_count, 500 output tokens -> tps MUST be null (not 500!)
+  withTempDir((dir) => {
+    const file = path.join(dir, 'rollout-88888888-8888-8888-8888-888888888888.jsonl')
+    fs.writeFileSync(
+      file,
+      [
+        JSON.stringify({ type: 'event_msg', timestamp: '2026-12-13T10:00:00.000Z', payload: { type: 'task_started' } }),
+        JSON.stringify({ type: 'turn_context', timestamp: '2026-12-13T10:00:00.000Z', payload: { model: 'gpt-5-codex' } }),
+        JSON.stringify({ type: 'response_item', timestamp: '2026-12-13T10:00:00.900Z', payload: { type: 'reasoning' } }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: '2026-12-13T10:00:01.000Z',
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 500 },
+              total_token_usage: { total_tokens: 2500 }
+            }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    const s = parseCodexFile(file, Date.now())!
+    assert.equal(s.latestTurn?.tps, null)
+    assert.equal(s.avgTps, null)
+  })
+})
+
+test('P1 #3 regression: latestTurn null tps/ttft does NOT silently fall back to stale session avgTps/avgTtftMs', () => {
+  const s = makeSession({
+    avgTps: 145.2,
+    avgTtftMs: 1100,
+    latestTurn: {
+      turnIndex: 5,
+      startedAt: 1000,
+      endedAt: 1120,
+      input: 500,
+      cached: 5000,
+      cacheWrite: 0,
+      output: 12,
+      reasoning: 0,
+      ttftMs: null,
+      genMs: 120,
+      durMs: 120,
+      tps: null,
+      live: false
+    }
+  })
+
+  // standard and full MUST show TTFT -- and -- tok/s, NOT stale 1.1s / 145.2 tok/s
+  const stdEn = formatStatusBarText(s, 'session', false, 'en', null, 'standard')
+  assert.equal(stdEn, '12.3k • 92% │ TTFT -- │ -- tok/s')
+  const fullZh = formatStatusBarText(s, 'session', false, 'zh', null, 'full')
+  assert.match(fullZh, /TTFT -- │ -- tok\/s/)
+
+  // minimal falls back to compact token summary when latestTurn.tps is null
+  const minEn = formatStatusBarText(s, 'session', false, 'en', null, 'minimal')
+  assert.equal(minEn, '12.3k tokens')
+
+  // Only when latestTurn is null entirely does it use session avgTps / avgTtftMs
+  const noLatest = makeSession({ latestTurn: null, avgTps: 145.2, avgTtftMs: 1100 })
+  assert.equal(formatStatusBarText(noLatest, 'session', false, 'en', null, 'minimal'), '145.2 tok/s')
+  assert.equal(formatStatusBarText(noLatest, 'session', false, 'en', null, 'standard'), '12.3k • 92% │ TTFT 1.1s │ 145.2 tok/s')
+})
+
+test('P1 #4 regression: Codex/Claude reasoning tokens are excluded from coldResendTokens & endContextTokens (119k input + 2k reasoning does not trigger 120k /compact)', () => {
+  withTempDir((dir) => {
+    const t0 = 1_700_000_000_000
+    const codexFile = path.join(dir, 'rollout-66666666-6666-6666-6666-666666666666.jsonl')
+    fs.writeFileSync(
+      codexFile,
+      [
+        JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 - 5000).toISOString(), payload: { type: 'task_started' } }),
+        JSON.stringify({ type: 'turn_context', timestamp: new Date(t0 - 5000).toISOString(), payload: { model: 'gpt-5-codex' } }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: new Date(t0).toISOString(),
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: {
+                input_tokens: 119_000,
+                cached_input_tokens: 100_000,
+                output_tokens: 2_000,
+                reasoning_output_tokens: 2_000
+              },
+              total_token_usage: { total_tokens: 121_000 }
+            }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    const codex = parseCodexFile(codexFile, t0)!
+    // Billing / total output keeps reasoning (2k), totalTokens = 121k
+    assert.equal(codex.totals.output, 2_000)
+    assert.equal(codex.totals.reasoning, 2_000)
+    assert.equal(codex.totals.totalTokens, 121_000)
+    // Next-turn context carry-over excludes reasoning -> 119k (NOT 121k!)
+    assert.equal(codex.latestTurn?.endContextTokens, 119_000)
+    const health = computeCacheHealth(codex, {
+      nowMs: t0 + 10 * 60_000,
+      cacheTtlMinutes: 5,
+      compactRecommendK: 120
+    })
+    assert.equal(health.status, 'cold')
+    assert.equal(health.coldResendTokens, 119_000)
+    assert.equal(health.suggestCompact, false)
+
+    // Claude with 119k prompt + 2k thinking + 500 visible text (output_tokens=2500, thinking_tokens=2000) -> 119.5k carry-over
+    const claudeFile = path.join(dir, 'claude-cold.jsonl')
+    fs.writeFileSync(
+      claudeFile,
+      [
+        JSON.stringify({ type: 'user', timestamp: new Date(t0 - 5000).toISOString(), sessionId: 'c-cold', message: { role: 'user', content: 'Analyze' } }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: new Date(t0).toISOString(),
+          message: {
+            id: 'm-cold',
+            model: 'claude-sonnet-4-5',
+            usage: {
+              input_tokens: 19_000,
+              cache_read_input_tokens: 100_000,
+              output_tokens: 2_500,
+              output_tokens_details: { thinking_tokens: 2_000 }
+            }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    const claude = parseClaudeFile(claudeFile, t0)!
+    assert.equal(claude.latestTurn?.endContextTokens, 119_500)
+    const claudeHealth = computeCacheHealth(claude, {
+      nowMs: t0 + 10 * 60_000,
+      cacheTtlMinutes: 5,
+      compactRecommendK: 120
+    })
+    assert.equal(claudeHealth.coldResendTokens, 119_500)
+    assert.equal(claudeHealth.suggestCompact, false)
+  })
+})
+
+test('P2 #5 & #6 regression: non-object JSONL lines never throw, transactional cache does not poison state on error, and cached SessionMetrics are deep-cloned', () => {
+  withTempDir((dir) => {
+    clearPiCache()
+    clearCodexCache()
+    const piFile = path.join(dir, 'pi-null.jsonl')
+    const now = Date.now()
+    const first = [
+      JSON.stringify({ type: 'message', timestamp: '2026-12-13T10:00:00.000Z', message: { role: 'user', content: 'Hello' } }),
+      JSON.stringify({ type: 'message', timestamp: '2026-12-13T10:00:02.000Z', message: { role: 'assistant', durationMs: 2000, usage: { input: 500, cacheRead: 1000, output: 100, reasoning: 50 } } })
+    ].join('\n') + '\n'
+    fs.writeFileSync(piFile, first, 'utf8')
+    const p1 = parsePiFile(piFile, now)!
+    assert.equal(p1.totals.output, 150)
+
+    // P2 #6: Mutating returned SessionMetrics must NOT poison the cache!
+    p1.totals.output = 999_999
+    p1.turns[0].output = 999_999
+    const p1Again = parsePiFile(piFile, now)!
+    assert.equal(p1Again.totals.output, 150)
+    assert.equal(p1Again.turns[0].output, 150)
+
+    // P2 #5: Appending valid line + JSON `null`, primitive `42`, array `[]` must NOT crash or double-count
+    const appendBad = [
+      JSON.stringify({ type: 'message', timestamp: '2026-12-13T10:01:00.000Z', message: { role: 'assistant', durationMs: 2000, usage: { input: 100, cacheRead: 400, output: 50, reasoning: 0 } } }),
+      'null',
+      '42',
+      '"hello"',
+      '[1,2,3]'
+    ].join('\n') + '\n'
+    fs.appendFileSync(piFile, appendBad, 'utf8')
+    const p2 = parsePiFile(piFile, now)!
+    assert.equal(p2.totals.output, 200)
+    assert.equal(p2.totals.input, 600)
+
+    // Transactional IncrementalJsonlCache: throwing mid-parse must not leave mutated state in cache
+    let shouldThrow = false
+    const txCache = new IncrementalJsonlCache<{ count: number }, { count: number }>({
+      createState: () => ({ count: 0 }),
+      cloneState: (s) => ({ ...s }),
+      feedLine: (s, line) => {
+        if (line.trim() === 'BOOM' && shouldThrow) throw new Error('boom')
+        s.count += 1
+      },
+      buildResult: (s) => ({ count: s.count })
+    })
+    const txFile = path.join(dir, 'tx.jsonl')
+    fs.writeFileSync(txFile, 'line1\n', 'utf8')
+    assert.deepEqual(txCache.parse(txFile, now), { count: 1 })
+    shouldThrow = true
+    fs.appendFileSync(txFile, 'line2\nBOOM\n', 'utf8')
+    // Falls back to previous unmutated result (count 1) and evicts entry so next clean parse re-reads accurately
+    assert.deepEqual(txCache.parse(txFile, now), { count: 1 })
+    shouldThrow = false
+    assert.deepEqual(txCache.parse(txFile, now), { count: 3 })
+  })
+})
+
+test('P2 #7 regression: Codex ignores empty output_text, empty agent_message, and tool-call rows for firstVisibleTextTs', () => {
+  withTempDir((dir) => {
+    const file = path.join(dir, 'rollout-99999999-aaaa-bbbb-cccc-111111111111.jsonl')
+    fs.writeFileSync(
+      file,
+      [
+        JSON.stringify({ type: 'event_msg', timestamp: '2026-12-13T10:00:00.000Z', payload: { type: 'task_started' } }),
+        JSON.stringify({ type: 'turn_context', timestamp: '2026-12-13T10:00:00.000Z', payload: { model: 'gpt-5-codex' } }),
+        // Empty output_text at +1s -> MUST NOT set ttftMs
+        JSON.stringify({ type: 'response_item', timestamp: '2026-12-13T10:00:01.000Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: '   ' }] } }),
+        // Empty agent_message at +1.5s -> MUST NOT set ttftMs
+        JSON.stringify({ type: 'event_msg', timestamp: '2026-12-13T10:00:01.500Z', payload: { type: 'agent_message', message: '  ' } }),
+        // Assistant tool_use row with no visible text at +2s -> MUST NOT set ttftMs
+        JSON.stringify({ type: 'response_item', timestamp: '2026-12-13T10:00:02.000Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'tool_use', name: 'shell' }] } }),
+        // First real non-empty visible text at +4s -> sets ttftMs = 4000
+        JSON.stringify({ type: 'response_item', timestamp: '2026-12-13T10:00:04.000Z', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Real reply!' }] } }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: '2026-12-13T10:00:06.000Z',
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: { input_tokens: 4000, cached_input_tokens: 3000, output_tokens: 400 },
+              total_token_usage: { total_tokens: 4400 }
+            }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    const s = parseCodexFile(file, Date.now())!
+    assert.equal(s.latestTurn?.ttftMs, 4000)
+  })
+})
+
+test('P2 #8 regression: Hermes DB surfaces session-level reasoning tokens without fabricating per-turn reasoning attribution', () => {
+  withTempDir((dir) => {
+    const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string) => any }
+    const dbPath = path.join(dir, 'state.db')
+    const db = new DatabaseSync(dbPath)
+    const nowSec = Math.floor(Date.now() / 1000)
+    db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        title TEXT,
+        model TEXT,
+        started_at REAL,
+        ended_at REAL,
+        message_count INTEGER DEFAULT 0,
+        input_tokens INTEGER DEFAULT 0,
+        output_tokens INTEGER DEFAULT 0,
+        cache_read_tokens INTEGER DEFAULT 0,
+        reasoning_tokens INTEGER DEFAULT 0
+      );
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id TEXT NOT NULL,
+        role TEXT NOT NULL,
+        content TEXT,
+        timestamp REAL,
+        usage TEXT
+      );
+    `)
+    // Session totals have output=300, reasoning=100; messages sum to output=300, reasoning=0
+    db.prepare(
+      `INSERT INTO sessions (id, title, model, started_at, ended_at, message_count, input_tokens, output_tokens, cache_read_tokens, reasoning_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run('h-rem-reas', 'Session level reasoning', 'gpt-5', nowSec - 30, nowSec - 5, 4, 1000, 300, 2000, 100)
+    db.prepare(`INSERT INTO messages (session_id, role, content, timestamp, usage) VALUES (?, 'user', 'Q1', ?, NULL)`).run('h-rem-reas', nowSec - 25)
+    db.prepare(`INSERT INTO messages (session_id, role, content, timestamp, usage) VALUES (?, 'assistant', 'A1', ?, ?)`).run(
+      'h-rem-reas',
+      nowSec - 20,
+      JSON.stringify({ input_tokens: 500, cache_read_tokens: 1000, output_tokens: 150 })
+    )
+    db.prepare(`INSERT INTO messages (session_id, role, content, timestamp, usage) VALUES (?, 'user', 'Q2', ?, NULL)`).run('h-rem-reas', nowSec - 15)
+    db.prepare(`INSERT INTO messages (session_id, role, content, timestamp, usage) VALUES (?, 'assistant', 'A2', ?, ?)`).run(
+      'h-rem-reas',
+      nowSec - 10,
+      JSON.stringify({ input_tokens: 500, cache_read_tokens: 1000, output_tokens: 150 })
+    )
+    db.close()
+
+    const list = scanHermesDb(dbPath, 10)
+    assert.equal(list.length, 1)
+    const s = list[0]
+    assert.equal(s.totals.output, 300)
+    assert.equal(s.totals.reasoning, 100)
+    assert.equal(calcReasoningPct(s.totals.output, s.totals.reasoning), 33)
+    // Per-turn reasoning must remain 0 (not fabricated onto turn #2!)
+    for (const t of s.turns) {
+      assert.equal(t.reasoning, 0)
+    }
+  })
+})
+
+test('P2 #9 & Nit #11 regression: worker reverts on settings.set error, panel guards rapid out-of-order clicks, and sAvg title clears on empty session', async () => {
+  const settingsStore: Record<string, unknown> = {
+    language: 'en',
+    statusBarPreset: 'full',
+    enableAntigravity: false,
+    enableClaude: false,
+    enableCodex: false,
+    enableOpenCode: false,
+    enableGemini: false,
+    enablePi: false,
+    enableHermes: false
+  }
+  let failSettingsWrite = false
+  const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const statusUpdates: Array<{ text?: string }> = []
+
+  const mockOrca: any = {
+    api: { major: 1, minor: 10 },
+    settings: {
+      get: async () => ({ ...settingsStore }),
+      set: async (k: string, v: unknown) => {
+        if (failSettingsWrite) throw new Error('disk_readonly')
+        settingsStore[k] = v
+      },
+      onDidChange: () => ({ dispose() {} })
+    },
+    panels: {
+      handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+        rpcHandlers.set(name, fn)
+        return { dispose() {} }
+      },
+      post: () => undefined
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    host: {
+      has: (m: string) => m === 'statusBar.update',
+      call: async (m: string, params: any) => {
+        if (m === 'statusBar.update') statusUpdates.push({ text: params.text })
+        return { ok: true }
+      }
+    },
+    log: () => undefined
+  }
+
+  activate(mockOrca)
+  try {
+    const getState = rpcHandlers.get('getState')!
+    const setPreset = rpcHandlers.get('setStatusBarPreset')!
+    await getState(undefined)
+
+    // Settings write failure MUST reject AND revert in-memory config + status bar to 'full'
+    failSettingsWrite = true
+    await assert.rejects(() => setPreset({ preset: 'minimal' }), /disk_readonly/)
+    const afterFail = (await getState(undefined)) as MetricsStatePayload
+    assert.equal(afterFail.config.statusBarPreset, 'full')
+    assert.equal(statusUpdates[statusUpdates.length - 1]?.text, '0 tokens • 0% cache │ 0 turns │ TTFT -- │ -- tok/s')
+  } finally {
+    deactivate()
+  }
+
+  // Panel rapid out-of-order preset clicks + write error revert + sAvg.title clearing (Nit #11)
+  const repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const i18nCode = fs.readFileSync(path.join(repoDir, 'panel', 'i18n.js'), 'utf8')
+  const appCode = fs.readFileSync(path.join(repoDir, 'panel', 'app.js'), 'utf8')
+
+  const makeNode = (id = '') => {
+    const classes = new Set<string>()
+    const attrs = new Map<string, string>()
+    const listeners = new Map<string, Array<(ev: any) => void>>()
+    const node: any = {
+      id,
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      checked: false,
+      style: { setProperty: () => undefined },
+      dataset: {},
+      children: [] as any[],
+      className: '',
+      parentNode: null as any,
+      classList: {
+        add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+        remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+        toggle: (c: string, force?: boolean) => {
+          const on = force === undefined ? !classes.has(c) : Boolean(force)
+          if (on) classes.add(c)
+          else classes.delete(c)
+          return on
+        },
+        contains: (c: string) => classes.has(c)
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => attrs.delete(k),
+      addEventListener: (ev: string, fn: (e: any) => void) => {
+        const list = listeners.get(ev) || []
+        list.push(fn)
+        listeners.set(ev, list)
+      },
+      dispatch: (ev: string, payload: any = {}) =>
+        Promise.all([...(listeners.get(ev) || [])].map((fn) => fn(payload))),
+      querySelectorAll: () => node.children,
+      appendChild: (c: any) => {
+        c.parentNode = node
+        node.children.push(c)
+        return c
+      },
+      insertBefore: (c: any, ref: any) => {
+        c.parentNode = node
+        const idx = ref ? node.children.indexOf(ref) : -1
+        if (idx >= 0) node.children.splice(idx, 0, c)
+        else node.children.push(c)
+        return c
+      },
+      remove: () => undefined
+    }
+    return node
+  }
+
+  const elements = new Map<string, any>()
+  const getEl = (id: string) => {
+    let n = elements.get(id)
+    if (!n) {
+      n = makeNode(id)
+      elements.set(id, n)
+    }
+    return n
+  }
+  const presetCtrl = getEl('presetCtrl')
+  for (const p of ['minimal', 'standard', 'full']) {
+    const b = makeNode(`preset-${p}`)
+    b.dataset.preset = p
+    b.closest = () => b
+    presetCtrl.appendChild(b)
+  }
+
+  const pendingResolvers: Array<{ preset: string; resolve: (v: any) => void; reject: (e: Error) => void }> = []
+  const makePanelState = (preset: StatusBarPreset, active: SessionMetrics | null = makeSession()) => ({
+    updatedAt: Date.now(),
+    focusedWorkspace: null,
+    config: {
+      clickOpenMode: 'sidebar',
+      defaultPanelTab: 'live',
+      popoverAutoClose: true,
+      tokenScope: 'session',
+      statusBarPreset: preset,
+      panelTheme: 'dark',
+      language: 'en',
+      showAgentPrefix: false,
+      enableCacheExpiryWarning: true
+    },
+    resolvedLanguage: 'en',
+    selectedKey: active?.key ?? null,
+    pinnedKey: null,
+    followMode: 'workspace-recent',
+    active,
+    cacheHealth: null,
+    sessions: active ? [active] : [],
+    statusBarText: formatStatusBarText(active, 'session', false, 'en', null, preset),
+    statusBarTone: 'accent'
+  })
+
+  const docEl = makeNode('html')
+  const sandbox: any = {
+    URLSearchParams,
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    JSON,
+    Intl,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => undefined,
+    performance: { now: () => 0 },
+    matchMedia: () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }),
+    navigator: { language: 'en-US', languages: ['en-US'] },
+    localStorage: { getItem: () => null, setItem: () => undefined },
+    getComputedStyle: () => ({ getPropertyValue: () => '', visibility: 'visible', color: 'rgb(0,0,0)' }),
+    document: {
+      documentElement: docEl,
+      title: '',
+      hidden: false,
+      visibilityState: 'visible',
+      body: makeNode('body'),
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      createElement: () => makeNode(),
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined
+    },
+    orca: {
+      locale: 'en-US',
+      on: () => ({ dispose() {} }),
+      plugin: {
+        on: () => ({ dispose() {} }),
+        request: (name: string, input: any) => {
+          if (name === 'setStatusBarPreset') {
+            return new Promise((resolve, reject) => {
+              pendingResolvers.push({ preset: input.preset, resolve, reject })
+            })
+          }
+          return Promise.resolve(makePanelState('full'))
+        }
+      }
+    },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    location: { search: '' },
+    innerWidth: 320,
+    innerHeight: 600
+  }
+  sandbox.window = sandbox
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(i18nCode, sandbox, { filename: 'panel/i18n.js' })
+  vm.runInNewContext(appCode, sandbox, { filename: 'panel/app.js' })
+  await new Promise((r) => setTimeout(r, 20))
+
+  // Nit #11: sAvg has tooltip when active, updates on language switch, and clears when session becomes null
+  assert.ok(getEl('sAvg').title.includes('TTFT'))
+  sandbox.TurnMetricsUI.applyPanelLanguage('zh', 'zh')
+  assert.ok(getEl('sAvg').title.includes('首字延迟'))
+  sandbox.TurnMetricsUI.applyPanelLanguage('en', 'en')
+  sandbox.TurnMetricsUI.render(makePanelState('full', null), { immediate: true })
+  assert.equal(getEl('sAvg').title, '')
+
+  // Restore active state at 'full'
+  sandbox.TurnMetricsUI.render(makePanelState('full'), { immediate: true })
+
+  // P2 #9: Rapid out-of-order clicks: click 'minimal' (#0), then click 'standard' (#1)
+  const p1 = presetCtrl.dispatch('click', { target: presetCtrl.children[0] })
+  const p2 = presetCtrl.dispatch('click', { target: presetCtrl.children[1] })
+  assert.equal(pendingResolvers.length, 2)
+
+  // Resolve #1 ('standard') first, then stale #0 ('minimal') second -> UI MUST stay on 'standard'!
+  pendingResolvers[1].resolve(makePanelState('standard'))
+  await p2
+  assert.equal(presetCtrl.children[1].classList.contains('on'), true)
+  pendingResolvers[0].resolve(makePanelState('minimal'))
+  await p1
+  assert.equal(presetCtrl.children[1].classList.contains('on'), true)
+  assert.equal(presetCtrl.children[0].classList.contains('on'), false)
+
+  // Write error on click 'minimal' (#2) -> reverts highlight back to lastState ('standard')
+  const p3 = presetCtrl.dispatch('click', { target: presetCtrl.children[0] })
+  pendingResolvers[2].reject(new Error('disk_readonly'))
+  await p3
+  assert.equal(presetCtrl.children[1].classList.contains('on'), true)
+  assert.equal(presetCtrl.children[0].classList.contains('on'), false)
+
+  sandbox.TurnMetricsUI.disposePanel()
 })

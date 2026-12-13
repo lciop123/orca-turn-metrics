@@ -49,6 +49,34 @@ export function orcaAppDataRoots(homeDir = defaultHomeDir()): string[] {
   return [...new Set(roots)]
 }
 
+export function statBigIntSafe(p: string): fs.BigIntStats | null {
+  try {
+    return fs.statSync(p, { bigint: true })
+  } catch {
+    return null
+  }
+}
+
+export function cloneSessionMetrics(
+  session: SessionMetrics | null,
+  running?: boolean
+): SessionMetrics | null {
+  if (!session) return null
+  const copy = structuredClone(session)
+  if (running !== undefined) copy.running = running
+  return copy
+}
+
+/**
+ * Visible assistant output tokens carried into next-turn prompt context
+ * (excludes logged reasoning tokens, which are not re-sent in subsequent prompts).
+ */
+export function visibleOutputTokens(output: number, reasoning: number): number {
+  const o = Math.max(0, Number.isFinite(output) ? output : 0)
+  const r = Math.max(0, Number.isFinite(reasoning) ? reasoning : 0)
+  return Math.max(0, o - Math.min(o, r))
+}
+
 export function statSafe(p: string): fs.Stats | null {
   try {
     return fs.statSync(p)
@@ -161,9 +189,8 @@ export function effectiveGenMs(
 ): number | null {
   if (explicitGenMs != null && explicitGenMs > 0) return explicitGenMs
   if (durMs == null || durMs <= 0) return null
-  if (ttftMs != null && ttftMs >= 0) {
-    const win = durMs - ttftMs
-    if (win >= 300) return win
+  if (ttftMs != null && ttftMs >= 0 && ttftMs < durMs) {
+    return durMs - ttftMs
   }
   return durMs
 }
@@ -234,17 +261,21 @@ export class LruCache<K, V> {
   }
 }
 
-const HEADER_SAMPLE_BYTES = 256
+const ANCHOR_SAMPLE_BYTES = 256
 
 export type JsonlReadMode = 'hit' | 'incremental' | 'full'
 
 export interface IncrementalJsonlEntry<TState, TResult> {
   size: number
-  statMtimeMs: number
-  ino: number
-  dev: number
+  sizeBig: bigint
+  mtimeNs: bigint
+  ctimeNs: bigint
+  ino: bigint
+  dev: bigint
   committedOffset: number
   headerSample: Buffer
+  tailSample: Buffer
+  tailOffset: number
   state: TState
   result: TResult
   lastReadMode: JsonlReadMode
@@ -255,8 +286,8 @@ export interface IncrementalJsonlOptions<TState, TResult> {
   createState: (filePath: string) => TState
   cloneState: (state: TState) => TState
   feedLine: (state: TState, line: string) => void
-  buildResult: (state: TState, filePath: string, mtimeMs: number, st: fs.Stats) => TResult
-  refreshHit?: (cached: TResult, mtimeMs: number, st: fs.Stats) => TResult
+  buildResult: (state: TState, filePath: string, mtimeMs: number, st: fs.BigIntStats) => TResult
+  refreshHit?: (cached: TResult, mtimeMs: number, st: fs.BigIntStats) => TResult
 }
 
 function readExact(fd: number, buf: Buffer, length: number, position: number): number {
@@ -267,6 +298,14 @@ function readExact(fd: number, buf: Buffer, length: number, position: number): n
     total += n
   }
   return total
+}
+
+function readSampleAt(fd: number, offset: number, length: number): Buffer | null {
+  if (length <= 0) return Buffer.alloc(0)
+  const buf = Buffer.allocUnsafe(length)
+  const got = readExact(fd, buf, length, offset)
+  if (got !== length) return null
+  return buf
 }
 
 export class IncrementalJsonlCache<TState, TResult> {
@@ -301,15 +340,15 @@ export class IncrementalJsonlCache<TState, TResult> {
   }
 
   parse(filePath: string, mtimeMs: number): TResult | null {
-    const st = statSafe(filePath)
+    const st = statBigIntSafe(filePath)
     if (!st || !st.isFile()) return null
-    const statMtimeMs = Math.round(st.mtimeMs)
     const hit = this.cache.get(filePath)
     if (
       hit &&
-      hit.size === st.size &&
-      hit.statMtimeMs === statMtimeMs &&
-      (hit.ino === 0 || st.ino === 0 || (hit.ino === st.ino && hit.dev === st.dev))
+      hit.sizeBig === st.size &&
+      hit.mtimeNs === st.mtimeNs &&
+      hit.ctimeNs === st.ctimeNs &&
+      (hit.ino === 0n || st.ino === 0n || (hit.ino === st.ino && hit.dev === st.dev))
     ) {
       hit.lastReadMode = 'hit'
       return this.opts.refreshHit ? this.opts.refreshHit(hit.result, mtimeMs, st) : hit.result
@@ -324,95 +363,112 @@ export class IncrementalJsonlCache<TState, TResult> {
     }
 
     try {
-      const fSt = fs.fstatSync(fd)
+      const fSt = fs.fstatSync(fd, { bigint: true })
+      const fileSize = Number(fSt.size)
       let canIncremental = Boolean(
         hit &&
           hit.committedOffset > 0 &&
           hit.headerSample.length > 0 &&
-          fSt.size > hit.size &&
-          fSt.size >= hit.committedOffset &&
-          (hit.ino === 0 || fSt.ino === 0 || (hit.ino === fSt.ino && hit.dev === fSt.dev))
+          hit.tailSample.length > 0 &&
+          fSt.size > hit.sizeBig &&
+          fileSize >= hit.committedOffset &&
+          (hit.ino === 0n || fSt.ino === 0n || (hit.ino === fSt.ino && hit.dev === fSt.dev))
       )
 
       if (canIncremental && hit) {
-        const checkLen = hit.headerSample.length
-        if (fSt.size < checkLen) {
+        const headLen = hit.headerSample.length
+        const tailLen = hit.tailSample.length
+        if (fileSize < headLen || fileSize < hit.tailOffset + tailLen) {
           canIncremental = false
         } else {
-          const headBuf = Buffer.allocUnsafe(checkLen)
-          const headRead = readExact(fd, headBuf, checkLen, 0)
-          if (headRead !== checkLen || Buffer.compare(headBuf, hit.headerSample) !== 0) {
+          const headBuf = readSampleAt(fd, 0, headLen)
+          if (!headBuf || Buffer.compare(headBuf, hit.headerSample) !== 0) {
             canIncremental = false
+          } else {
+            const tailBuf = readSampleAt(fd, hit.tailOffset, tailLen)
+            if (!tailBuf || Buffer.compare(tailBuf, hit.tailSample) !== 0) {
+              canIncremental = false
+            }
           }
         }
       }
 
-      let mode: JsonlReadMode
-      let state: TState
-      let readStart: number
-      let headerSample: Buffer
+      const executeParse = (incremental: boolean): TResult => {
+        const mode: JsonlReadMode = incremental ? 'incremental' : 'full'
+        // Parse transactionally onto a fresh/cloned state so a mid-parse error never mutates cached hit.state
+        const state =
+          incremental && hit ? this.opts.cloneState(hit.state) : this.opts.createState(filePath)
+        const readStart = incremental && hit ? hit.committedOffset : 0
 
-      if (canIncremental && hit) {
-        mode = 'incremental'
-        state = hit.state
-        readStart = hit.committedOffset
-        headerSample = hit.headerSample
-        if (headerSample.length < HEADER_SAMPLE_BYTES && fSt.size > headerSample.length) {
-          const targetLen = Math.min(HEADER_SAMPLE_BYTES, fSt.size)
-          const nextHead = Buffer.allocUnsafe(targetLen)
-          const got = readExact(fd, nextHead, targetLen, 0)
-          headerSample = got === targetLen ? nextHead : nextHead.subarray(0, got)
+        const toRead = Math.max(0, fileSize - readStart)
+        const deltaBuf = toRead > 0 ? Buffer.allocUnsafe(toRead) : Buffer.alloc(0)
+        const actualRead = toRead > 0 ? readExact(fd, deltaBuf, toRead, readStart) : 0
+        if (incremental && actualRead < toRead) {
+          return executeParse(false)
         }
-      } else {
-        mode = 'full'
-        state = this.opts.createState(filePath)
-        readStart = 0
-        headerSample = Buffer.alloc(0)
-      }
+        const slice = actualRead < toRead ? deltaBuf.subarray(0, actualRead) : deltaBuf
 
-      const toRead = Math.max(0, fSt.size - readStart)
-      const deltaBuf = toRead > 0 ? Buffer.allocUnsafe(toRead) : Buffer.alloc(0)
-      const actualRead = toRead > 0 ? readExact(fd, deltaBuf, toRead, readStart) : 0
-      const slice = actualRead < toRead ? deltaBuf.subarray(0, actualRead) : deltaBuf
-
-      if (mode === 'full') {
-        headerSample = Buffer.from(slice.subarray(0, Math.min(HEADER_SAMPLE_BYTES, slice.length)))
-      }
-
-      const lastNl = slice.lastIndexOf(0x0a)
-      let committedOffset = readStart
-      if (lastNl >= 0) {
-        const completeText = slice.subarray(0, lastNl + 1).toString('utf8')
-        for (const line of completeText.split('\n')) {
-          if (line) this.opts.feedLine(state, line)
+        const lastNl = slice.lastIndexOf(0x0a)
+        let committedOffset = readStart
+        if (lastNl >= 0) {
+          const completeText = slice.subarray(0, lastNl + 1).toString('utf8')
+          for (const line of completeText.split('\n')) {
+            if (line) this.opts.feedLine(state, line)
+          }
+          committedOffset = readStart + lastNl + 1
         }
-        committedOffset = readStart + lastNl + 1
-      }
 
-      let evalState = state
-      const trailingStart = lastNl >= 0 ? lastNl + 1 : 0
-      if (trailingStart < slice.length) {
-        const trailingText = slice.subarray(trailingStart).toString('utf8').trim()
-        if (trailingText) {
-          evalState = this.opts.cloneState(state)
-          this.opts.feedLine(evalState, trailingText)
+        let evalState = state
+        const trailingStart = lastNl >= 0 ? lastNl + 1 : 0
+        if (trailingStart < slice.length) {
+          const trailingText = slice.subarray(trailingStart).toString('utf8').trim()
+          if (trailingText) {
+            evalState = this.opts.cloneState(state)
+            this.opts.feedLine(evalState, trailingText)
+          }
         }
+
+        let headerSample = Buffer.alloc(0)
+        let tailSample = Buffer.alloc(0)
+        let tailOffset = 0
+        if (committedOffset > 0) {
+          const headTargetLen = Math.min(ANCHOR_SAMPLE_BYTES, committedOffset)
+          const headSampleRead = readSampleAt(fd, 0, headTargetLen)
+          const tailTargetLen = Math.min(ANCHOR_SAMPLE_BYTES, committedOffset)
+          tailOffset = committedOffset - tailTargetLen
+          const tailSampleRead = readSampleAt(fd, tailOffset, tailTargetLen)
+          if (headSampleRead && tailSampleRead) {
+            headerSample = headSampleRead
+            tailSample = tailSampleRead
+          } else {
+            // Short read on anchor sample -> force full re-read on next poll
+            committedOffset = 0
+            tailOffset = 0
+          }
+        }
+
+        const result = this.opts.buildResult(evalState, filePath, mtimeMs, fSt)
+        this.cache.set(filePath, {
+          size: fileSize,
+          sizeBig: fSt.size,
+          mtimeNs: fSt.mtimeNs,
+          ctimeNs: fSt.ctimeNs,
+          ino: fSt.ino,
+          dev: fSt.dev,
+          committedOffset,
+          headerSample,
+          tailSample,
+          tailOffset,
+          state,
+          result,
+          lastReadMode: mode
+        })
+        return this.opts.refreshHit ? this.opts.refreshHit(result, mtimeMs, fSt) : result
       }
 
-      const result = this.opts.buildResult(evalState, filePath, mtimeMs, fSt)
-      this.cache.set(filePath, {
-        size: fSt.size,
-        statMtimeMs: Math.round(fSt.mtimeMs),
-        ino: fSt.ino,
-        dev: fSt.dev,
-        committedOffset,
-        headerSample,
-        state,
-        result,
-        lastReadMode: mode
-      })
-      return this.opts.refreshHit ? this.opts.refreshHit(result, mtimeMs, fSt) : result
+      return executeParse(canIncremental)
     } catch {
+      this.cache.delete(filePath)
       if (!hit) return null
       return this.opts.refreshHit ? this.opts.refreshHit(hit.result, mtimeMs, st) : hit.result
     } finally {
@@ -437,6 +493,8 @@ export function buildSessionMetrics(params: {
   turnCount: number
   steps: RawStep[]
   skipCacheExpiryDetection?: boolean
+  /** Session-level reasoning tokens reported without per-turn attribution (e.g. Hermes DB). */
+  extraSessionReasoning?: number
 }): SessionMetrics | null {
   const { steps } = params
   if (!steps.length && params.turnCount <= 0) return null
@@ -535,7 +593,7 @@ export function buildSessionMetrics(params: {
       ? Math.max(0, lastCall.input) +
         Math.max(0, lastCall.cached) +
         Math.max(0, lastCall.cacheWrite) +
-        Math.max(0, lastCall.output)
+        visibleOutputTokens(lastCall.output, lastCall.reasoning)
       : 0
 
     const tps = computeReliableTps(timedOut, timedGenMs)
@@ -597,6 +655,9 @@ export function buildSessionMetrics(params: {
   const turnsNewestFirst = [...turns].reverse().slice(0, 30)
   const effectiveTurnCount = Math.max(params.turnCount, turns.length)
 
+  const extraReas = Math.max(0, Number(params.extraSessionReasoning || 0))
+  const finalTotReas = extraReas > 0 ? Math.min(totOut, totReas + extraReas) : totReas
+
   return {
     key: `${params.source}:${params.sessionId}`,
     source: params.source,
@@ -613,7 +674,7 @@ export function buildSessionMetrics(params: {
       cached: totCached,
       cacheWrite: totWrite,
       output: totOut,
-      reasoning: totReas,
+      reasoning: finalTotReas,
       totalTokens: totIn + totCached + totWrite + totOut,
       cachePct: calcCachePct(totIn, totCached, totWrite)
     },

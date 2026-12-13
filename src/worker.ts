@@ -196,6 +196,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastEventFocusedHint: FocusedSessionHint | null = null
   const lastEventSessionByWorkspace = new Map<string, string>()
   const pendingPings = new Map<string, () => void>()
+  const settingWriteSeq = new Map<string, number>()
   let pingSeq = 0
   let lastHostTheme: 'light' | 'dark' | null = null
   let lastHostLocale: string | null = null
@@ -745,6 +746,38 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  const persistSettingChanges = async (
+    seqKey: string,
+    patch: Partial<PluginConfig>,
+    writes: Array<[string, unknown]>
+  ): Promise<MetricsStatePayload> => {
+    await initialSettingsReady
+    const seq = (settingWriteSeq.get(seqKey) || 0) + 1
+    settingWriteSeq.set(seqKey, seq)
+    const prevConfig: PluginConfig = {
+      ...config,
+      enabledSources: { ...config.enabledSources }
+    }
+    config = { ...config, ...patch }
+    const optimistic = applyConfigToLastState()
+    try {
+      await Promise.all(writes.map(([k, v]) => orca.settings.set(k, v)))
+      if (settingWriteSeq.get(seqKey) !== seq && lastState) {
+        return cleanJson(lastState)
+      }
+      return cleanJson(optimistic || (await refresh()))
+    } catch (err) {
+      if (settingWriteSeq.get(seqKey) === seq) {
+        config = prevConfig
+        await syncSettings()
+        applyConfigToLastState()
+      }
+      const msg = err instanceof Error ? err.message : String(err)
+      orca.log(`[settings] failed to persist ${seqKey}: ${msg}`)
+      throw err
+    }
+  }
+
   const handleRpc = async (name: string, input?: unknown): Promise<unknown> => {
     const rec = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
     switch (name) {
@@ -812,60 +845,48 @@ export default function activate(orca: OrcaWorkerApi): void {
         return cleanJson(await refresh())
       }
       case 'setScope': {
-        await initialSettingsReady
         const next = normalizeScope(rec.scope)
-        config = { ...config, tokenScope: next }
-        const immediate = applyConfigToLastState()
-        await orca.settings.set('tokenScope', next).catch(() => undefined)
-        return cleanJson(immediate || (await refresh()))
+        return persistSettingChanges('tokenScope', { tokenScope: next }, [['tokenScope', next]])
       }
       case 'setStatusBarPreset': {
-        await initialSettingsReady
         const next: StatusBarPreset = normalizeStatusBarPreset(rec.preset)
-        config = { ...config, statusBarPreset: next }
-        const immediate = applyConfigToLastState()
-        await orca.settings.set('statusBarPreset', next).catch(() => undefined)
-        return cleanJson(immediate || (await refresh()))
+        return persistSettingChanges(
+          'statusBarPreset',
+          { statusBarPreset: next },
+          [['statusBarPreset', next]]
+        )
       }
       case 'setTheme': {
-        await initialSettingsReady
         const next = normalizeTheme(rec.theme)
-        config = { ...config, panelTheme: next }
-        const immediate = applyConfigToLastState()
-        await orca.settings.set('panelTheme', next).catch(() => undefined)
-        return cleanJson(immediate || (await refresh()))
+        return persistSettingChanges('panelTheme', { panelTheme: next }, [['panelTheme', next]])
       }
       case 'setLanguage': {
-        await initialSettingsReady
         const next = normalizeLanguage(rec.language)
-        config = { ...config, language: next }
-        const immediate = applyConfigToLastState()
-        await orca.settings.set('language', next).catch(() => undefined)
-        return cleanJson(immediate || (await refresh()))
+        return persistSettingChanges('language', { language: next }, [['language', next]])
       }
       case 'togglePrefix': {
-        await initialSettingsReady
         const next = Boolean(rec.show)
-        config = { ...config, showAgentPrefix: next }
-        const immediate = applyConfigToLastState()
-        await orca.settings.set('showAgentPrefix', next).catch(() => undefined)
-        return cleanJson(immediate || (await refresh()))
+        return persistSettingChanges(
+          'showAgentPrefix',
+          { showAgentPrefix: next },
+          [['showAgentPrefix', next]]
+        )
       }
       case 'setClickOpenMode': {
-        await initialSettingsReady
         const next = normalizeClickOpenMode(rec.mode)
-        config = { ...config, clickOpenMode: next }
-        const immediate = applyConfigToLastState()
-        await orca.settings.set('clickOpenMode', next).catch(() => undefined)
-        return cleanJson(immediate || (await refresh()))
+        return persistSettingChanges(
+          'clickOpenMode',
+          { clickOpenMode: next },
+          [['clickOpenMode', next]]
+        )
       }
       case 'setCacheExpiryWarningEnabled': {
-        await initialSettingsReady
         const next = Boolean(rec.enabled)
-        config = { ...config, enableCacheExpiryWarning: next }
-        const immediate = applyConfigToLastState()
-        await orca.settings.set('enableCacheExpiryWarning', next).catch(() => undefined)
-        return cleanJson(immediate || (await refresh()))
+        return persistSettingChanges(
+          'enableCacheExpiryWarning',
+          { enableCacheExpiryWarning: next },
+          [['enableCacheExpiryWarning', next]]
+        )
       }
       case 'setCacheExpiryConfig': {
         await initialSettingsReady
@@ -877,17 +898,14 @@ export default function activate(orca: OrcaWorkerApi): void {
           rec.compactRecommendK !== undefined
             ? normalizeCompactRecommendK(rec.compactRecommendK)
             : config.compactRecommendK
-        config = {
-          ...config,
-          cacheTtlMinutes: nextTtl,
-          compactRecommendK: nextCompact
-        }
-        const immediate = applyConfigToLastState()
-        await Promise.all([
-          orca.settings.set('cacheTtlMinutes', nextTtl).catch(() => undefined),
-          orca.settings.set('compactRecommendK', nextCompact).catch(() => undefined)
-        ])
-        return cleanJson(immediate || (await refresh()))
+        return persistSettingChanges(
+          'cacheExpiryConfig',
+          { cacheTtlMinutes: nextTtl, compactRecommendK: nextCompact },
+          [
+            ['cacheTtlMinutes', nextTtl],
+            ['compactRecommendK', nextCompact]
+          ]
+        )
       }
       case 'togglePopover':
         return popover.toggle()

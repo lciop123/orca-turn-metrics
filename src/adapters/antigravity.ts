@@ -5,6 +5,7 @@ import type { SessionMetrics } from '../protocol.ts'
 import {
   LruCache,
   buildSessionMetrics,
+  cloneSessionMetrics,
   defaultHomeDir,
   listRecentFiles,
   normalizeModelName,
@@ -218,9 +219,10 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   const sig = `${st.size}:${Math.round(st.mtimeMs)}:${dbSt?.size || 0}:${Math.round(dbSt?.mtimeMs || 0)}:${walSt?.size || 0}:${Math.round(walSt?.mtimeMs || 0)}`
   const cached = sessionCache.get(filePath)
   if (cached && cached.sig === sig) {
-    return cached.session
-      ? { ...cached.session, running: Date.now() - cached.transcriptMtimeMs < 8000 }
-      : null
+    return cloneSessionMetrics(
+      cached.session,
+      cached.session ? Date.now() - cached.transcriptMtimeMs < 8000 : undefined
+    )
   }
 
   const dbInfo = readAntigravityDb(filePath, convId)
@@ -235,7 +237,7 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   try {
     raw = fs.readFileSync(filePath, 'utf8')
   } catch {
-    return cached?.session ?? null
+    return cloneSessionMetrics(cached?.session ?? null)
   }
 
   for (const line of raw.split('\n')) {
@@ -247,7 +249,9 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     }
     let row: Record<string, unknown>
     try {
-      row = JSON.parse(trimmed) as Record<string, unknown>
+      const parsed: unknown = JSON.parse(trimmed)
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue
+      row = parsed as Record<string, unknown>
     } catch {
       continue
     }
@@ -315,7 +319,7 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   })
 
   sessionCache.set(filePath, { sig, transcriptMtimeMs, session })
-  return session ? { ...session } : null
+  return cloneSessionMetrics(session)
 }
 
 export function scanAntigravitySessions(

@@ -3,6 +3,7 @@ import type { SessionMetrics } from '../protocol.ts'
 import {
   IncrementalJsonlCache,
   buildSessionMetrics,
+  cloneSessionMetrics,
   defaultHomeDir,
   listRecentFiles,
   normalizeModelName,
@@ -59,18 +60,16 @@ function extractCodexText(content: unknown): string {
 function isVisibleAssistantPayload(payload: Record<string, unknown>): boolean {
   if (String(payload.role || '') !== 'assistant') return false
   const content = payload.content
-  // Minimal fixtures / summary rows may omit `content` on `role: 'assistant'`
-  if (content === undefined || content === null) return true
   if (typeof content === 'string') return content.trim().length > 0
-  if (!Array.isArray(content)) return false
-  if (content.length === 0) return false
+  if (!Array.isArray(content) || content.length === 0) return false
   for (const part of content) {
     if (typeof part === 'string' && part.trim().length > 0) return true
     if (part && typeof part === 'object') {
       const rec = part as Record<string, unknown>
       const pType = String(rec.type || '')
-      if (pType === 'output_text' || pType === 'text') return true
-      if (typeof rec.text === 'string' && rec.text.trim().length > 0) return true
+      if (pType === 'output_text' || pType === 'text' || pType === '') {
+        if (typeof rec.text === 'string' && rec.text.trim().length > 0) return true
+      }
     }
   }
   return false
@@ -121,7 +120,9 @@ function feedCodexLine(state: CodexParseState, line: string): void {
   if (!trimmed) return
   let row: Record<string, unknown>
   try {
-    row = JSON.parse(trimmed) as Record<string, unknown>
+    const parsed: unknown = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    row = parsed as Record<string, unknown>
   } catch {
     return
   }
@@ -163,7 +164,13 @@ function feedCodexLine(state: CodexParseState, line: string): void {
   }
 
   if (row.type === 'event_msg' && payload.type === 'agent_message') {
-    if (ts) {
+    const visibleMsg =
+      typeof payload.message === 'string'
+        ? payload.message.trim()
+        : typeof payload.text === 'string'
+          ? payload.text.trim()
+          : ''
+    if (ts && visibleMsg.length > 0) {
       if (!state.firstActivityTs) state.firstActivityTs = ts
       if (!state.firstVisibleTextTs) state.firstVisibleTextTs = ts
     }
@@ -249,7 +256,7 @@ function feedCodexLine(state: CodexParseState, line: string): void {
       : null
   const genMs =
     durMs != null
-      ? activityLatencyMs != null && durMs - activityLatencyMs >= 300
+      ? activityLatencyMs != null && activityLatencyMs < durMs
         ? durMs - activityLatencyMs
         : durMs
       : null
@@ -293,7 +300,7 @@ const codexCache = new IncrementalJsonlCache<CodexParseState, SessionMetrics | n
       steps: state.steps
     }),
   refreshHit: (session) =>
-    session ? { ...session, running: Date.now() - session.updatedAt < 8000 } : null
+    cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
 })
 
 export function parseCodexFile(filePath: string, mtimeMs: number): SessionMetrics | null {

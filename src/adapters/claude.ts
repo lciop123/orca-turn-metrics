@@ -3,6 +3,7 @@ import type { SessionMetrics } from '../protocol.ts'
 import {
   IncrementalJsonlCache,
   buildSessionMetrics,
+  cloneSessionMetrics,
   defaultHomeDir,
   listRecentFiles,
   normalizeModelName,
@@ -79,7 +80,9 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
   if (!trimmed) return
   let row: Record<string, unknown>
   try {
-    row = JSON.parse(trimmed) as Record<string, unknown>
+    const parsed: unknown = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    row = parsed as Record<string, unknown>
   } catch {
     return
   }
@@ -215,7 +218,7 @@ const claudeCache = new IncrementalJsonlCache<ClaudeParseState, SessionMetrics |
     })
   },
   refreshHit: (session) =>
-    session ? { ...session, running: Date.now() - session.updatedAt < 8000 } : null
+    cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
 })
 
 export function parseClaudeFile(filePath: string, mtimeMs: number): SessionMetrics | null {

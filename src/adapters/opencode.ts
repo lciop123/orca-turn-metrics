@@ -5,6 +5,7 @@ import type { SessionMetrics } from '../protocol.ts'
 import {
   LruCache,
   buildSessionMetrics,
+  cloneSessionMetrics,
   defaultHomeDir,
   normFsPath,
   normalizeModelName,
@@ -66,10 +67,9 @@ export function scanOpenCodeSessions(
   const hit = opencodeDbCache.get(cacheKey)
   if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 5_000)) {
     const nowMs = Date.now()
-    return hit.sessions.map((s) => ({
-      ...s,
-      running: s.running && nowMs - s.updatedAt < 120_000
-    }))
+    return hit.sessions.map((s) =>
+      cloneSessionMetrics(s, s.running && nowMs - s.updatedAt < 120_000)!
+    )
   }
 
   const cutoff = Date.now() - maxAgeMs
@@ -206,7 +206,7 @@ export function scanOpenCodeSessions(
       hasRunning: out.some((s) => s.running),
       sessions: out
     })
-    return out.map((s) => ({ ...s }))
+    return out.map((s) => cloneSessionMetrics(s)!)
   } catch {
     return []
   } finally {

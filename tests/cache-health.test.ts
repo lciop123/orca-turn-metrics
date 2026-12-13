@@ -55,9 +55,9 @@ function makeSession(overrides: Partial<SessionMetrics> = {}): SessionMetrics {
       input: 12_000,
       cached: 180_000,
       cacheWrite: 15_000,
-      output: 4_500,
+      output: 12_500,
       reasoning: 8_000,
-      totalTokens: 211_500,
+      totalTokens: 219_500,
       cachePct: 87
     },
     latestTurn: {
@@ -68,7 +68,7 @@ function makeSession(overrides: Partial<SessionMetrics> = {}): SessionMetrics {
       input: 1_200,
       cached: 58_000,
       cacheWrite: 1_500,
-      output: 1_000,
+      output: 4_500,
       reasoning: 3_500,
       ttftMs: 1100,
       genMs: 2500,
@@ -80,9 +80,9 @@ function makeSession(overrides: Partial<SessionMetrics> = {}): SessionMetrics {
       input: 1_200,
       cached: 58_000,
       cacheWrite: 1_500,
-      output: 1_000,
+      output: 4_500,
       reasoning: 3_500,
-      totalTokens: 61_700,
+      totalTokens: 65_200,
       cachePct: 96
     },
     avgTps: 85.4,
@@ -195,7 +195,7 @@ test('computeCacheHealth evaluates all freshness states, TTL boundaries, reasoni
 
   const zeroCtx = computeCacheHealth(
     makeSession({
-      latestContext: { input: 0, cached: 0, cacheWrite: 0, output: 0, reasoning: 5000, totalTokens: 0, cachePct: 0 }
+      latestContext: { input: 0, cached: 0, cacheWrite: 0, output: 5000, reasoning: 5000, totalTokens: 5000, cachePct: 0 }
     }),
     { nowMs: t0 + 60_000, cacheTtlMinutes: 5, compactRecommendK: 50 }
   )

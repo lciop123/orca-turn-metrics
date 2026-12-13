@@ -6,6 +6,7 @@ import {
   IncrementalJsonlCache,
   LruCache,
   buildSessionMetrics,
+  cloneSessionMetrics,
   defaultHomeDir,
   listRecentFiles,
   normFsPath,
@@ -285,10 +286,9 @@ export function scanHermesDb(
   const hit = hermesDbCache.get(cacheKey)
   if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 10_000)) {
     const nowMs = Date.now()
-    return hit.sessions.map((s) => ({
-      ...s,
-      running: s.running && nowMs - s.updatedAt < 15_000
-    }))
+    return hit.sessions.map((s) =>
+      cloneSessionMetrics(s, s.running && nowMs - s.updatedAt < 15_000)!
+    )
   }
 
   const walSt = statSafe(`${dbPath}-wal`)
@@ -539,6 +539,7 @@ export function scanHermesDb(
 
       const steps: RawStep[] = [...msgSteps]
       let usedSyntheticWeights = false
+      let extraSessionReasoning = 0
       if (steps.length > 0 && sessUsage.hasBreakdown) {
         // Reconcile if session totals are strictly larger than recorded per-message sums
         const sumIn = steps.reduce((a, s) => a + s.input, 0)
@@ -552,6 +553,8 @@ export function scanHermesDb(
         const remOut = Math.max(0, sessUsage.output - sumOut)
         const remReas = Math.max(0, sessUsage.reasoning - sumReas)
         if (remIn + remCached + remWrite + remOut > 0) {
+          const stepReas = Math.min(remOut, remReas)
+          extraSessionReasoning = Math.max(0, remReas - stepReas)
           steps.push({
             turnIndex: Math.max(1, effectiveTurnCount, steps[steps.length - 1].turnIndex),
             startedAt: effectiveUpdatedAt || startedAt,
@@ -561,10 +564,14 @@ export function scanHermesDb(
             cached: remCached,
             cacheWrite: remWrite,
             output: remOut,
-            reasoning: remReas,
+            reasoning: stepReas,
             ttftMs: null,
             durMs: null
           })
+        } else if (remReas > 0) {
+          // Session totals include reasoning tokens without per-message breakdown:
+          // surface them in session totals without fabricating per-turn attribution.
+          extraSessionReasoning = remReas
         }
       } else if (steps.length === 0 && sessUsage.hasBreakdown) {
         if (fallbackTurns.length > 0) {
@@ -642,7 +649,8 @@ export function scanHermesDb(
         running,
         turnCount: effectiveTurnCount,
         steps,
-        skipCacheExpiryDetection: usedSyntheticWeights
+        skipCacheExpiryDetection: usedSyntheticWeights,
+        extraSessionReasoning
       })
       if (built) {
         out.push(built)
@@ -661,7 +669,7 @@ export function scanHermesDb(
       hasRunning: sliced.some((s) => s.running),
       sessions: sliced
     })
-    return sliced.map((s) => ({ ...s }))
+    return sliced.map((s) => cloneSessionMetrics(s)!)
   } catch {
     return []
   } finally {
@@ -816,7 +824,7 @@ const hermesJsonlCache = new IncrementalJsonlCache<HermesFileState, SessionMetri
     })
   },
   refreshHit: (session) =>
-    session ? { ...session, running: Date.now() - session.updatedAt < 10_000 } : null
+    cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 10_000 : undefined)
 })
 
 const hermesJsonCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
@@ -840,16 +848,17 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
   const sig = `${st.size}:${Math.round(st.mtimeMs)}`
   const hit = hermesJsonCache.get(filePath)
   if (hit && hit.sig === sig) {
-    return hit.session
-      ? { ...hit.session, running: Date.now() - hit.session.updatedAt < 10_000 }
-      : null
+    return cloneSessionMetrics(
+      hit.session,
+      hit.session ? Date.now() - hit.session.updatedAt < 10_000 : undefined
+    )
   }
 
   let raw = ''
   try {
     raw = fs.readFileSync(filePath, 'utf8')
   } catch {
-    return hit?.session ?? null
+    return cloneSessionMetrics(hit?.session ?? null)
   }
 
   const doc = parseJsonObj(raw)
@@ -905,7 +914,7 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
   })
 
   hermesJsonCache.set(filePath, { sig, session })
-  return session ? { ...session } : null
+  return cloneSessionMetrics(session)
 }
 
 export function scanHermesSessions(

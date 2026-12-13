@@ -136,7 +136,7 @@ test('parses Codex JSONL turns and token_count without double counting', () => {
       JSON.stringify({
         type: 'response_item',
         timestamp: '2026-12-08T10:00:02.600Z',
-        payload: { type: 'message', role: 'assistant' }
+        payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Done.' }] }
       }),
       JSON.stringify({
         type: 'event_msg',

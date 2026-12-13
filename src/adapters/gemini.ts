@@ -4,6 +4,7 @@ import type { SessionMetrics } from '../protocol.ts'
 import {
   LruCache,
   buildSessionMetrics,
+  cloneSessionMetrics,
   defaultHomeDir,
   listRecentFiles,
   normalizeModelName,
@@ -21,16 +22,19 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
   const sig = `${st.size}:${Math.round(st.mtimeMs)}`
   const hit = geminiCache.get(filePath)
   if (hit && hit.sig === sig) {
-    return hit.session
-      ? { ...hit.session, running: Date.now() - hit.session.updatedAt < 8000 }
-      : null
+    return cloneSessionMetrics(
+      hit.session,
+      hit.session ? Date.now() - hit.session.updatedAt < 8000 : undefined
+    )
   }
 
   let doc: Record<string, unknown>
   try {
-    doc = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Record<string, unknown>
+    const parsed: unknown = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+    doc = parsed as Record<string, unknown>
   } catch {
-    return hit?.session ?? null
+    return cloneSessionMetrics(hit?.session ?? null)
   }
   const messages = Array.isArray(doc.messages) ? (doc.messages as Record<string, unknown>[]) : []
   if (!messages.length) return null
@@ -110,7 +114,7 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
   })
 
   geminiCache.set(filePath, { sig, session })
-  return session ? { ...session } : null
+  return cloneSessionMetrics(session)
 }
 
 export function scanGeminiSessions(
