@@ -2,6 +2,7 @@ import { formatDurationShort, formatUsdCompact } from './cache-health.ts'
 import {
   SOURCE_LABELS,
   STATUS_BAR_TOOLTIP_MAX_LEN,
+  calcReasoningPct,
   fmtTokens,
   fmtTps,
   type CacheHealthInfo,
@@ -171,20 +172,25 @@ export function buildStatusBarTooltip(
     const meta = SOURCE_LABELS[session.source]
     const safeModel = session.model ? clampTooltipSegment(session.model, freshness ? 48 : 80) : ''
     const head = `${meta.name}${safeModel ? ` · ${safeModel}` : ''}`
-    const breakdown = `In ${fmtTokens(session.totals.input)} / Cache ${fmtTokens(session.totals.cached)} / Out ${fmtTokens(session.totals.output)}`
+    const reas = Math.max(0, session.totals.reasoning || 0)
+    const reasPct = calcReasoningPct(session.totals.output, reas)
+    const baseBreakdown = `In ${fmtTokens(session.totals.input)} / Cache ${fmtTokens(session.totals.cached)} / Out ${fmtTokens(session.totals.output)}`
+    const breakdownWithReas =
+      reas > 0 ? `${baseBreakdown} (Reasoning ${fmtTokens(reas)}, ${reasPct}%)` : baseBreakdown
     const avg = session.avgTps ? ` · Avg ${fmtTps(session.avgTps)}` : ''
-    if (!freshness) {
-      return clampTooltipSegment(
-        `${head} | ${breakdown}${avg} · ${actionHint}`,
-        STATUS_BAR_TOOLTIP_MAX_LEN
-      )
-    }
-    const candidates = [
-      `${head} | ${breakdown}${avg} · ${freshness} · ${actionHint}`,
-      `${head} | ${breakdown} · ${freshness} · ${actionHint}`,
-      `${meta.name} | ${breakdown} · ${freshness} · ${actionHint}`,
-      `${meta.name} · ${freshness} · ${actionHint}`
-    ]
+    const candidates = freshness
+      ? [
+          ...(reas > 0 ? [`${head} | ${breakdownWithReas}${avg} · ${freshness} · ${actionHint}`] : []),
+          ...(reas > 0 ? [`${head} | ${breakdownWithReas} · ${freshness} · ${actionHint}`] : []),
+          `${head} | ${baseBreakdown}${avg} · ${freshness} · ${actionHint}`,
+          `${head} | ${baseBreakdown} · ${freshness} · ${actionHint}`,
+          `${meta.name} | ${baseBreakdown} · ${freshness} · ${actionHint}`,
+          `${meta.name} · ${freshness} · ${actionHint}`
+        ]
+      : [
+          ...(reas > 0 ? [`${head} | ${breakdownWithReas}${avg} · ${actionHint}`] : []),
+          `${head} | ${baseBreakdown}${avg} · ${actionHint}`
+        ]
     for (const c of candidates) {
       const clean = c.replace(/[\r\n]+/g, ' ').trim()
       if (clean.length <= STATUS_BAR_TOOLTIP_MAX_LEN) return clean
@@ -206,20 +212,25 @@ export function buildStatusBarTooltip(
   const meta = SOURCE_LABELS[session.source]
   const safeModel = session.model ? clampTooltipSegment(session.model, freshness ? 48 : 80) : ''
   const head = `${meta.name}${safeModel ? ` · ${safeModel}` : ''}`
-  const breakdown = `入 ${fmtTokens(session.totals.input)} / 缓 ${fmtTokens(session.totals.cached)} / 出 ${fmtTokens(session.totals.output)}`
+  const reas = Math.max(0, session.totals.reasoning || 0)
+  const reasPct = calcReasoningPct(session.totals.output, reas)
+  const baseBreakdown = `入 ${fmtTokens(session.totals.input)} / 缓 ${fmtTokens(session.totals.cached)} / 出 ${fmtTokens(session.totals.output)}`
+  const breakdownWithReas =
+    reas > 0 ? `${baseBreakdown}（思考 ${fmtTokens(reas)}，${reasPct}%）` : baseBreakdown
   const avg = session.avgTps ? ` · 均速 ${fmtTps(session.avgTps)}` : ''
-  if (!freshness) {
-    return clampTooltipSegment(
-      `${head} ｜ ${breakdown}${avg} · ${actionHint}`,
-      STATUS_BAR_TOOLTIP_MAX_LEN
-    )
-  }
-  const candidates = [
-    `${head} ｜ ${breakdown}${avg} · ${freshness} · ${actionHint}`,
-    `${head} ｜ ${breakdown} · ${freshness} · ${actionHint}`,
-    `${meta.name} ｜ ${breakdown} · ${freshness} · ${actionHint}`,
-    `${meta.name} · ${freshness} · ${actionHint}`
-  ]
+  const candidates = freshness
+    ? [
+        ...(reas > 0 ? [`${head} ｜ ${breakdownWithReas}${avg} · ${freshness} · ${actionHint}`] : []),
+        ...(reas > 0 ? [`${head} ｜ ${breakdownWithReas} · ${freshness} · ${actionHint}`] : []),
+        `${head} ｜ ${baseBreakdown}${avg} · ${freshness} · ${actionHint}`,
+        `${head} ｜ ${baseBreakdown} · ${freshness} · ${actionHint}`,
+        `${meta.name} ｜ ${baseBreakdown} · ${freshness} · ${actionHint}`,
+        `${meta.name} · ${freshness} · ${actionHint}`
+      ]
+    : [
+        ...(reas > 0 ? [`${head} ｜ ${breakdownWithReas}${avg} · ${actionHint}`] : []),
+        `${head} ｜ ${baseBreakdown}${avg} · ${actionHint}`
+      ]
   for (const c of candidates) {
     const clean = c.replace(/[\r\n]+/g, ' ').trim()
     if (clean.length <= STATUS_BAR_TOOLTIP_MAX_LEN) return clean

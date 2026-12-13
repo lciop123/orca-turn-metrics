@@ -149,6 +149,11 @@ export function cleanTitle(raw?: string | null, fallback = '未命名会话'): s
   return s.length > 48 ? `${s.slice(0, 47)}…` : s
 }
 
+export const MIN_TPS_GEN_MS = 350
+export const MIN_STEP_GEN_MS = 100
+export const MIN_TPS_OUTPUT_TOKENS = 16
+export const MAX_PLAUSIBLE_TPS = 1500
+
 export function effectiveGenMs(
   ttftMs: number | null | undefined,
   durMs: number | null | undefined,
@@ -161,6 +166,263 @@ export function effectiveGenMs(
     if (win >= 300) return win
   }
   return durMs
+}
+
+export function computeReliableTps(
+  outputTokens: number,
+  genMs: number | null | undefined
+): number | null {
+  if (
+    !Number.isFinite(outputTokens) ||
+    outputTokens < MIN_TPS_OUTPUT_TOKENS ||
+    genMs == null ||
+    !Number.isFinite(genMs) ||
+    genMs < MIN_TPS_GEN_MS
+  ) {
+    return null
+  }
+  const tps = outputTokens / (genMs / 1000)
+  if (!Number.isFinite(tps) || tps <= 0 || tps > MAX_PLAUSIBLE_TPS) return null
+  return tps
+}
+
+export class LruCache<K, V> {
+  private readonly maxEntries: number
+  private readonly map = new Map<K, V>()
+
+  constructor(maxEntries: number) {
+    this.maxEntries = Math.max(1, Math.floor(maxEntries))
+  }
+
+  get size(): number {
+    return this.map.size
+  }
+
+  get(key: K): V | undefined {
+    const val = this.map.get(key)
+    if (val === undefined && !this.map.has(key)) return undefined
+    this.map.delete(key)
+    this.map.set(key, val as V)
+    return val
+  }
+
+  peek(key: K): V | undefined {
+    return this.map.get(key)
+  }
+
+  set(key: K, value: V): void {
+    if (this.map.has(key)) {
+      this.map.delete(key)
+    }
+    this.map.set(key, value)
+    while (this.map.size > this.maxEntries) {
+      const oldest = this.map.keys().next().value as K
+      this.map.delete(oldest)
+    }
+  }
+
+  delete(key: K): boolean {
+    return this.map.delete(key)
+  }
+
+  clear(): void {
+    this.map.clear()
+  }
+
+  keys(): IterableIterator<K> {
+    return this.map.keys()
+  }
+}
+
+const HEADER_SAMPLE_BYTES = 256
+
+export type JsonlReadMode = 'hit' | 'incremental' | 'full'
+
+export interface IncrementalJsonlEntry<TState, TResult> {
+  size: number
+  statMtimeMs: number
+  ino: number
+  dev: number
+  committedOffset: number
+  headerSample: Buffer
+  state: TState
+  result: TResult
+  lastReadMode: JsonlReadMode
+}
+
+export interface IncrementalJsonlOptions<TState, TResult> {
+  maxEntries?: number
+  createState: (filePath: string) => TState
+  cloneState: (state: TState) => TState
+  feedLine: (state: TState, line: string) => void
+  buildResult: (state: TState, filePath: string, mtimeMs: number, st: fs.Stats) => TResult
+  refreshHit?: (cached: TResult, mtimeMs: number, st: fs.Stats) => TResult
+}
+
+function readExact(fd: number, buf: Buffer, length: number, position: number): number {
+  let total = 0
+  while (total < length) {
+    const n = fs.readSync(fd, buf, total, length - total, position + total)
+    if (n <= 0) break
+    total += n
+  }
+  return total
+}
+
+export class IncrementalJsonlCache<TState, TResult> {
+  private readonly cache: LruCache<string, IncrementalJsonlEntry<TState, TResult>>
+  private readonly opts: IncrementalJsonlOptions<TState, TResult>
+
+  constructor(opts: IncrementalJsonlOptions<TState, TResult>) {
+    this.opts = opts
+    this.cache = new LruCache(opts.maxEntries ?? 150)
+  }
+
+  get size(): number {
+    return this.cache.size
+  }
+
+  clear(): void {
+    this.cache.clear()
+  }
+
+  delete(filePath: string): boolean {
+    return this.cache.delete(filePath)
+  }
+
+  getLastReadMode(filePath: string): JsonlReadMode | null {
+    return this.cache.peek(filePath)?.lastReadMode ?? null
+  }
+
+  getEntryStats(filePath: string): { size: number; committedOffset: number; lastReadMode: JsonlReadMode } | null {
+    const e = this.cache.peek(filePath)
+    if (!e) return null
+    return { size: e.size, committedOffset: e.committedOffset, lastReadMode: e.lastReadMode }
+  }
+
+  parse(filePath: string, mtimeMs: number): TResult | null {
+    const st = statSafe(filePath)
+    if (!st || !st.isFile()) return null
+    const statMtimeMs = Math.round(st.mtimeMs)
+    const hit = this.cache.get(filePath)
+    if (
+      hit &&
+      hit.size === st.size &&
+      hit.statMtimeMs === statMtimeMs &&
+      (hit.ino === 0 || st.ino === 0 || (hit.ino === st.ino && hit.dev === st.dev))
+    ) {
+      hit.lastReadMode = 'hit'
+      return this.opts.refreshHit ? this.opts.refreshHit(hit.result, mtimeMs, st) : hit.result
+    }
+
+    let fd: number
+    try {
+      fd = fs.openSync(filePath, 'r')
+    } catch {
+      if (!hit) return null
+      return this.opts.refreshHit ? this.opts.refreshHit(hit.result, mtimeMs, st) : hit.result
+    }
+
+    try {
+      const fSt = fs.fstatSync(fd)
+      let canIncremental = Boolean(
+        hit &&
+          hit.committedOffset > 0 &&
+          hit.headerSample.length > 0 &&
+          fSt.size > hit.size &&
+          fSt.size >= hit.committedOffset &&
+          (hit.ino === 0 || fSt.ino === 0 || (hit.ino === fSt.ino && hit.dev === fSt.dev))
+      )
+
+      if (canIncremental && hit) {
+        const checkLen = hit.headerSample.length
+        if (fSt.size < checkLen) {
+          canIncremental = false
+        } else {
+          const headBuf = Buffer.allocUnsafe(checkLen)
+          const headRead = readExact(fd, headBuf, checkLen, 0)
+          if (headRead !== checkLen || Buffer.compare(headBuf, hit.headerSample) !== 0) {
+            canIncremental = false
+          }
+        }
+      }
+
+      let mode: JsonlReadMode
+      let state: TState
+      let readStart: number
+      let headerSample: Buffer
+
+      if (canIncremental && hit) {
+        mode = 'incremental'
+        state = hit.state
+        readStart = hit.committedOffset
+        headerSample = hit.headerSample
+        if (headerSample.length < HEADER_SAMPLE_BYTES && fSt.size > headerSample.length) {
+          const targetLen = Math.min(HEADER_SAMPLE_BYTES, fSt.size)
+          const nextHead = Buffer.allocUnsafe(targetLen)
+          const got = readExact(fd, nextHead, targetLen, 0)
+          headerSample = got === targetLen ? nextHead : nextHead.subarray(0, got)
+        }
+      } else {
+        mode = 'full'
+        state = this.opts.createState(filePath)
+        readStart = 0
+        headerSample = Buffer.alloc(0)
+      }
+
+      const toRead = Math.max(0, fSt.size - readStart)
+      const deltaBuf = toRead > 0 ? Buffer.allocUnsafe(toRead) : Buffer.alloc(0)
+      const actualRead = toRead > 0 ? readExact(fd, deltaBuf, toRead, readStart) : 0
+      const slice = actualRead < toRead ? deltaBuf.subarray(0, actualRead) : deltaBuf
+
+      if (mode === 'full') {
+        headerSample = Buffer.from(slice.subarray(0, Math.min(HEADER_SAMPLE_BYTES, slice.length)))
+      }
+
+      const lastNl = slice.lastIndexOf(0x0a)
+      let committedOffset = readStart
+      if (lastNl >= 0) {
+        const completeText = slice.subarray(0, lastNl + 1).toString('utf8')
+        for (const line of completeText.split('\n')) {
+          if (line) this.opts.feedLine(state, line)
+        }
+        committedOffset = readStart + lastNl + 1
+      }
+
+      let evalState = state
+      const trailingStart = lastNl >= 0 ? lastNl + 1 : 0
+      if (trailingStart < slice.length) {
+        const trailingText = slice.subarray(trailingStart).toString('utf8').trim()
+        if (trailingText) {
+          evalState = this.opts.cloneState(state)
+          this.opts.feedLine(evalState, trailingText)
+        }
+      }
+
+      const result = this.opts.buildResult(evalState, filePath, mtimeMs, fSt)
+      this.cache.set(filePath, {
+        size: fSt.size,
+        statMtimeMs: Math.round(fSt.mtimeMs),
+        ino: fSt.ino,
+        dev: fSt.dev,
+        committedOffset,
+        headerSample,
+        state,
+        result,
+        lastReadMode: mode
+      })
+      return this.opts.refreshHit ? this.opts.refreshHit(result, mtimeMs, fSt) : result
+    } catch {
+      if (!hit) return null
+      return this.opts.refreshHit ? this.opts.refreshHit(hit.result, mtimeMs, st) : hit.result
+    } finally {
+      try {
+        fs.closeSync(fd)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
 }
 
 export function buildSessionMetrics(params: {
@@ -203,6 +465,8 @@ export function buildSessionMetrics(params: {
 
   const turns: TurnMetric[] = []
   const sortedTurnNums = [...byTurn.keys()].sort((a, b) => a - b)
+  let sessionTimedOut = 0
+  let sessionTimedGenMs = 0
 
   for (const tidx of sortedTurnNums) {
     const grp = byTurn.get(tidx) || []
@@ -238,9 +502,13 @@ export function buildSessionMetrics(params: {
       const gMs = effectiveGenMs(s.ttftMs, s.durMs, s.genMs)
       if (gMs != null && gMs > 0) {
         sumGenMs += gMs
-        if (s.output > 0) {
-          timedOut += s.output
-          timedGenMs += gMs
+        const stepOut = Math.max(0, s.output)
+        if (stepOut > 0 && gMs >= MIN_STEP_GEN_MS) {
+          const stepRate = stepOut / (gMs / 1000)
+          if (Number.isFinite(stepRate) && stepRate <= MAX_PLAUSIBLE_TPS) {
+            timedOut += stepOut
+            timedGenMs += gMs
+          }
         }
       }
     }
@@ -270,7 +538,11 @@ export function buildSessionMetrics(params: {
         Math.max(0, lastCall.output)
       : 0
 
-    const tps = timedOut > 0 && timedGenMs > 0 ? timedOut / (timedGenMs / 1000) : null
+    const tps = computeReliableTps(timedOut, timedGenMs)
+    if (tps != null) {
+      sessionTimedOut += timedOut
+      sessionTimedGenMs += timedGenMs
+    }
     turns.push({
       turnIndex: tidx,
       startedAt,
@@ -282,7 +554,7 @@ export function buildSessionMetrics(params: {
       output: tOut,
       reasoning: tReas,
       ttftMs: firstTtft,
-      genMs: sumGenMs > 0 ? sumGenMs : null,
+      genMs: timedGenMs > 0 ? timedGenMs : sumGenMs > 0 ? sumGenMs : null,
       durMs: sumDurMs > 0 ? sumDurMs : null,
       tps,
       live,
@@ -314,12 +586,7 @@ export function buildSessionMetrics(params: {
       }
     : null
 
-  const timedTurns = turns.filter((t) => t.tps != null && t.genMs != null && t.output > 0)
-  const avgTps =
-    timedTurns.length > 0
-      ? timedTurns.reduce((s, t) => s + t.output, 0) /
-        (timedTurns.reduce((s, t) => s + (t.genMs || 0), 0) / 1000)
-      : null
+  const avgTps = computeReliableTps(sessionTimedOut, sessionTimedGenMs)
 
   const ttftTurns = turns.filter((t) => t.ttftMs != null)
   const avgTtftMs =

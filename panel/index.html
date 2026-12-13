@@ -233,12 +233,19 @@
         </div>
       </section>
 
-      <!-- Scope toggle, cache warning toggle & status bar prefix -->
+      <!-- Scope toggle, status bar preset, cache warning toggle & prefix -->
       <section class="controls">
-        <div class="seg-ctrl" id="scopeCtrl">
-          <button data-scope="session" data-i18n="scopeSession" class="on">Session</button>
-          <button data-scope="turn" data-i18n="scopeTurn">Last Turn</button>
-          <button data-scope="context" data-i18n="scopeContext">Context</button>
+        <div class="controls-left">
+          <div class="seg-ctrl" id="scopeCtrl">
+            <button data-scope="session" data-i18n="scopeSession" class="on">Session</button>
+            <button data-scope="turn" data-i18n="scopeTurn">Last Turn</button>
+            <button data-scope="context" data-i18n="scopeContext">Context</button>
+          </div>
+          <div class="seg-ctrl" id="presetCtrl" title="Status bar display preset" aria-label="Status bar display preset">
+            <button data-preset="minimal" data-i18n="presetMinimal">Minimal</button>
+            <button data-preset="standard" data-i18n="presetStandard">Standard</button>
+            <button data-preset="full" data-i18n="presetFull" class="on">Full</button>
+          </div>
         </div>
         <div class="controls-right">
           <button class="btn-icon toggle-pill cache-alert-btn on" id="cacheAlertToggleBtn" type="button" title="Cache expiry warning is On (click to turn off)">Cache Alert: On</button>
@@ -272,6 +279,7 @@
           <div class="stat">
             <span class="k" data-i18n="statOutput">Output (incl. thinking)</span>
             <span class="v" id="sOutput">0</span>
+            <span class="stat-sub muted" id="sReasoning" style="display:none"></span>
           </div>
           <div class="stat">
             <span class="k" data-i18n="statAvg">Session Avg</span>

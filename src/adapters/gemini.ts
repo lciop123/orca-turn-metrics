@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  LruCache,
   buildSessionMetrics,
   defaultHomeDir,
   listRecentFiles,
@@ -12,7 +13,7 @@ import {
   type RawStep
 } from './common.ts'
 
-const geminiCache = new Map<string, { sig: string; session: SessionMetrics | null }>()
+const geminiCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
 
 export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetrics | null {
   const st = statSafe(filePath)
@@ -108,7 +109,6 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
     steps
   })
 
-  if (geminiCache.size > 150) geminiCache.clear()
   geminiCache.set(filePath, { sig, session })
   return session ? { ...session } : null
 }

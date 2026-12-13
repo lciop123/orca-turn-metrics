@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  LruCache,
   buildSessionMetrics,
   defaultHomeDir,
   normFsPath,
@@ -20,10 +21,10 @@ function dbSig(dbPath: string): string {
   return `${mainSt.size}:${Math.round(mainSt.mtimeMs)}:${walSt?.size || 0}:${Math.round(walSt?.mtimeMs || 0)}`
 }
 
-const opencodeDbCache = new Map<
+const opencodeDbCache = new LruCache<
   string,
   { sig: string; cachedAt: number; hasRunning: boolean; sessions: SessionMetrics[] }
->()
+>(32)
 
 export function defaultOpenCodeDbPath(homeDir = defaultHomeDir(), override?: string): string {
   if (override && override.trim()) return override.trim()
@@ -199,7 +200,6 @@ export function scanOpenCodeSessions(
       })
       if (built) out.push(built)
     }
-    if (opencodeDbCache.size > 32) opencodeDbCache.clear()
     opencodeDbCache.set(cacheKey, {
       sig,
       cachedAt: Date.now(),

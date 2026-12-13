@@ -172,6 +172,14 @@ function calcCachePct(input, cached, cacheWrite = 0) {
   return Math.min(100, Math.max(0, Math.round((Math.max(0, cached) / denom) * 100)))
 }
 
+function calcReasoningPct(output, reasoning) {
+  const r = Math.max(0, Number.isFinite(reasoning) ? reasoning : 0)
+  if (r <= 0) return 0
+  const o = Math.max(r, Number.isFinite(output) ? output : 0)
+  if (o <= 0) return 0
+  return Math.min(100, Math.max(0, Math.round((r / o) * 100)))
+}
+
 function pickScope(session, scope) {
   if (!session) return { tokens: 0, cachePct: 0 }
   if (scope === 'context' && session.latestContext) {
@@ -799,6 +807,17 @@ function applyStaticTranslations() {
   if (heroBar) {
     setTitleIfChanged(heroBar, d.heroBarTitle)
     setAttrIfChanged(heroBar, 'aria-label', d.heroBarAria)
+  }
+
+  const mTtft = el('mTtft')
+  if (mTtft) setTitleIfChanged(mTtft, d.ttftTooltip)
+  const mTps = el('mTps')
+  if (mTps) setTitleIfChanged(mTps, d.tpsTooltip)
+
+  const presetCtrl = el('presetCtrl')
+  if (presetCtrl) {
+    setTitleIfChanged(presetCtrl, d.presetTitle)
+    setAttrIfChanged(presetCtrl, 'aria-label', d.presetTitle)
   }
 
   const mainTabs = el('mainTabs')
@@ -2175,11 +2194,15 @@ function createTurnRowEl() {
   const tokVal = document.createElement('span')
   const cacheSpan = document.createElement('span')
   cacheSpan.className = 'muted'
+  const reasBadge = document.createElement('span')
+  reasBadge.className = 'turn-reas-badge'
+  reasBadge.style.display = 'none'
   const coldBadge = document.createElement('span')
   coldBadge.className = 'turn-cold-badge'
   coldBadge.style.display = 'none'
   tokWrap.appendChild(tokVal)
   tokWrap.appendChild(cacheSpan)
+  tokWrap.appendChild(reasBadge)
   tokWrap.appendChild(coldBadge)
 
   const ttftSpan = document.createElement('span')
@@ -2192,7 +2215,7 @@ function createTurnRowEl() {
   row.appendChild(ttftSpan)
   row.appendChild(tpsSpan)
 
-  row._refs = { liveDot, idxText, tokVal, cacheSpan, coldBadge, ttftSpan, tpsSpan }
+  row._refs = { liveDot, idxText, tokVal, cacheSpan, reasBadge, coldBadge, ttftSpan, tpsSpan }
   return row
 }
 
@@ -2253,6 +2276,17 @@ function renderTurns(session, d) {
       setTextIfChanged(r.idxText, `#${t.turnIndex}`)
       setTextIfChanged(r.tokVal, `${fmtTokens(total)} `)
       setTextIfChanged(r.cacheSpan, `· ${I18N.formatCacheShort(cp, activeLang)}`)
+      const turnReas = Math.max(0, t.reasoning || 0)
+      if (turnReas > 0) {
+        const rp = calcReasoningPct(t.output, turnReas)
+        const reasStr = fmtTokens(turnReas)
+        const outStr = fmtTokens(Math.max(t.output || 0, turnReas))
+        setStylePropIfChanged(r.reasBadge, 'display', 'inline-flex')
+        setTextIfChanged(r.reasBadge, I18N.formatTurnReasoningBadge(reasStr, rp, activeLang))
+        setTitleIfChanged(r.reasBadge, I18N.formatTurnReasoningTitle(reasStr, outStr, rp, activeLang))
+      } else {
+        setStylePropIfChanged(r.reasBadge, 'display', 'none')
+      }
       if (hasColdMiss) {
         const expStr = fmtTokens(t.cacheExpiredTokens)
         setStylePropIfChanged(r.coldBadge, 'display', 'inline-flex')
@@ -2262,7 +2296,9 @@ function renderTurns(session, d) {
         setStylePropIfChanged(r.coldBadge, 'display', 'none')
       }
       setTextIfChanged(r.ttftSpan, fmtTtft(t.ttftMs))
+      setTitleIfChanged(r.ttftSpan, d.ttftTooltip)
       setTextIfChanged(r.tpsSpan, fmtTps(t.tps, t.live))
+      setTitleIfChanged(r.tpsSpan, d.tpsTooltip)
     }
   )
 }
@@ -2459,6 +2495,17 @@ function render(state, opts = {}) {
     btn.classList.toggle('on', btn.dataset.scope === scope)
   }
 
+  const preset =
+    state.config?.statusBarPreset === 'minimal' || state.config?.statusBarPreset === 'standard'
+      ? state.config.statusBarPreset
+      : 'full'
+  const presetCtrl = el('presetCtrl')
+  if (presetCtrl) {
+    for (const btn of presetCtrl.querySelectorAll('button')) {
+      btn.classList.toggle('on', btn.dataset.preset === preset)
+    }
+  }
+
   const { tokens, cachePct } = pickScope(s, scope)
   const heroDuration = 260
   tweener.setNumber('mTokens', el('mTokens'), tokens, (v) => `${fmtTokens(v)} tokens`, {
@@ -2551,11 +2598,30 @@ function render(state, opts = {}) {
       duration: 260,
       immediate
     })
+    const sReasoningEl = el('sReasoning')
+    const sessReas = Math.max(0, s.totals.reasoning || 0)
+    if (sReasoningEl) {
+      if (sessReas > 0) {
+        const reasPct = calcReasoningPct(s.totals.output, sessReas)
+        const reasStr = fmtTokens(sessReas)
+        const outStr = fmtTokens(Math.max(s.totals.output || 0, sessReas))
+        setStylePropIfChanged(sReasoningEl, 'display', 'block')
+        setTextIfChanged(sReasoningEl, I18N.formatReasoningSummary(reasStr, reasPct, lang))
+        setTitleIfChanged(
+          sReasoningEl,
+          I18N.formatReasoningSummaryTitle(reasStr, outStr, reasPct, lang)
+        )
+      } else {
+        setStylePropIfChanged(sReasoningEl, 'display', 'none')
+        setTextIfChanged(sReasoningEl, '')
+      }
+    }
 
     setTextIfChanged(
       el('sAvg'),
       `${fmtTtft(s.avgTtftMs).replace('TTFT ', '')} · ${fmtTps(s.avgTps)}`
     )
+    setTitleIfChanged(el('sAvg'), `${d.ttftTooltip}\n${d.tpsTooltip}`)
     setTextIfChanged(
       el('turnSummary'),
       I18N.formatTurnSummary(s.turns.length, s.turnCount, lang)
@@ -2584,6 +2650,11 @@ function render(state, opts = {}) {
     tweener.setNumber('sInput', el('sInput'), 0, () => '0', { immediate: true })
     tweener.setNumber('sCached', el('sCached'), 0, () => '0', { immediate: true })
     tweener.setNumber('sOutput', el('sOutput'), 0, () => '0', { immediate: true })
+    const sReasoningEmpty = el('sReasoning')
+    if (sReasoningEmpty) {
+      setStylePropIfChanged(sReasoningEmpty, 'display', 'none')
+      setTextIfChanged(sReasoningEmpty, '')
+    }
     setTextIfChanged(el('sAvg'), '--')
     setTextIfChanged(el('turnSummary'), '')
     renderTurns(null, d)
@@ -2945,6 +3016,15 @@ async function init() {
     if (!btn || !bridge.canRequest()) return
     render(await bridge.request('setScope', { scope: btn.dataset.scope }))
   })
+
+  const presetCtrlEl = el('presetCtrl')
+  if (presetCtrlEl) {
+    presetCtrlEl.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('button[data-preset]')
+      if (!btn || !bridge.canRequest()) return
+      render(await bridge.request('setStatusBarPreset', { preset: btn.dataset.preset }))
+    })
+  }
 
   el('prefixChk').addEventListener('change', async (ev) => {
     if (!bridge.canRequest()) return

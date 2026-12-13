@@ -124,7 +124,13 @@
       scopeSession: '会话累计',
       scopeTurn: '最近回合',
       scopeContext: '当前上下文',
+      presetTitle: '状态栏显示档位（极简 / 标准 / 完整）',
+      presetMinimal: '极简',
+      presetStandard: '标准',
+      presetFull: '完整',
       prefixLabel: '状态栏加 Agent 前缀',
+      ttftTooltip: '首字延迟（TTFT）：从发起请求到收到首个可见回复文本的耗时（仅在日志包含时间戳时统计）',
+      tpsTooltip: '生成速率（tok/s）：按实际生成窗口计算输出 Token（含日志记录的思考 Token）；极短回合因日志时间粒度过粗显示为 --',
       waitingSession: '等待会话数据…',
       noRecentSession: '暂未检测到近期会话',
       newChatPill: '新对话',
@@ -246,7 +252,13 @@
       scopeSession: 'Session',
       scopeTurn: 'Last Turn',
       scopeContext: 'Context',
+      presetTitle: 'Status bar display preset (Minimal / Standard / Full)',
+      presetMinimal: 'Minimal',
+      presetStandard: 'Standard',
+      presetFull: 'Full',
       prefixLabel: 'Agent prefix in status bar',
+      ttftTooltip: 'Time to First Token (TTFT): latency from request start to first visible response text when logged',
+      tpsTooltip: 'Generation speed (tok/s): output tokens (including logged reasoning) over active generation window; very short turns show --',
       waitingSession: 'Waiting for session data…',
       noRecentSession: 'No recent session detected',
       newChatPill: 'New Chat',
@@ -572,6 +584,26 @@
       : `近期回合中发生了 ${count} 次缓存失效，累计重算约 ${totalTokensStr} tokens`
   }
 
+  function formatReasoningSummary(tokensStr, pct, lang) {
+    return lang === 'en' ? `Reasoning ${tokensStr} (${pct}%)` : `含思考 ${tokensStr} (${pct}%)`
+  }
+
+  function formatReasoningSummaryTitle(tokensStr, outputStr, pct, lang) {
+    return lang === 'en'
+      ? `Logged reasoning tokens: ${tokensStr} (${pct}% of ${outputStr} total output)`
+      : `日志记录的思考 Token：${tokensStr}（占总输出 ${outputStr} 的 ${pct}%）`
+  }
+
+  function formatTurnReasoningBadge(tokensStr, pct, lang) {
+    return lang === 'en' ? `Reasoning ${tokensStr} (${pct}%)` : `思考 ${tokensStr} (${pct}%)`
+  }
+
+  function formatTurnReasoningTitle(tokensStr, outputStr, pct, lang) {
+    return lang === 'en'
+      ? `Logged reasoning tokens on this turn: ${tokensStr} (${pct}% of ${outputStr} output)`
+      : `本轮日志记录的思考 Token：${tokensStr}（占本轮输出 ${outputStr} 的 ${pct}%）`
+  }
+
   function translateProjectName(projectKey, projectName, lang) {
     if (projectKey === '__unassigned__' || projectName === '未归属项目') {
       return dict(lang).unassignedProject
@@ -626,6 +658,10 @@
     formatTurnColdTitle,
     formatTurnMissSummary,
     formatTurnMissSummaryTitle,
+    formatReasoningSummary,
+    formatReasoningSummaryTitle,
+    formatTurnReasoningBadge,
+    formatTurnReasoningTitle,
     translateProjectName,
     translateModelName,
     translateSessionTitle

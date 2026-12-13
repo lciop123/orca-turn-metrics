@@ -3,6 +3,7 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  LruCache,
   buildSessionMetrics,
   defaultHomeDir,
   listRecentFiles,
@@ -78,7 +79,7 @@ function parseStepMetadata(buf: Uint8Array): StepTiming {
   return { startMs, firstMs, endMs, ttftMs, genMs, durMs }
 }
 
-const dbMemo = new Map<string, { sig: string; info: AgyDbInfo }>()
+const dbMemo = new LruCache<string, { sig: string; info: AgyDbInfo }>(200)
 const req = createRequire(import.meta.url)
 
 function isOrcaScratchPath(p: string): boolean {
@@ -140,7 +141,6 @@ function readAntigravityDb(transcriptPath: string, convId: string): AgyDbInfo {
       db.close()
     }
     const info: AgyDbInfo = { cwd, timings }
-    if (dbMemo.size > 200) dbMemo.clear()
     dbMemo.set(dbPath, { sig, info })
     return info
   } catch {
@@ -200,10 +200,10 @@ function discoverBrainDirs(homeDir: string): string[] {
   return dirs
 }
 
-const sessionCache = new Map<
+const sessionCache = new LruCache<
   string,
   { sig: string; transcriptMtimeMs: number; session: SessionMetrics | null }
->()
+>(150)
 
 export function parseAntigravityFile(filePath: string, mtimeMs: number): SessionMetrics | null {
   const normPath = filePath.replace(/\\/g, '/')
@@ -314,7 +314,6 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     steps
   })
 
-  if (sessionCache.size > 150) sessionCache.clear()
   sessionCache.set(filePath, { sig, transcriptMtimeMs, session })
   return session ? { ...session } : null
 }

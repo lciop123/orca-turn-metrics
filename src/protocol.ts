@@ -9,6 +9,13 @@ export type AgentSource =
 
 export type TokenScope = 'session' | 'turn' | 'context'
 
+export type StatusBarPreset = 'minimal' | 'standard' | 'full'
+
+export function normalizeStatusBarPreset(v: unknown): StatusBarPreset {
+  if (v === 'minimal' || v === 'standard' || v === 'full') return v
+  return 'full'
+}
+
 export type PanelTheme = 'auto' | 'light' | 'dark'
 
 export type LanguagePreference = 'auto' | 'zh' | 'en'
@@ -145,6 +152,7 @@ export interface PluginConfig {
   defaultPanelTab: PanelTab
   popoverAutoClose: boolean
   tokenScope: TokenScope
+  statusBarPreset: StatusBarPreset
   panelTheme: PanelTheme
   language: LanguagePreference
   showAgentPrefix: boolean
@@ -265,6 +273,19 @@ export function calcCachePct(input: number, cached: number, cacheWrite = 0): num
   return Math.min(100, Math.max(0, Math.round((Math.max(0, cached) / denom) * 100)))
 }
 
+/**
+ * Returns logged reasoning tokens as a percentage of total output tokens (0-100).
+ * All adapters normalize `output` to include `reasoning` (never double-counted),
+ * and the denominator clamps to `max(output, reasoning)` so percentages never exceed 100%.
+ */
+export function calcReasoningPct(output: number, reasoning: number): number {
+  const r = Math.max(0, Number.isFinite(reasoning) ? reasoning : 0)
+  if (r <= 0) return 0
+  const o = Math.max(r, Number.isFinite(output) ? output : 0)
+  if (o <= 0) return 0
+  return Math.min(100, Math.max(0, Math.round((r / o) * 100)))
+}
+
 export const STATUS_BAR_TEXT_MAX_LEN = 64
 export const STATUS_BAR_TOOLTIP_MAX_LEN = 256
 
@@ -322,9 +343,19 @@ export function formatStatusBarText(
   scope: TokenScope,
   showAgentPrefix: boolean,
   lang: ResolvedLanguage = 'zh',
-  cacheHealth?: CacheHealthInfo | null
+  cacheHealth?: CacheHealthInfo | null,
+  preset: StatusBarPreset = 'full'
 ): string {
+  const effectivePreset = normalizeStatusBarPreset(preset)
   if (!session) {
+    if (effectivePreset === 'minimal') {
+      return '0 tokens'
+    }
+    if (effectivePreset === 'standard') {
+      return lang === 'en'
+        ? '0 tokens • 0% cache │ TTFT -- │ -- tok/s'
+        : '0 tokens • 0% 缓存 │ TTFT -- │ -- tok/s'
+    }
     return lang === 'en'
       ? '0 tokens • 0% cache │ 0 turns │ TTFT -- │ -- tok/s'
       : '0 tokens • 0% 缓存 │ 0 回合 │ TTFT -- │ -- tok/s'
@@ -335,7 +366,9 @@ export function formatStatusBarText(
   const turns = session.turnCount
   const ttftStr = fmtTtft(latest?.ttftMs ?? session.avgTtftMs)
   const ttftShort = ttftStr.replace(/^TTFT /, 'T ')
-  const tpsStr = fmtTps(latest?.tps ?? session.avgTps, Boolean(latest?.live))
+  const tpsRaw = latest?.tps ?? session.avgTps
+  const hasTps = tpsRaw != null && Number.isFinite(tpsRaw) && tpsRaw > 0
+  const tpsStr = fmtTps(tpsRaw, Boolean(latest?.live))
   const tpsShort = tpsStr.replace(/ tok\/s$/, ' t/s')
   const tpsTight = tpsShort.replace(/ t\/s$/, 't/s')
   const prefix = showAgentPrefix ? `[${SOURCE_LABELS[session.source].tag}] ` : ''
@@ -344,46 +377,85 @@ export function formatStatusBarText(
   // Orca enforces a 64-character max length on statusBar.update `text`.
   // Step through progressively tighter formats so neither English nor Chinese
   // (with or without agent prefix or cold alert) is ever rejected by the host.
-  const candidates = isCold
-    ? lang === 'en'
-      ? (() => {
-          const turnUnit = turns === 1 ? 'turn' : 'turns'
-          return [
-            `${prefix}${tok} tokens • ⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
-            `${prefix}${tok} tok • ⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
-            `${prefix}${tok} tok • ⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok} tok·⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok} tok·⚠Cold │ ${turns}t │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok}·⚠Cold│${turns}t│${ttftShort}│${tpsTight}`
+  let candidates: string[]
+  if (effectivePreset === 'minimal') {
+    if (isCold) {
+      candidates =
+        lang === 'en'
+          ? hasTps
+            ? [`${prefix}⚠Cold │ ${tpsStr}`, `${prefix}⚠Cold │ ${tpsShort}`, `${prefix}⚠Cold│${tpsTight}`]
+            : [`${prefix}${tok} tok • ⚠Cold`, `${prefix}${tok}·⚠Cold`]
+          : hasTps
+            ? [`${prefix}⚠已过期 │ ${tpsStr}`, `${prefix}⚠已过期 │ ${tpsShort}`, `${prefix}⚠已过期│${tpsTight}`]
+            : [`${prefix}${tok} tok • ⚠已过期`, `${prefix}${tok}·⚠已过期`]
+    } else {
+      candidates = hasTps
+        ? [`${prefix}${tpsStr}`, `${prefix}${tpsShort}`, `${prefix}${tpsTight}`]
+        : [`${prefix}${tok} tokens`, `${prefix}${tok} tok`, `${prefix}${tok}`]
+    }
+  } else if (effectivePreset === 'standard') {
+    candidates = isCold
+      ? lang === 'en'
+        ? [
+            `${prefix}${tok} • ⚠Cold │ ${ttftStr} │ ${tpsStr}`,
+            `${prefix}${tok} • ⚠Cold │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok}·⚠Cold │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok}·⚠Cold│${ttftShort}│${tpsTight}`
           ]
-        })()
-      : [
-          `${prefix}${tok} tokens • ⚠缓存已过 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
-          `${prefix}${tok} tok • ⚠缓存已过 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
-          `${prefix}${tok} tok • ⚠已过期 │ ${turns} 回合 │ ${ttftStr} │ ${tpsShort}`,
-          `${prefix}${tok} tok·⚠已过期 │ ${turns}回合 │ ${ttftStr} │ ${tpsShort}`,
-          `${prefix}${tok}·⚠已过期│${turns}轮│${ttftShort}│${tpsTight}`
-        ]
-    : lang === 'en'
-      ? (() => {
-          const turnUnit = turns === 1 ? 'turn' : 'turns'
-          return [
-            `${prefix}${tok} tokens • ${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
-            `${prefix}${tok} tok • ${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
-            `${prefix}${tok} tok • ${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok} tok·${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok} tok·${cachePct}% cache │ ${turns}t │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok} tok·${cachePct}% │ ${turns}t │ ${ttftStr} │ ${tpsShort}`,
-            `${prefix}${tok}·${cachePct}%│${turns}t│${ttftShort}│${tpsTight}`
+        : [
+            `${prefix}${tok} • ⚠缓存已过 │ ${ttftStr} │ ${tpsStr}`,
+            `${prefix}${tok} • ⚠已过期 │ ${ttftStr} │ ${tpsStr}`,
+            `${prefix}${tok} • ⚠已过期 │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok}·⚠已过期│${ttftShort}│${tpsTight}`
           ]
-        })()
       : [
-          `${prefix}${tok} tokens • ${cachePct}% 缓存 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
-          `${prefix}${tok} tok • ${cachePct}% 缓存 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
-          `${prefix}${tok} tok • ${cachePct}% 缓存 │ ${turns} 回合 │ ${ttftStr} │ ${tpsShort}`,
-          `${prefix}${tok} tok·${cachePct}%缓存 │ ${turns}回合 │ ${ttftStr} │ ${tpsShort}`,
-          `${prefix}${tok}·${cachePct}%│${turns}轮│${ttftShort}│${tpsTight}`
+          `${prefix}${tok} • ${cachePct}% │ ${ttftStr} │ ${tpsStr}`,
+          `${prefix}${tok} • ${cachePct}% │ ${ttftStr} │ ${tpsShort}`,
+          `${prefix}${tok}·${cachePct}% │ ${ttftStr} │ ${tpsShort}`,
+          `${prefix}${tok}·${cachePct}%│${ttftShort}│${tpsTight}`
         ]
+  } else {
+    candidates = isCold
+      ? lang === 'en'
+        ? (() => {
+            const turnUnit = turns === 1 ? 'turn' : 'turns'
+            return [
+              `${prefix}${tok} tokens • ⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
+              `${prefix}${tok} tok • ⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
+              `${prefix}${tok} tok • ⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
+              `${prefix}${tok} tok·⚠Cold │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
+              `${prefix}${tok} tok·⚠Cold │ ${turns}t │ ${ttftStr} │ ${tpsShort}`,
+              `${prefix}${tok}·⚠Cold│${turns}t│${ttftShort}│${tpsTight}`
+            ]
+          })()
+        : [
+            `${prefix}${tok} tokens • ⚠缓存已过 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
+            `${prefix}${tok} tok • ⚠缓存已过 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
+            `${prefix}${tok} tok • ⚠已过期 │ ${turns} 回合 │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok} tok·⚠已过期 │ ${turns}回合 │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok}·⚠已过期│${turns}轮│${ttftShort}│${tpsTight}`
+          ]
+      : lang === 'en'
+        ? (() => {
+            const turnUnit = turns === 1 ? 'turn' : 'turns'
+            return [
+              `${prefix}${tok} tokens • ${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
+              `${prefix}${tok} tok • ${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsStr}`,
+              `${prefix}${tok} tok • ${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
+              `${prefix}${tok} tok·${cachePct}% cache │ ${turns} ${turnUnit} │ ${ttftStr} │ ${tpsShort}`,
+              `${prefix}${tok} tok·${cachePct}% cache │ ${turns}t │ ${ttftStr} │ ${tpsShort}`,
+              `${prefix}${tok} tok·${cachePct}% │ ${turns}t │ ${ttftStr} │ ${tpsShort}`,
+              `${prefix}${tok}·${cachePct}%│${turns}t│${ttftShort}│${tpsTight}`
+            ]
+          })()
+        : [
+            `${prefix}${tok} tokens • ${cachePct}% 缓存 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
+            `${prefix}${tok} tok • ${cachePct}% 缓存 │ ${turns} 回合 │ ${ttftStr} │ ${tpsStr}`,
+            `${prefix}${tok} tok • ${cachePct}% 缓存 │ ${turns} 回合 │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok} tok·${cachePct}%缓存 │ ${turns}回合 │ ${ttftStr} │ ${tpsShort}`,
+            `${prefix}${tok}·${cachePct}%│${turns}轮│${ttftShort}│${tpsTight}`
+          ]
+  }
 
   for (const candidate of candidates) {
     if (candidate.length <= STATUS_BAR_TEXT_MAX_LEN) return candidate

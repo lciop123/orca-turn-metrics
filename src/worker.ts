@@ -40,6 +40,7 @@ import {
 import {
   clampStatusBarText,
   formatStatusBarText,
+  normalizeStatusBarPreset,
   type CacheHealthInfo,
   type ClickOpenMode,
   type HistoryRange,
@@ -49,6 +50,7 @@ import {
   type PluginConfig,
   type ResolvedLanguage,
   type SessionMetrics,
+  type StatusBarPreset,
   type TokenScope,
   type UsageHistoryPayload
 } from './protocol.ts'
@@ -84,6 +86,7 @@ function defaultConfig(): PluginConfig {
     defaultPanelTab: 'history',
     popoverAutoClose: true,
     tokenScope: 'session',
+    statusBarPreset: 'full',
     panelTheme: 'auto',
     language: 'auto',
     showAgentPrefix: false,
@@ -217,6 +220,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         defaultPanelTab: normalizePanelTab(s.defaultPanelTab),
         popoverAutoClose: s.popoverAutoClose !== false,
         tokenScope: normalizeScope(s.tokenScope),
+        statusBarPreset: normalizeStatusBarPreset(s.statusBarPreset),
         panelTheme: normalizeTheme(s.panelTheme),
         language: normalizeLanguage(s.language),
         showAgentPrefix: Boolean(s.showAgentPrefix),
@@ -490,7 +494,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       config.tokenScope,
       config.showAgentPrefix,
       resolvedLanguage,
-      cacheHealth
+      cacheHealth,
+      config.statusBarPreset
     )
     const statusBarTone = computeTone(lastState.active, cacheHealth)
     const nextState: MetricsStatePayload = {
@@ -594,7 +599,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           liveConfig.tokenScope,
           liveConfig.showAgentPrefix,
           resolvedLanguage,
-          cacheHealth
+          cacheHealth,
+          liveConfig.statusBarPreset
         )
         const statusBarTone = computeTone(active, cacheHealth)
 
@@ -726,7 +732,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       state.config.tokenScope,
       state.config.showAgentPrefix,
       state.resolvedLanguage,
-      cacheHealth
+      cacheHealth,
+      state.config.statusBarPreset
     )
     const statusBarTone = computeTone(state.active, cacheHealth)
     return {
@@ -781,7 +788,8 @@ export default function activate(orca: OrcaWorkerApi): void {
               config.tokenScope,
               config.showAgentPrefix,
               resolvedLanguage,
-              cacheHealth
+              cacheHealth,
+              config.statusBarPreset
             )
             lastState = {
               ...lastState,
@@ -809,6 +817,14 @@ export default function activate(orca: OrcaWorkerApi): void {
         config = { ...config, tokenScope: next }
         const immediate = applyConfigToLastState()
         await orca.settings.set('tokenScope', next).catch(() => undefined)
+        return cleanJson(immediate || (await refresh()))
+      }
+      case 'setStatusBarPreset': {
+        await initialSettingsReady
+        const next: StatusBarPreset = normalizeStatusBarPreset(rec.preset)
+        config = { ...config, statusBarPreset: next }
+        const immediate = applyConfigToLastState()
+        await orca.settings.set('statusBarPreset', next).catch(() => undefined)
         return cleanJson(immediate || (await refresh()))
       }
       case 'setTheme': {
@@ -935,6 +951,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     'getHistory',
     'pinSession',
     'setScope',
+    'setStatusBarPreset',
     'setTheme',
     'setLanguage',
     'togglePrefix',
