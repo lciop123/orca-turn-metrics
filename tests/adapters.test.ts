@@ -236,6 +236,7 @@ test('collectAllSessions handles empty or real home directory without throwing',
       popoverAutoClose: true,
       tokenScope: 'session',
       statusBarPreset: 'full',
+      statusBarSections: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed'],
       panelTheme: 'auto',
       language: 'auto',
       showAgentPrefix: false,
@@ -420,7 +421,9 @@ test('parses Hermes Agent state.db (session totals, per-message usage, profiles)
     assert.equal(s1.latestTurn?.ttftMs, 1000)
     // effectiveGenMs = durMs(3000) - ttftMs(1000) = 2000ms => 400 / 2s = 200 tok/s
     assert.equal(Math.round(s1.latestTurn?.tps || 0), 200)
-    assert.match(formatStatusBarText(s1, 'session', true), /^\[HRM\] 10\.4k tokens • 80% 缓存/)
+    const hrmBar = formatStatusBarText(s1, 'session', true)
+    assert.match(hrmBar, /^\[HRM\] 10\.4k (tokens|tok) • 80%.*推理 25%/)
+    assert.ok(hrmBar.length <= 64)
 
     const s2 = dbSessions.find((s) => s.sessionId === 'hermes-sess-2')!
     assert.ok(s2)

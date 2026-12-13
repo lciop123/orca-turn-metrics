@@ -20,6 +20,47 @@ const SOURCE_LABELS = {
 }
 
 const THEME_ORDER = ['auto', 'light', 'dark']
+const STATUS_BAR_SECTIONS = ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed']
+const PRESET_STATUS_BAR_SECTIONS = {
+  minimal: ['speed'],
+  standard: ['tokens', 'cache', 'ttft', 'speed'],
+  full: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed']
+}
+
+function normalizeStatusBarPresetUi(preset) {
+  if (preset === 'minimal' || preset === 'standard' || preset === 'full' || preset === 'custom') {
+    return preset
+  }
+  return 'full'
+}
+
+function normalizeStatusBarSectionsUi(raw) {
+  if (raw === undefined || raw === null) return [...STATUS_BAR_SECTIONS]
+  const allowed = new Set(STATUS_BAR_SECTIONS)
+  const picked = new Set()
+  const list = Array.isArray(raw)
+    ? raw.map((s) => String(s || '').trim().toLowerCase())
+    : typeof raw === 'string'
+      ? raw.split(/[,\s|]+/).map((s) => s.trim().toLowerCase())
+      : []
+  for (const item of list) {
+    if (allowed.has(item)) picked.add(item)
+  }
+  const ordered = STATUS_BAR_SECTIONS.filter((s) => picked.has(s))
+  return ordered.length > 0 ? ordered : ['tokens', 'speed']
+}
+
+function resolveEffectiveSectionsUi(preset, customSections) {
+  if (preset === 'custom') return normalizeStatusBarSectionsUi(customSections)
+  return [...(PRESET_STATUS_BAR_SECTIONS[preset] || PRESET_STATUS_BAR_SECTIONS.full)]
+}
+
+function isPartialSettingsWriteError(err) {
+  if (!err) return false
+  if (err.code === 'PARTIAL_SETTINGS_WRITE' || err.partialWrite === true) return true
+  const msg = typeof err === 'string' ? err : err.message || String(err)
+  return msg.includes('PARTIAL_SETTINGS_WRITE')
+}
 const THEME_SVGS = {
   auto: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5"><circle cx="8" cy="8" r="5.5"/><path d="M8 2.5v11a5.5 5.5 0 0 0 0-11z" fill="currentColor" stroke="none"/></svg>',
   light: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.5M8 13v1.5M1.5 8H3M13 8h1.5M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1"/></svg>',
@@ -572,7 +613,10 @@ let lastAppliedStateSeq = 0
 let pendingLangPref = null
 let settingsNoticeTimer = null
 let settingsNoticeVisible = false
+let settingsNoticeKey = 'settingsSaveFailed'
 let chEditorErrorVisible = false
+let chEditorErrorKey = 'settingsSaveFailed'
+let currentEffectiveSections = [...STATUS_BAR_SECTIONS]
 let launchNoBrowserActive = false
 let colorCanvasCtx = null
 let themeObserver = null
@@ -825,17 +869,28 @@ function applyStaticTranslations() {
 
   const noticeEl = el('settingsNotice')
   if (noticeEl && settingsNoticeVisible) {
-    setTextIfChanged(noticeEl, d.settingsSaveFailed)
+    setTextIfChanged(noticeEl, d[settingsNoticeKey] || d.settingsSaveFailed)
   }
   const chErrEl = el('chEditorError')
   if (chErrEl && chEditorErrorVisible) {
-    setTextIfChanged(chErrEl, d.settingsSaveFailed)
+    setTextIfChanged(chErrEl, d[chEditorErrorKey] || d.settingsSaveFailed)
   }
 
   const presetCtrl = el('presetCtrl')
   if (presetCtrl) {
     setTitleIfChanged(presetCtrl, d.presetTitle)
     setAttrIfChanged(presetCtrl, 'aria-label', d.presetTitle)
+  }
+
+  const sectionCtrl = el('sectionCtrl')
+  if (sectionCtrl) {
+    setTitleIfChanged(sectionCtrl, d.sectionCtrlTitle)
+    setAttrIfChanged(sectionCtrl, 'aria-label', d.sectionCtrlTitle)
+    syncSectionPills(
+      normalizeStatusBarPresetUi(lastState?.config?.statusBarPreset),
+      lastState?.config?.statusBarSections,
+      activeLang
+    )
   }
 
   const mainTabs = el('mainTabs')
@@ -2099,9 +2154,16 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
   return live
 }
 
-function showSettingsNotice(msg) {
+function showSettingsNotice(errOrMsg) {
   const d = I18N.dict(activeLang)
-  const text = msg || d.settingsSaveFailed
+  const key = isPartialSettingsWriteError(errOrMsg)
+    ? 'settingsSavePartialFailed'
+    : 'settingsSaveFailed'
+  settingsNoticeKey = key
+  const text =
+    typeof errOrMsg === 'string' && !errOrMsg.includes('PARTIAL_SETTINGS_WRITE')
+      ? errOrMsg
+      : d[key]
   const noticeEl = el('settingsNotice')
   settingsNoticeVisible = true
   if (noticeEl) {
@@ -2117,6 +2179,7 @@ function showSettingsNotice(msg) {
 
 function clearSettingsNotice() {
   settingsNoticeVisible = false
+  settingsNoticeKey = 'settingsSaveFailed'
   if (settingsNoticeTimer) {
     clearTimeout(settingsNoticeTimer)
     settingsNoticeTimer = null
@@ -2128,12 +2191,16 @@ function clearSettingsNotice() {
   }
 }
 
-function setChEditorError(visible) {
+function setChEditorError(visible, err) {
   chEditorErrorVisible = Boolean(visible)
+  chEditorErrorKey = isPartialSettingsWriteError(err)
+    ? 'settingsSavePartialFailed'
+    : 'settingsSaveFailed'
   const errEl = el('chEditorError')
   if (!errEl) return
   if (chEditorErrorVisible) {
-    setTextIfChanged(errEl, I18N.dict(activeLang).settingsSaveFailed)
+    const d = I18N.dict(activeLang)
+    setTextIfChanged(errEl, d[chEditorErrorKey] || d.settingsSaveFailed)
     setStylePropIfChanged(errEl, 'display', 'block')
   } else {
     setStylePropIfChanged(errEl, 'display', 'none')
@@ -2201,10 +2268,10 @@ async function saveChConfigEditor(resetToDefaults = false) {
     clearSettingsNotice()
     setChConfigEditorOpen(false)
     if (seq === configMutationSeq && next) render(next, { immediate: true })
-  } catch {
+  } catch (err) {
     // Keep editor open with user's edited input values preserved and show clear bilingual error notice
-    setChEditorError(true)
-    showSettingsNotice()
+    setChEditorError(true, err)
+    showSettingsNotice(err)
   }
 }
 
@@ -2504,6 +2571,26 @@ function syncModeButtons(cfg) {
   if (ttlInput) setAttrIfChanged(ttlInput, 'placeholder', d.chFieldWindowPlaceholder)
 }
 
+function syncSectionPills(preset, customSections, lang) {
+  const activeSections = resolveEffectiveSectionsUi(preset, customSections)
+  currentEffectiveSections = activeSections
+  const sectionCtrl = el('sectionCtrl')
+  if (!sectionCtrl) return
+  const d = I18N.dict(lang || activeLang)
+  const activeSet = new Set(activeSections)
+  for (const btn of sectionCtrl.querySelectorAll('button')) {
+    const sec = btn.dataset?.section
+    if (!sec) continue
+    const isOn = activeSet.has(sec)
+    const isLastActive = isOn && activeSections.length <= 1
+    btn.classList.toggle('on', isOn)
+    btn.classList.toggle('is-locked', isLastActive)
+    setAttrIfChanged(btn, 'aria-pressed', isOn ? 'true' : 'false')
+    setAttrIfChanged(btn, 'aria-disabled', isLastActive ? 'true' : 'false')
+    setTitleIfChanged(btn, isLastActive ? d.minOneSectionHint : '')
+  }
+}
+
 function render(state, opts = {}) {
   if (!state) return
   if (
@@ -2579,16 +2666,14 @@ function render(state, opts = {}) {
     btn.classList.toggle('on', btn.dataset.scope === scope)
   }
 
-  const preset =
-    state.config?.statusBarPreset === 'minimal' || state.config?.statusBarPreset === 'standard'
-      ? state.config.statusBarPreset
-      : 'full'
+  const preset = normalizeStatusBarPresetUi(state.config?.statusBarPreset)
   const presetCtrl = el('presetCtrl')
   if (presetCtrl) {
     for (const btn of presetCtrl.querySelectorAll('button')) {
       btn.classList.toggle('on', btn.dataset.preset === preset)
     }
   }
+  syncSectionPills(preset, state.config?.statusBarSections, lang)
 
   const { tokens, cachePct } = pickScope(s, scope)
   const heroDuration = 260
@@ -2690,13 +2775,20 @@ function render(state, opts = {}) {
         const reasStr = fmtTokens(sessReas)
         const outStr = fmtTokens(Math.max(s.totals.output || 0, sessReas))
         setStylePropIfChanged(sReasoningEl, 'display', 'block')
+        sReasoningEl.classList.remove('is-unreported')
         setTextIfChanged(sReasoningEl, I18N.formatReasoningSummary(reasStr, reasPct, lang))
         setTitleIfChanged(
           sReasoningEl,
           I18N.formatReasoningSummaryTitle(reasStr, outStr, reasPct, lang)
         )
+      } else if ((s.totals.output || 0) > 0 || (s.turnCount || 0) > 0) {
+        setStylePropIfChanged(sReasoningEl, 'display', 'block')
+        sReasoningEl.classList.add('is-unreported')
+        setTextIfChanged(sReasoningEl, d.reasoningNotLogged)
+        setTitleIfChanged(sReasoningEl, d.reasoningNotLoggedTitle)
       } else {
         setStylePropIfChanged(sReasoningEl, 'display', 'none')
+        sReasoningEl.classList.remove('is-unreported')
         setTextIfChanged(sReasoningEl, '')
         setTitleIfChanged(sReasoningEl, '')
       }
@@ -2738,6 +2830,7 @@ function render(state, opts = {}) {
     const sReasoningEmpty = el('sReasoning')
     if (sReasoningEmpty) {
       setStylePropIfChanged(sReasoningEmpty, 'display', 'none')
+      sReasoningEmpty.classList.remove('is-unreported')
       setTextIfChanged(sReasoningEmpty, '')
       setTitleIfChanged(sReasoningEmpty, '')
     }
@@ -3054,8 +3147,8 @@ async function init() {
       const next = await bridge.request('setClickOpenMode', { mode: nextMode })
       clearSettingsNotice()
       if (seq === configMutationSeq && next) render(next)
-    } catch {
-      showSettingsNotice()
+    } catch (err) {
+      showSettingsNotice(err)
       if (seq === configMutationSeq && lastState) {
         render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
       }
@@ -3123,8 +3216,8 @@ async function init() {
       const updated = await bridge.request('setScope', { scope: nextScope })
       clearSettingsNotice()
       if (seq === configMutationSeq && updated) render(updated, { immediate: true })
-    } catch {
-      showSettingsNotice()
+    } catch (err) {
+      showSettingsNotice(err)
       if (seq === configMutationSeq && lastState) {
         render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
       }
@@ -3136,17 +3229,56 @@ async function init() {
     presetCtrlEl.addEventListener('click', async (ev) => {
       const btn = ev.target.closest('button[data-preset]')
       if (!btn || !bridge.canRequest()) return
-      const nextPreset = btn.dataset.preset
+      const nextPreset = normalizeStatusBarPresetUi(btn.dataset.preset)
       const seq = ++configMutationSeq
       for (const b of presetCtrlEl.querySelectorAll('button')) {
         b.classList.toggle('on', b.dataset.preset === nextPreset)
       }
+      syncSectionPills(nextPreset, lastState?.config?.statusBarSections, activeLang)
       try {
         const updated = await bridge.request('setStatusBarPreset', { preset: nextPreset })
         clearSettingsNotice()
         if (seq === configMutationSeq && updated) render(updated, { immediate: true })
-      } catch {
-        showSettingsNotice()
+      } catch (err) {
+        showSettingsNotice(err)
+        if (seq === configMutationSeq && lastState) {
+          render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
+        }
+      }
+    })
+  }
+
+  const sectionCtrlEl = el('sectionCtrl')
+  if (sectionCtrlEl) {
+    sectionCtrlEl.addEventListener('click', async (ev) => {
+      const btn = ev.target.closest('button[data-section]')
+      if (!btn || !bridge.canRequest()) return
+      const targetSec = btn.dataset.section
+      if (!STATUS_BAR_SECTIONS.includes(targetSec)) return
+      const activeSet = new Set(currentEffectiveSections)
+      if (activeSet.has(targetSec)) {
+        if (activeSet.size <= 1) return
+        activeSet.delete(targetSec)
+      } else {
+        activeSet.add(targetSec)
+      }
+      const nextSections = STATUS_BAR_SECTIONS.filter((s) => activeSet.has(s))
+      const seq = ++configMutationSeq
+      if (presetCtrlEl) {
+        for (const b of presetCtrlEl.querySelectorAll('button')) {
+          b.classList.toggle('on', b.dataset.preset === 'custom')
+        }
+      }
+      syncSectionPills('custom', nextSections, activeLang)
+      try {
+        const updated = await bridge.request('setStatusBarSections', {
+          preset: 'custom',
+          sections: nextSections
+        })
+        clearSettingsNotice()
+        if (seq === configMutationSeq && updated) render(updated, { immediate: true })
+      } catch (err) {
+        showSettingsNotice(err)
         if (seq === configMutationSeq && lastState) {
           render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
         }
@@ -3162,8 +3294,8 @@ async function init() {
       const updated = await bridge.request('togglePrefix', { show: nextShow })
       clearSettingsNotice()
       if (seq === configMutationSeq && updated) render(updated, { immediate: true })
-    } catch {
-      showSettingsNotice()
+    } catch (err) {
+      showSettingsNotice(err)
       if (seq === configMutationSeq && lastState) {
         render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
       }
@@ -3180,8 +3312,8 @@ async function init() {
         const next = await bridge.request('setCacheExpiryWarningEnabled', { enabled: nextEnabled })
         clearSettingsNotice()
         if (seq === configMutationSeq && next) render(next, { immediate: true })
-      } catch {
-        showSettingsNotice()
+      } catch (err) {
+        showSettingsNotice(err)
         if (seq === configMutationSeq && lastState) {
           render(lastState, { immediate: true, preserveClockOffset: true, forceStateSeq: true })
         }

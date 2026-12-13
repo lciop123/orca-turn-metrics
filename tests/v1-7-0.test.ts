@@ -40,14 +40,19 @@ import { buildUsageHistory } from '../src/history.ts'
 import { buildStatusBarTooltip } from '../src/i18n.ts'
 import {
   ALL_SOURCES,
+  ALL_STATUS_BAR_SECTIONS,
   STATUS_BAR_TEXT_MAX_LEN,
   STATUS_BAR_TOOLTIP_MAX_LEN,
   calcReasoningPct,
   formatStatusBarText,
   normalizeStatusBarPreset,
+  normalizeStatusBarSections,
+  resolveEffectiveStatusBarSections,
+  serializeStatusBarSections,
   type MetricsStatePayload,
   type SessionMetrics,
-  type StatusBarPreset
+  type StatusBarPreset,
+  type StatusBarSection
 } from '../src/protocol.ts'
 import activate, { deactivate } from '../src/worker.ts'
 
@@ -1245,7 +1250,7 @@ test('Live Session UI displays reasoning tokens & ratio when present, hides when
     rpcCalls.some((c) => c.name === 'setStatusBarPreset' && c.input?.preset === 'minimal')
   )
 
-  // Render in ZH with reasoning === 0 -> hides reasoning cleanly
+  // Render in ZH with reasoning === 0 -> shows muted "not logged" hint on summary, keeps per-turn badge hidden
   const sessNoReas = makeSession({
     totals: { ...sessWithReas.totals, reasoning: 0 },
     turns: [{ ...sessWithReas.turns[1] }]
@@ -1277,8 +1282,43 @@ test('Live Session UI displays reasoning tokens & ratio when present, hides when
     },
     { immediate: true }
   )
-  assert.equal(getEl('sReasoning').style.display, 'none')
+  assert.equal(getEl('sReasoning').style.display, 'block')
+  assert.equal(getEl('sReasoning').textContent, '该会话未单独上报思考 Token')
+  assert.equal(getEl('sReasoning').classList.contains('is-unreported'), true)
+  assert.ok(getEl('sReasoning').title.length > 0)
   assert.equal(getEl('turnList').children[0]._refs.reasBadge.style.display, 'none')
+
+  // When no session is active, #sReasoning hides cleanly and clears its tooltip
+  ui.render(
+    {
+      updatedAt: Date.now(),
+      focusedWorkspace: null,
+      config: {
+        clickOpenMode: 'sidebar',
+        defaultPanelTab: 'live',
+        popoverAutoClose: true,
+        tokenScope: 'session',
+        statusBarPreset: 'minimal',
+        panelTheme: 'dark',
+        language: 'zh',
+        showAgentPrefix: false,
+        enableCacheExpiryWarning: true
+      },
+      resolvedLanguage: 'zh',
+      selectedKey: null,
+      pinnedKey: null,
+      followMode: 'empty-chat',
+      active: null,
+      cacheHealth: null,
+      sessions: [],
+      statusBarText: '0 tokens',
+      statusBarTone: 'neutral'
+    },
+    { immediate: true }
+  )
+  assert.equal(getEl('sReasoning').style.display, 'none')
+  assert.equal(getEl('sReasoning').title, '')
+  assert.equal(getEl('sReasoning').classList.contains('is-unreported'), false)
   ui.disposePanel()
 })
 
@@ -2404,5 +2444,761 @@ test('Round-2 P2 #5 & #6: panel catches save errors preserving edited form value
     assert.equal(getEl('settingsNotice').style.display, 'block')
   } finally {
     sandbox.TurnMetricsUI.disposePanel()
+  }
+})
+
+// ========== Owner Preview Enhancements + Final P2 / Nit Cleanup Tests ==========
+
+test('Item #1 & #2: status bar reasoning ratio segment matches tokenScope and custom 6-section selection formats cleanly', () => {
+  const s = makeSession({
+    source: 'codex',
+    totals: {
+      input: 1000,
+      cached: 9000,
+      output: 500,
+      reasoning: 250, // 50% in session scope
+      totalTokens: 10500,
+      cachePct: 90
+    },
+    latestContext: {
+      input: 200,
+      cached: 1800,
+      output: 400,
+      reasoning: 100, // 25% in context scope
+      totalTokens: 2400,
+      cachePct: 90
+    },
+    latestTurn: {
+      index: 4,
+      startedAt: 1_700_000_000_000,
+      endedAt: 1_700_000_004_000,
+      durationMs: 4000,
+      ttftMs: 1200,
+      tps: 126.8,
+      input: 300,
+      cached: 2700,
+      cacheWrite: 0,
+      output: 200,
+      reasoning: 150, // 75% in turn scope
+      totalTokens: 3200
+    }
+  })
+
+  // Reasoning ratio matches active tokenScope
+  assert.match(formatStatusBarText(s, 'session', false, 'zh', null, 'full'), /推理 50%/)
+  assert.match(formatStatusBarText(s, 'session', false, 'en', null, 'full'), /Reas 50%/)
+  assert.match(formatStatusBarText(s, 'turn', false, 'zh', null, 'full'), /推理 75%/)
+  assert.match(formatStatusBarText(s, 'turn', false, 'en', null, 'full'), /Reas 75%/)
+  assert.match(formatStatusBarText(s, 'context', false, 'zh', null, 'full'), /推理 25%/)
+  assert.match(formatStatusBarText(s, 'context', false, 'en', null, 'full'), /Reas 25%/)
+
+  // When reasoning === 0: full preset omits reasoning, custom preset with reasoning ON displays '推理 --' / 'Reas --'
+  const sNoReas = makeSession({
+    source: 'antigravity',
+    totals: { input: 1000, cached: 9000, output: 500, reasoning: 0, totalTokens: 10500, cachePct: 90 },
+    latestContext: { input: 200, cached: 1800, output: 400, reasoning: 0, totalTokens: 2400, cachePct: 90 },
+    latestTurn: {
+      index: 2,
+      startedAt: 1_700_000_000_000,
+      endedAt: 1_700_000_004_000,
+      durationMs: 4000,
+      ttftMs: 1200,
+      tps: 126.8,
+      input: 300,
+      cached: 2700,
+      cacheWrite: 0,
+      output: 200,
+      reasoning: 0,
+      totalTokens: 3200
+    }
+  })
+  const fullNoReasZh = formatStatusBarText(sNoReas, 'session', false, 'zh', null, 'full')
+  const fullNoReasEn = formatStatusBarText(sNoReas, 'session', false, 'en', null, 'full')
+  assert.doesNotMatch(fullNoReasZh, /推理/)
+  assert.doesNotMatch(fullNoReasEn, /Reas/)
+
+  const customReasOnlyZh = formatStatusBarText(sNoReas, 'session', false, 'zh', null, 'custom', ['reasoning'])
+  const customReasOnlyEn = formatStatusBarText(sNoReas, 'session', false, 'en', null, 'custom', ['reasoning'])
+  assert.equal(customReasOnlyZh, '推理 --')
+  assert.equal(customReasOnlyEn, 'Reas --')
+
+  // Free section combinations: tokens-only, cache-only, tokens+cache, reasoning+speed, zero dangling dots/pipes
+  assert.equal(formatStatusBarText(s, 'session', false, 'en', null, 'custom', ['tokens']), '10.5k tokens')
+  assert.equal(formatStatusBarText(s, 'session', false, 'en', null, 'custom', ['cache']), '90% cache')
+  assert.equal(formatStatusBarText(s, 'session', false, 'zh', null, 'custom', ['cache']), '90% 缓存')
+  assert.equal(
+    formatStatusBarText(s, 'session', false, 'en', null, 'custom', ['tokens', 'cache']),
+    '10.5k tokens • 90% cache'
+  )
+  assert.equal(
+    formatStatusBarText(s, 'session', false, 'zh', null, 'custom', ['reasoning', 'speed']),
+    '推理 50% │ 126.8 tok/s'
+  )
+  assert.equal(
+    formatStatusBarText(s, 'session', false, 'en', null, 'custom', ['reasoning', 'speed']),
+    'Reas 50% │ 126.8 tok/s'
+  )
+
+  // Undefined defaults to all 6 sections; empty / invalid sections safely fall back to tokens+speed (never blank)
+  assert.deepEqual(normalizeStatusBarSections(undefined), [...ALL_STATUS_BAR_SECTIONS])
+  assert.deepEqual(normalizeStatusBarSections(''), ['tokens', 'speed'])
+  assert.deepEqual(normalizeStatusBarSections(['bogus' as any]), ['tokens', 'speed'])
+  assert.equal(serializeStatusBarSections(['speed', 'tokens', 'speed']), 'tokens,speed')
+  assert.deepEqual(resolveEffectiveStatusBarSections('standard', ['tokens']), [
+    'tokens',
+    'cache',
+    'ttft',
+    'speed'
+  ])
+  assert.deepEqual(resolveEffectiveStatusBarSections('custom', ['reasoning', 'speed']), [
+    'reasoning',
+    'speed'
+  ])
+  assert.equal(normalizeStatusBarPreset('custom'), 'custom')
+
+  // Stress 64-char limit + zero CJK in EN with prefix + all 6 sections + cold alert
+  const cold = computeCacheHealth(
+    { ...s, updatedAt: Date.now() - 20 * 60_000, running: false },
+    { nowMs: Date.now(), cacheTtlMinutes: 5, compactRecommendK: 5 }
+  )
+  const combos: StatusBarSection[][] = [
+    [...ALL_STATUS_BAR_SECTIONS],
+    ['tokens', 'reasoning', 'ttft', 'speed'],
+    ['cache', 'reasoning', 'turns'],
+    ['reasoning']
+  ]
+  for (const lang of ['en', 'zh'] as const) {
+    for (const secs of combos) {
+      const bar = formatStatusBarText(s, 'session', true, lang, cold, 'custom', secs)
+      assert.ok(bar.length > 0 && bar.length <= STATUS_BAR_TEXT_MAX_LEN, `len=${bar.length}: ${bar}`)
+      assert.ok(!bar.startsWith('│') && !bar.endsWith('│') && !bar.includes('• │'), `dangling sep: ${bar}`)
+      if (lang === 'en') assert.doesNotMatch(bar, CJK_RE, `CJK in EN: ${bar}`)
+    }
+  }
+})
+
+test('Item #2 & #3: panel section pills toggle to custom, guard last active section, and show unreported reasoning hint in EN/ZH', async () => {
+  const repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const i18nCode = fs.readFileSync(path.join(repoDir, 'panel', 'i18n.js'), 'utf8')
+  const appCode = fs.readFileSync(path.join(repoDir, 'panel', 'app.js'), 'utf8')
+
+  const makeNode = (id = '') => {
+    const classes = new Set<string>()
+    const attrs = new Map<string, string>()
+    const listeners = new Map<string, Array<(ev: any) => void>>()
+    const node: any = {
+      id,
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      value: '',
+      checked: false,
+      style: { setProperty: () => undefined },
+      dataset: {},
+      children: [] as any[],
+      className: '',
+      parentNode: null as any,
+      classList: {
+        add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+        remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+        toggle: (c: string, force?: boolean) => {
+          const on = force === undefined ? !classes.has(c) : Boolean(force)
+          if (on) classes.add(c)
+          else classes.delete(c)
+          return on
+        },
+        contains: (c: string) => classes.has(c)
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => attrs.delete(k),
+      addEventListener: (ev: string, fn: (e: any) => void) => {
+        const list = listeners.get(ev) || []
+        list.push(fn)
+        listeners.set(ev, list)
+      },
+      dispatch: async (ev: string, payload: any = {}) => {
+        for (const fn of [...(listeners.get(ev) || [])]) await fn(payload)
+      },
+      querySelectorAll: () => node.children,
+      appendChild: (c: any) => {
+        c.parentNode = node
+        node.children.push(c)
+        return c
+      },
+      insertBefore: (c: any, ref: any) => {
+        c.parentNode = node
+        const idx = ref ? node.children.indexOf(ref) : -1
+        if (idx >= 0) node.children.splice(idx, 0, c)
+        else node.children.push(c)
+        return c
+      },
+      remove: () => {
+        if (!node.parentNode) return
+        const idx = node.parentNode.children.indexOf(node)
+        if (idx >= 0) node.parentNode.children.splice(idx, 1)
+        node.parentNode = null
+      }
+    }
+    return node
+  }
+
+  const elements = new Map<string, any>()
+  const getEl = (id: string) => {
+    let n = elements.get(id)
+    if (!n) {
+      n = makeNode(id)
+      elements.set(id, n)
+    }
+    return n
+  }
+
+  const presetCtrl = getEl('presetCtrl')
+  for (const p of ['minimal', 'standard', 'full', 'custom']) {
+    const b = makeNode(`preset-${p}`)
+    b.dataset.preset = p
+    b.closest = () => b
+    presetCtrl.appendChild(b)
+  }
+
+  const sectionCtrl = getEl('sectionCtrl')
+  const sectionButtons = new Map<string, any>()
+  for (const sec of ALL_STATUS_BAR_SECTIONS) {
+    const b = makeNode(`sec-${sec}`)
+    b.dataset.section = sec
+    b.closest = () => b
+    sectionCtrl.appendChild(b)
+    sectionButtons.set(sec, b)
+  }
+
+  const rpcCalls: Array<{ name: string; input: any }> = []
+  let nextSeq = 1
+  const sessNoReas = makeSession({
+    source: 'antigravity',
+    totals: { input: 1000, cached: 3000, output: 400, reasoning: 0, totalTokens: 4400, cachePct: 75 },
+    turns: [
+      {
+        index: 1,
+        startedAt: Date.now() - 5000,
+        endedAt: Date.now() - 2000,
+        durationMs: 3000,
+        ttftMs: 500,
+        tps: 160,
+        usage: { input: 1000, cached: 3000, output: 400, reasoning: 0, totalTokens: 4400, cachePct: 75 }
+      }
+    ]
+  })
+  const buildState = (preset: StatusBarPreset, sections: StatusBarSection[], lang: 'en' | 'zh', active: SessionMetrics | null) => ({
+    updatedAt: Date.now(),
+    stateSeq: nextSeq++,
+    focusedWorkspace: null,
+    config: {
+      clickOpenMode: 'sidebar',
+      defaultPanelTab: 'live',
+      popoverAutoClose: true,
+      tokenScope: 'session',
+      statusBarPreset: preset,
+      statusBarSections: sections,
+      panelTheme: 'dark',
+      language: lang,
+      showAgentPrefix: false,
+      enableCacheExpiryWarning: true
+    },
+    resolvedLanguage: lang,
+    selectedKey: active?.key || null,
+    pinnedKey: null,
+    followMode: active ? 'workspace-recent' : 'empty-chat',
+    active,
+    cacheHealth: null,
+    sessions: active ? [active] : [],
+    statusBarText: formatStatusBarText(active, 'session', false, lang, null, preset, sections),
+    statusBarTone: 'accent'
+  })
+
+  let serverFailPartial = false
+  const docEl = makeNode('html')
+  const sandbox: any = {
+    URLSearchParams,
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    JSON,
+    Intl,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => undefined,
+    performance: { now: () => 0 },
+    matchMedia: () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }),
+    navigator: { language: 'en-US', languages: ['en-US'] },
+    localStorage: { getItem: () => null, setItem: () => undefined },
+    getComputedStyle: () => ({ getPropertyValue: () => '', visibility: 'visible', color: 'rgb(0,0,0)' }),
+    document: {
+      documentElement: docEl,
+      title: '',
+      hidden: false,
+      visibilityState: 'visible',
+      body: makeNode('body'),
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      createElement: () => makeNode(),
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined
+    },
+    orca: {
+      locale: 'en-US',
+      on: () => ({ dispose() {} }),
+      plugin: {
+        on: () => ({ dispose() {} }),
+        request: async (name: string, input: any) => {
+          rpcCalls.push({ name, input })
+          if (serverFailPartial) {
+            throw new Error('PARTIAL_SETTINGS_WRITE: disk_full')
+          }
+          if (name === 'getState') return buildState('full', [...ALL_STATUS_BAR_SECTIONS], 'en', sessNoReas)
+          if (name === 'setStatusBarSections') {
+            return buildState('custom', input.sections, 'en', sessNoReas)
+          }
+          return buildState('full', [...ALL_STATUS_BAR_SECTIONS], 'en', sessNoReas)
+        }
+      }
+    },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    location: { search: '' },
+    innerWidth: 360,
+    innerHeight: 600
+  }
+  sandbox.window = sandbox
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(i18nCode, sandbox, { filename: 'panel/i18n.js' })
+  vm.runInNewContext(appCode, sandbox, { filename: 'panel/app.js' })
+  try {
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Item #3 in EN: reasoning === 0 on active session shows muted "Reasoning tokens not logged"
+    assert.equal(getEl('sReasoning').style.display, 'block')
+    assert.equal(getEl('sReasoning').textContent, 'Reasoning tokens not logged')
+    assert.equal(getEl('sReasoning').classList.contains('is-unreported'), true)
+    assert.doesNotMatch(getEl('sReasoning').title, CJK_RE)
+
+    // Clicking 'turns' pill toggles it off, switches preset to 'custom', and calls setStatusBarSections
+    await sectionCtrl.dispatch('click', { target: sectionButtons.get('turns') })
+    const call = rpcCalls.find((c) => c.name === 'setStatusBarSections')
+    assert.ok(call)
+    assert.equal(call.input.preset, 'custom')
+    assert.deepEqual(Array.from(call.input.sections), ['tokens', 'cache', 'reasoning', 'ttft', 'speed'])
+    assert.equal(presetCtrl.children[3].classList.contains('on'), true)
+    assert.equal(sectionButtons.get('turns').classList.contains('on'), false)
+
+    // Render with only 1 active section ('speed') -> locked, clicking it does NOT dispatch RPC
+    sandbox.TurnMetricsUI.render(buildState('custom', ['speed'], 'en', sessNoReas), { immediate: true })
+    assert.equal(sectionButtons.get('speed').getAttribute('aria-disabled'), 'true')
+    const countBefore = rpcCalls.length
+    await sectionCtrl.dispatch('click', { target: sectionButtons.get('speed') })
+    assert.equal(rpcCalls.length, countBefore)
+
+    // Item #7 partial write failure shows distinct notice (not "Previous values restored") in EN & ZH
+    serverFailPartial = true
+    await sectionCtrl.dispatch('click', { target: sectionButtons.get('tokens') })
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(getEl('settingsNotice').style.display, 'block')
+    assert.match(getEl('settingsNotice').textContent, /rollback failed/)
+    assert.doesNotMatch(getEl('settingsNotice').textContent, /Previous values restored/)
+
+    sandbox.TurnMetricsUI.applyPanelLanguage('zh', 'zh')
+    assert.match(getEl('settingsNotice').textContent, /回滚失败/)
+    assert.doesNotMatch(getEl('settingsNotice').textContent, /已恢复原设置/)
+  } finally {
+    sandbox.TurnMetricsUI.disposePanel()
+  }
+})
+
+test('Item #4 (Nit): Chinese running cache freshness tooltip includes 预计复用', () => {
+  const now = Date.now()
+  const base = makeSession()
+  const s = makeSession({
+    running: true,
+    updatedAt: now,
+    latestTurn: { ...base.latestTurn!, startedAt: now - 2000, endedAt: now, live: true }
+  })
+  const health = computeCacheHealth(s, { nowMs: now, cacheTtlMinutes: 5, compactRecommendK: 120 })
+  assert.equal(health.status, 'running')
+  const tipZh = buildStatusBarTooltip(s, 'session', 'workspace-active', 'sidebar', 'repo', 'zh', health)
+  assert.match(tipZh, /预计复用/)
+})
+
+test('Item #5 (P2): stale in-flight syncSettings() resolving after newer setStatusBarPreset + onDidChange is discarded', async () => {
+  const settingsStore: Record<string, unknown> = {
+    language: 'en',
+    statusBarPreset: 'full',
+    enableAntigravity: false,
+    enableClaude: false,
+    enableCodex: false,
+    enableOpenCode: false,
+    enableGemini: false,
+    enablePi: false,
+    enableHermes: false
+  }
+  const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const settingsListeners: Array<() => void> = []
+  let getCallCount = 0
+  let releaseSlowGet: ((val: Record<string, unknown>) => void) | null = null
+
+  const mockOrca: any = {
+    api: { major: 1, minor: 10 },
+    settings: {
+      get: () => {
+        getCallCount++
+        if (getCallCount === 2) {
+          // 2nd call (triggered by first onDidChange) resolves late with stale 'full'
+          return new Promise<Record<string, unknown>>((resolve) => {
+            releaseSlowGet = resolve
+          })
+        }
+        return Promise.resolve({ ...settingsStore })
+      },
+      set: async (k: string, v: unknown) => {
+        settingsStore[k] = v
+      },
+      onDidChange: (fn: () => void) => {
+        settingsListeners.push(fn)
+        return { dispose() {} }
+      }
+    },
+    panels: {
+      handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+        rpcHandlers.set(name, fn)
+        return { dispose() {} }
+      },
+      post: () => undefined
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    host: { has: () => false, call: async () => ({}) },
+    log: () => undefined
+  }
+
+  activate(mockOrca)
+  try {
+    const getState = rpcHandlers.get('getState')!
+    const setPreset = rpcHandlers.get('setStatusBarPreset')!
+    await getState(undefined)
+
+    // Start slow onDidChange read (call #2) while store still has 'full'
+    for (const fn of settingsListeners) fn()
+    assert.ok(releaseSlowGet, 'expected slow settings.get() to be in flight')
+
+    // Meanwhile user switches preset to 'standard' and persists it
+    const updated = (await setPreset({ preset: 'standard' })) as MetricsStatePayload
+    assert.equal(updated.config.statusBarPreset, 'standard')
+
+    // Now the stale earlier settings.get() resolves with old 'full'
+    releaseSlowGet!({ ...settingsStore, statusBarPreset: 'full' })
+    await new Promise((r) => setTimeout(r, 30))
+
+    // Must remain 'standard', NOT overwritten by stale 'full'
+    const after = (await getState(undefined)) as MetricsStatePayload
+    assert.equal(after.config.statusBarPreset, 'standard')
+  } finally {
+    deactivate()
+  }
+})
+
+test('Item #6 (P2): concurrent partial setCacheExpiryConfig patches evaluate against latest config and preserve both fields', async () => {
+  const settingsStore: Record<string, unknown> = {
+    language: 'en',
+    cacheTtlMinutes: 15,
+    compactRecommendK: 120,
+    enableAntigravity: false,
+    enableClaude: false,
+    enableCodex: false,
+    enableOpenCode: false,
+    enableGemini: false,
+    enablePi: false,
+    enableHermes: false
+  }
+  const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const writeLog: Array<[string, unknown]> = []
+
+  const mockOrca: any = {
+    api: { major: 1, minor: 10 },
+    settings: {
+      get: async () => ({ ...settingsStore }),
+      set: async (k: string, v: unknown) => {
+        await new Promise((r) => setTimeout(r, 15))
+        writeLog.push([k, v])
+        settingsStore[k] = v
+      },
+      onDidChange: () => ({ dispose() {} })
+    },
+    panels: {
+      handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+        rpcHandlers.set(name, fn)
+        return { dispose() {} }
+      },
+      post: () => undefined
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    host: { has: () => false, call: async () => ({}) },
+    log: () => undefined
+  }
+
+  activate(mockOrca)
+  try {
+    const getState = rpcHandlers.get('getState')!
+    const setCache = rpcHandlers.get('setCacheExpiryConfig')!
+    const initial = (await getState(undefined)) as MetricsStatePayload
+    assert.equal(initial.config.cacheTtlMinutes, 15)
+    assert.equal(initial.config.compactRecommendK, 120)
+
+    // Fire two concurrent partial patches: TTL=20 and compactRecommendK=130
+    const p1 = setCache({ cacheTtlMinutes: 20 }) as Promise<MetricsStatePayload>
+    const p2 = setCache({ compactRecommendK: 130 }) as Promise<MetricsStatePayload>
+    const [r1, r2] = await Promise.all([p1, p2])
+
+    assert.equal(r1.config.cacheTtlMinutes, 20)
+    assert.equal(r1.config.compactRecommendK, 120)
+    assert.equal(r2.config.cacheTtlMinutes, 20)
+    assert.equal(r2.config.compactRecommendK, 130)
+    assert.equal(settingsStore.cacheTtlMinutes, 20)
+    assert.equal(settingsStore.compactRecommendK, 130)
+    // Only the requested keys were written (2 writes total, not 4!)
+    assert.deepEqual(writeLog, [
+      ['cacheTtlMinutes', 20],
+      ['compactRecommendK', 130]
+    ])
+  } finally {
+    deactivate()
+  }
+})
+
+test('Item #7 (P2): multi-key write 2nd-key failure rolls back cleanly when rollback succeeds, and surfaces PARTIAL_SETTINGS_WRITE when rollback fails', async () => {
+  // Case A: 2nd key fails, rollback of 1st key succeeds
+  {
+    const settingsStore: Record<string, unknown> = {
+      language: 'en',
+      cacheTtlMinutes: 15,
+      compactRecommendK: 120,
+      enableAntigravity: false,
+      enableClaude: false,
+      enableCodex: false,
+      enableOpenCode: false,
+      enableGemini: false,
+      enablePi: false,
+      enableHermes: false
+    }
+    const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+    const mockOrca: any = {
+      api: { major: 1, minor: 10 },
+      settings: {
+        get: async () => ({ ...settingsStore }),
+        set: async (k: string, v: unknown) => {
+          if (k === 'compactRecommendK') throw new Error('second_key_fail')
+          settingsStore[k] = v
+        },
+        onDidChange: () => ({ dispose() {} })
+      },
+      panels: {
+        handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+          rpcHandlers.set(name, fn)
+          return { dispose() {} }
+        },
+        post: () => undefined
+      },
+      commands: { register: () => ({ dispose() {} }) },
+      events: { on: () => ({ dispose() {} }) },
+      host: { has: () => false, call: async () => ({}) },
+      log: () => undefined
+    }
+
+    activate(mockOrca)
+    try {
+      const getState = rpcHandlers.get('getState')!
+      const setCache = rpcHandlers.get('setCacheExpiryConfig')!
+      await getState(undefined)
+
+      await assert.rejects(
+        () => setCache({ cacheTtlMinutes: 30, compactRecommendK: 200 }),
+        (err: any) => {
+          assert.match(String(err.message), /second_key_fail/)
+          assert.notEqual(err.code, 'PARTIAL_SETTINGS_WRITE')
+          return true
+        }
+      )
+      assert.equal(settingsStore.cacheTtlMinutes, 15, '1st key must be rolled back to 15')
+      const stateAfter = (await getState(undefined)) as MetricsStatePayload
+      assert.equal(stateAfter.config.cacheTtlMinutes, 15)
+      assert.equal(stateAfter.config.compactRecommendK, 120)
+    } finally {
+      deactivate()
+    }
+  }
+
+  // Case B: 2nd key fails AND rollback of 1st key ALSO fails
+  {
+    const settingsStore: Record<string, unknown> = {
+      language: 'en',
+      statusBarPreset: 'full',
+      statusBarSections: 'tokens,cache,reasoning,turns,ttft,speed',
+      enableAntigravity: false,
+      enableClaude: false,
+      enableCodex: false,
+      enableOpenCode: false,
+      enableGemini: false,
+      enablePi: false,
+      enableHermes: false
+    }
+    const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+    let presetSetCount = 0
+    const mockOrca: any = {
+      api: { major: 1, minor: 10 },
+      settings: {
+        get: async () => ({ ...settingsStore }),
+        set: async (k: string, v: unknown) => {
+          if (k === 'statusBarPreset') {
+            presetSetCount++
+            if (presetSetCount === 2) throw new Error('rollback_fail')
+            settingsStore[k] = v
+            return
+          }
+          if (k === 'statusBarSections') throw new Error('second_key_fail')
+          settingsStore[k] = v
+        },
+        onDidChange: () => ({ dispose() {} })
+      },
+      panels: {
+        handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+          rpcHandlers.set(name, fn)
+          return { dispose() {} }
+        },
+        post: () => undefined
+      },
+      commands: { register: () => ({ dispose() {} }) },
+      events: { on: () => ({ dispose() {} }) },
+      host: { has: () => false, call: async () => ({}) },
+      log: () => undefined
+    }
+
+    activate(mockOrca)
+    try {
+      const getState = rpcHandlers.get('getState')!
+      const setSections = rpcHandlers.get('setStatusBarSections')!
+      await getState(undefined)
+
+      await assert.rejects(
+        () => setSections({ preset: 'custom', sections: ['tokens', 'speed'] }),
+        (err: any) => {
+          assert.equal(err.code, 'PARTIAL_SETTINGS_WRITE')
+          assert.match(String(err.message), /PARTIAL_SETTINGS_WRITE/)
+          return true
+        }
+      )
+      // Worker config must reflect what ACTUALLY persisted: preset='custom', sections=original 6
+      const stateAfter = (await getState(undefined)) as MetricsStatePayload
+      assert.equal(stateAfter.config.statusBarPreset, 'custom')
+      assert.deepEqual(stateAfter.config.statusBarSections, [...ALL_STATUS_BAR_SECTIONS])
+    } finally {
+      deactivate()
+    }
+  }
+})
+
+test('Item #8 (P2): deactivate() while writes are queued stops follow-up settings.set calls and post-deactivate broadcasts', async () => {
+  const settingsStore: Record<string, unknown> = {
+    language: 'en',
+    statusBarPreset: 'full',
+    enableAntigravity: false,
+    enableClaude: false,
+    enableCodex: false,
+    enableOpenCode: false,
+    enableGemini: false,
+    enablePi: false,
+    enableHermes: false
+  }
+  const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+  const writeLog: Array<[string, unknown]> = []
+  let broadcastsAfterDeactivate = 0
+  let statusUpdatesAfterDeactivate = 0
+  let deactivated = false
+  let releaseFirstWrite: (() => void) | null = null
+
+  const mockOrca: any = {
+    api: { major: 1, minor: 10 },
+    settings: {
+      get: async () => ({ ...settingsStore }),
+      set: async (k: string, v: unknown) => {
+        writeLog.push([k, v])
+        if (writeLog.length === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstWrite = resolve
+          })
+        }
+        settingsStore[k] = v
+      },
+      onDidChange: () => ({ dispose() {} })
+    },
+    panels: {
+      handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+        rpcHandlers.set(name, fn)
+        return { dispose() {} }
+      },
+      post: () => {
+        if (deactivated) broadcastsAfterDeactivate++
+      }
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    host: {
+      has: (m: string) => m === 'statusBar.update',
+      call: async (m: string) => {
+        if (m === 'statusBar.update' && deactivated) statusUpdatesAfterDeactivate++
+        return { ok: true }
+      }
+    },
+    log: () => undefined
+  }
+
+  activate(mockOrca)
+  try {
+    const getState = rpcHandlers.get('getState')!
+    const setPreset = rpcHandlers.get('setStatusBarPreset')!
+    const setSections = rpcHandlers.get('setStatusBarSections')!
+    await getState(undefined)
+
+    // Queue write #1 (blocks on first key) and write #2 (queued behind #1)
+    const p1 = setSections({ preset: 'custom', sections: ['tokens', 'speed'] })
+    const p2 = setPreset({ preset: 'minimal' })
+
+    // Wait until write #1 enters settings.set for key #1
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(writeLog.length, 1)
+    assert.ok(releaseFirstWrite)
+
+    // Deactivate while write #1 is mid-flight and write #2 is queued
+    deactivated = true
+    deactivate()
+    releaseFirstWrite!()
+
+    await assert.rejects(() => p1, /Plugin deactivated/)
+    await assert.rejects(() => p2, /Plugin deactivated/)
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Neither key #2 of p1 nor p2 should have called settings.set, and zero post-deactivate broadcasts/status updates
+    assert.equal(writeLog.length, 1)
+    assert.equal(broadcastsAfterDeactivate, 0)
+    assert.equal(statusUpdatesAfterDeactivate, 0)
+  } finally {
+    deactivate()
   }
 })

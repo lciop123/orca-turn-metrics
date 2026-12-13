@@ -735,6 +735,46 @@ body {
   flex-shrink: 0;
 }
 
+.section-pills {
+  flex: 1 0 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.section-pill {
+  background: var(--control-bg);
+  color: var(--muted);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 150ms ease, color 150ms ease, border-color 150ms ease, opacity 150ms ease;
+}
+
+.section-pill:hover {
+  color: var(--text);
+  border-color: var(--accent-border);
+}
+
+.section-pill.on {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--text);
+  font-weight: 500;
+}
+
+.section-pill.is-locked {
+  opacity: 0.82;
+  cursor: default;
+}
+
 .card {
   position: relative;
   background: var(--surface);
@@ -1119,6 +1159,10 @@ body {
   color: var(--reas);
   font-variant-numeric: tabular-nums;
   cursor: help;
+}
+
+.stat .stat-sub.is-unreported {
+  color: var(--muted);
 }
 
 .stat .v.accent,

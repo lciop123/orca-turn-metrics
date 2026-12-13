@@ -129,7 +129,7 @@ function formatTooltipCacheFreshness(
   }
 
   if (cacheHealth.status === 'running') {
-    return `缓存热(~${tok})`
+    return `缓存热 · 预计复用 ~${tok}`
   }
   if (cacheHealth.status === 'warm') {
     const rem = formatDurationShort(cacheHealth.remainingMs, { roundUp: true, lang })

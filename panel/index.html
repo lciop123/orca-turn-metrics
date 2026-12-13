@@ -247,6 +247,7 @@
             <button data-preset="minimal" data-i18n="presetMinimal">Minimal</button>
             <button data-preset="standard" data-i18n="presetStandard">Standard</button>
             <button data-preset="full" data-i18n="presetFull" class="on">Full</button>
+            <button data-preset="custom" data-i18n="presetCustom">Custom</button>
           </div>
         </div>
         <div class="controls-right">
@@ -255,6 +256,14 @@
             <input type="checkbox" id="prefixChk">
             <span data-i18n="prefixLabel">Agent prefix in status bar</span>
           </label>
+        </div>
+        <div class="section-pills" id="sectionCtrl" role="group" title="Toggle status bar sections" aria-label="Toggle status bar sections">
+          <button type="button" class="section-pill on" data-section="tokens" data-i18n="secTokens" aria-pressed="true">Tokens</button>
+          <button type="button" class="section-pill on" data-section="cache" data-i18n="secCache" aria-pressed="true">Cache</button>
+          <button type="button" class="section-pill on" data-section="reasoning" data-i18n="secReasoning" aria-pressed="true">Reasoning</button>
+          <button type="button" class="section-pill on" data-section="turns" data-i18n="secTurns" aria-pressed="true">Turns</button>
+          <button type="button" class="section-pill on" data-section="ttft" data-i18n="secTtft" aria-pressed="true">TTFT</button>
+          <button type="button" class="section-pill on" data-section="speed" data-i18n="secSpeed" aria-pressed="true">Speed</button>
         </div>
       </section>
 

@@ -38,9 +38,12 @@ import {
   type FocusedSessionHint
 } from './selection.ts'
 import {
+  DEFAULT_STATUS_BAR_SECTIONS,
   clampStatusBarText,
   formatStatusBarText,
   normalizeStatusBarPreset,
+  normalizeStatusBarSections,
+  serializeStatusBarSections,
   type CacheHealthInfo,
   type ClickOpenMode,
   type HistoryRange,
@@ -87,6 +90,7 @@ function defaultConfig(): PluginConfig {
     popoverAutoClose: true,
     tokenScope: 'session',
     statusBarPreset: 'full',
+    statusBarSections: [...DEFAULT_STATUS_BAR_SECTIONS],
     panelTheme: 'auto',
     language: 'auto',
     showAgentPrefix: false,
@@ -106,6 +110,91 @@ function defaultConfig(): PluginConfig {
       pi: true,
       hermes: true
     }
+  }
+}
+
+function cloneConfig(cfg: PluginConfig): PluginConfig {
+  return {
+    ...cfg,
+    statusBarSections: [...cfg.statusBarSections],
+    enabledSources: { ...cfg.enabledSources }
+  }
+}
+
+function getConfigSettingValue(cfg: PluginConfig, key: string): unknown {
+  switch (key) {
+    case 'clickOpenMode':
+      return cfg.clickOpenMode
+    case 'defaultPanelTab':
+      return cfg.defaultPanelTab
+    case 'popoverAutoClose':
+      return cfg.popoverAutoClose
+    case 'tokenScope':
+      return cfg.tokenScope
+    case 'statusBarPreset':
+      return cfg.statusBarPreset
+    case 'statusBarSections':
+      return serializeStatusBarSections(cfg.statusBarSections)
+    case 'panelTheme':
+      return cfg.panelTheme
+    case 'language':
+      return cfg.language
+    case 'showAgentPrefix':
+      return cfg.showAgentPrefix
+    case 'pollIntervalSec':
+      return cfg.pollIntervalSec
+    case 'enableCacheExpiryWarning':
+      return cfg.enableCacheExpiryWarning
+    case 'cacheTtlMinutes':
+      return cfg.cacheTtlMinutes
+    case 'compactRecommendK':
+      return cfg.compactRecommendK
+    default:
+      return undefined
+  }
+}
+
+function applySettingKeyToConfig(cfg: PluginConfig, key: string, value: unknown): void {
+  switch (key) {
+    case 'clickOpenMode':
+      cfg.clickOpenMode = normalizeClickOpenMode(value)
+      break
+    case 'defaultPanelTab':
+      cfg.defaultPanelTab = normalizePanelTab(value)
+      break
+    case 'popoverAutoClose':
+      cfg.popoverAutoClose = value !== false
+      break
+    case 'tokenScope':
+      cfg.tokenScope = normalizeScope(value)
+      break
+    case 'statusBarPreset':
+      cfg.statusBarPreset = normalizeStatusBarPreset(value)
+      break
+    case 'statusBarSections':
+      cfg.statusBarSections = normalizeStatusBarSections(value)
+      break
+    case 'panelTheme':
+      cfg.panelTheme = normalizeTheme(value)
+      break
+    case 'language':
+      cfg.language = normalizeLanguage(value)
+      break
+    case 'showAgentPrefix':
+      cfg.showAgentPrefix = Boolean(value)
+      break
+    case 'pollIntervalSec':
+      cfg.pollIntervalSec = normalizePollSec(value)
+      break
+    case 'enableCacheExpiryWarning':
+      cfg.enableCacheExpiryWarning = value !== false
+      break
+    case 'cacheTtlMinutes':
+      cfg.cacheTtlMinutes = normalizeCacheTtlMinutes(value)
+      break
+    case 'compactRecommendK':
+      cfg.compactRecommendK = normalizeCompactRecommendK(value)
+      break
   }
 }
 
@@ -198,6 +287,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   const pendingPings = new Map<string, () => void>()
   let settingsWriteChain: Promise<void> = Promise.resolve()
   let pendingSettingWrites = 0
+  let settingsEpoch = 0
   let stateSeq = 0
   let pingSeq = 0
   let lastHostTheme: 'light' | 'dark' | null = null
@@ -215,15 +305,19 @@ export default function activate(orca: OrcaWorkerApi): void {
   const getResolvedLanguage = (): ResolvedLanguage =>
     resolveLanguage(config.language, lastHostLocale)
 
-  const syncSettings = async (): Promise<void> => {
+  const syncSettings = async (): Promise<boolean> => {
+    if (stopped) return false
+    const myEpoch = ++settingsEpoch
     try {
       const s = await orca.settings.get()
+      if (stopped || myEpoch !== settingsEpoch) return false
       config = {
         clickOpenMode: normalizeClickOpenMode(s.clickOpenMode),
         defaultPanelTab: normalizePanelTab(s.defaultPanelTab),
         popoverAutoClose: s.popoverAutoClose !== false,
         tokenScope: normalizeScope(s.tokenScope),
         statusBarPreset: normalizeStatusBarPreset(s.statusBarPreset),
+        statusBarSections: normalizeStatusBarSections(s.statusBarSections),
         panelTheme: normalizeTheme(s.panelTheme),
         language: normalizeLanguage(s.language),
         showAgentPrefix: Boolean(s.showAgentPrefix),
@@ -244,8 +338,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           hermes: s.enableHermes !== false
         }
       }
+      return true
     } catch {
       /* keep current config */
+      return false
     }
   }
   const initialSettingsReady = syncSettings()
@@ -440,7 +536,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   const pushStatusBar = (state: MetricsStatePayload): void => {
-    if (!orca.host.has('statusBar.update')) return
+    if (stopped || !orca.host.has('statusBar.update')) return
     const text = clampStatusBarText(state.statusBarText)
     const tooltip = buildStatusBarTooltip(
       state.active,
@@ -478,12 +574,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
 
   let broadcastState = (state: MetricsStatePayload): void => {
+    if (stopped) return
     const payload = cleanJson(state)
     orca.panels.post('metrics.updated', payload as any)
   }
 
   const applyConfigToLastState = (): MetricsStatePayload | null => {
-    if (!lastState) return null
+    if (stopped || !lastState) return null
     const nowMs = Date.now()
     const resolvedLanguage = getResolvedLanguage()
     const cacheHealth = computeCacheHealth(lastState.active, {
@@ -498,14 +595,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       config.showAgentPrefix,
       resolvedLanguage,
       cacheHealth,
-      config.statusBarPreset
+      config.statusBarPreset,
+      config.statusBarSections
     )
     const statusBarTone = computeTone(lastState.active, cacheHealth)
     const nextState: MetricsStatePayload = {
       ...lastState,
       updatedAt: nowMs,
       stateSeq: ++stateSeq,
-      config: { ...config, enabledSources: { ...config.enabledSources } },
+      config: cloneConfig(config),
       resolvedLanguage,
       pinnedKey,
       cacheHealth,
@@ -586,10 +684,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           lastEventSessionId
         })
         const orderedSessions = orderSessionsForDisplay(sessions, focusScopeOpts)
-        const liveConfig: PluginConfig = {
-          ...config,
-          enabledSources: { ...config.enabledSources }
-        }
+        const liveConfig: PluginConfig = cloneConfig(config)
         const nowMs = Date.now()
         const resolvedLanguage = getResolvedLanguage()
         const cacheHealth = computeCacheHealth(active, {
@@ -604,7 +699,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           liveConfig.showAgentPrefix,
           resolvedLanguage,
           cacheHealth,
-          liveConfig.statusBarPreset
+          liveConfig.statusBarPreset,
+          liveConfig.statusBarSections
         )
         const statusBarTone = computeTone(active, cacheHealth)
 
@@ -623,6 +719,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           statusBarText,
           statusBarTone
         }
+        if (stopped) return state
         lastState = state
         pushStatusBar(state)
         broadcastState(state)
@@ -738,7 +835,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       state.config.showAgentPrefix,
       state.resolvedLanguage,
       cacheHealth,
-      state.config.statusBarPreset
+      state.config.statusBarPreset,
+      state.config.statusBarSections
     )
     const statusBarTone = computeTone(state.active, cacheHealth)
     return {
@@ -751,33 +849,89 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  type SettingWritePlan = {
+    patch: Partial<PluginConfig>
+    writes: Array<[string, unknown]>
+  }
+
   const persistSettingChanges = (
     label: string,
-    patch: Partial<PluginConfig>,
-    writes: Array<[string, unknown]>
+    buildPlan: (current: PluginConfig) => SettingWritePlan
   ): Promise<MetricsStatePayload> => {
     pendingSettingWrites++
     const run = async (): Promise<MetricsStatePayload> => {
-      await initialSettingsReady
-      const prevConfig: PluginConfig = {
-        ...config,
-        enabledSources: { ...config.enabledSources }
-      }
-      config = { ...config, ...patch }
-      applyConfigToLastState()
       try {
-        for (const [k, v] of writes) {
-          await orca.settings.set(k, v)
-        }
-        const latest = applyConfigToLastState() || (await refresh())
-        return cleanJson(latest)
-      } catch (err) {
-        config = prevConfig
-        await syncSettings()
+        if (stopped) throw new Error('Plugin deactivated')
+        await initialSettingsReady
+        if (stopped) throw new Error('Plugin deactivated')
+
+        const prevConfig = cloneConfig(config)
+        const { patch, writes } = buildPlan(prevConfig)
+        settingsEpoch++
+        config = cloneConfig({ ...prevConfig, ...patch })
         applyConfigToLastState()
-        const msg = err instanceof Error ? err.message : String(err)
-        orca.log(`[settings] failed to persist ${label}: ${msg}`)
-        throw err
+
+        const applied: Array<{ key: string; value: unknown; prevValue: unknown }> = []
+        try {
+          for (const [k, v] of writes) {
+            if (stopped) throw new Error('Plugin deactivated')
+            const prevValue = getConfigSettingValue(prevConfig, k)
+            await orca.settings.set(k, v)
+            applied.push({ key: k, value: v, prevValue })
+            if (stopped) throw new Error('Plugin deactivated')
+          }
+          if (stopped) throw new Error('Plugin deactivated')
+          const latest = applyConfigToLastState() || (await refresh())
+          if (stopped) throw new Error('Plugin deactivated')
+          return cleanJson(latest)
+        } catch (err) {
+          if (stopped) throw err
+
+          let rollbackFailed = false
+          const persistedConfig = cloneConfig(prevConfig)
+          for (const item of applied) {
+            applySettingKeyToConfig(persistedConfig, item.key, item.value)
+          }
+          if (applied.length > 0) {
+            for (let i = applied.length - 1; i >= 0; i--) {
+              if (stopped) throw err
+              const item = applied[i]
+              try {
+                await orca.settings.set(item.key, item.prevValue)
+                applySettingKeyToConfig(persistedConfig, item.key, item.prevValue)
+              } catch (rbErr) {
+                rollbackFailed = true
+                const rbMsg = rbErr instanceof Error ? rbErr.message : String(rbErr)
+                orca.log(`[settings] rollback failed for ${item.key}: ${rbMsg}`)
+              }
+            }
+          }
+          if (stopped) throw err
+
+          if (rollbackFailed) {
+            settingsEpoch++
+            config = persistedConfig
+            applyConfigToLastState()
+            const msg = err instanceof Error ? err.message : String(err)
+            orca.log(`[settings] partial write failure for ${label} (rollback incomplete): ${msg}`)
+            const partialErr = new Error(`PARTIAL_SETTINGS_WRITE: ${msg}`) as Error & {
+              code?: string
+              partialWrite?: boolean
+            }
+            partialErr.code = 'PARTIAL_SETTINGS_WRITE'
+            partialErr.partialWrite = true
+            throw partialErr
+          }
+
+          settingsEpoch++
+          config = prevConfig
+          await syncSettings()
+          if (stopped) throw err
+          applyConfigToLastState()
+          const msg = err instanceof Error ? err.message : String(err)
+          orca.log(`[settings] failed to persist ${label}: ${msg}`)
+          throw err
+        }
       } finally {
         pendingSettingWrites = Math.max(0, pendingSettingWrites - 1)
       }
@@ -834,7 +988,8 @@ export default function activate(orca: OrcaWorkerApi): void {
               config.showAgentPrefix,
               resolvedLanguage,
               cacheHealth,
-              config.statusBarPreset
+              config.statusBarPreset,
+              config.statusBarSections
             )
             lastState = {
               ...lastState,
@@ -859,66 +1014,91 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       case 'setScope': {
         const next = normalizeScope(rec.scope)
-        return persistSettingChanges('tokenScope', { tokenScope: next }, [['tokenScope', next]])
+        return persistSettingChanges('tokenScope', () => ({
+          patch: { tokenScope: next },
+          writes: [['tokenScope', next]]
+        }))
       }
       case 'setStatusBarPreset': {
         const next: StatusBarPreset = normalizeStatusBarPreset(rec.preset)
-        return persistSettingChanges(
-          'statusBarPreset',
-          { statusBarPreset: next },
-          [['statusBarPreset', next]]
-        )
+        return persistSettingChanges('statusBarPreset', () => {
+          const patch: Partial<PluginConfig> = { statusBarPreset: next }
+          const writes: Array<[string, unknown]> = [['statusBarPreset', next]]
+          if (rec.sections !== undefined) {
+            const nextSections = normalizeStatusBarSections(rec.sections)
+            patch.statusBarSections = nextSections
+            writes.push(['statusBarSections', serializeStatusBarSections(nextSections)])
+          }
+          return { patch, writes }
+        })
+      }
+      case 'setStatusBarSections': {
+        const nextSections = normalizeStatusBarSections(rec.sections)
+        const serialized = serializeStatusBarSections(nextSections)
+        const nextPreset: StatusBarPreset =
+          rec.preset !== undefined ? normalizeStatusBarPreset(rec.preset) : 'custom'
+        return persistSettingChanges('statusBarSections', () => ({
+          patch: {
+            statusBarPreset: nextPreset,
+            statusBarSections: nextSections
+          },
+          writes: [
+            ['statusBarPreset', nextPreset],
+            ['statusBarSections', serialized]
+          ]
+        }))
       }
       case 'setTheme': {
         const next = normalizeTheme(rec.theme)
-        return persistSettingChanges('panelTheme', { panelTheme: next }, [['panelTheme', next]])
+        return persistSettingChanges('panelTheme', () => ({
+          patch: { panelTheme: next },
+          writes: [['panelTheme', next]]
+        }))
       }
       case 'setLanguage': {
         const next = normalizeLanguage(rec.language)
-        return persistSettingChanges('language', { language: next }, [['language', next]])
+        return persistSettingChanges('language', () => ({
+          patch: { language: next },
+          writes: [['language', next]]
+        }))
       }
       case 'togglePrefix': {
         const next = Boolean(rec.show)
-        return persistSettingChanges(
-          'showAgentPrefix',
-          { showAgentPrefix: next },
-          [['showAgentPrefix', next]]
-        )
+        return persistSettingChanges('showAgentPrefix', () => ({
+          patch: { showAgentPrefix: next },
+          writes: [['showAgentPrefix', next]]
+        }))
       }
       case 'setClickOpenMode': {
         const next = normalizeClickOpenMode(rec.mode)
-        return persistSettingChanges(
-          'clickOpenMode',
-          { clickOpenMode: next },
-          [['clickOpenMode', next]]
-        )
+        return persistSettingChanges('clickOpenMode', () => ({
+          patch: { clickOpenMode: next },
+          writes: [['clickOpenMode', next]]
+        }))
       }
       case 'setCacheExpiryWarningEnabled': {
         const next = Boolean(rec.enabled)
-        return persistSettingChanges(
-          'enableCacheExpiryWarning',
-          { enableCacheExpiryWarning: next },
-          [['enableCacheExpiryWarning', next]]
-        )
+        return persistSettingChanges('enableCacheExpiryWarning', () => ({
+          patch: { enableCacheExpiryWarning: next },
+          writes: [['enableCacheExpiryWarning', next]]
+        }))
       }
       case 'setCacheExpiryConfig': {
-        await initialSettingsReady
-        const nextTtl =
-          rec.cacheTtlMinutes !== undefined
-            ? normalizeCacheTtlMinutes(rec.cacheTtlMinutes)
-            : config.cacheTtlMinutes
-        const nextCompact =
-          rec.compactRecommendK !== undefined
-            ? normalizeCompactRecommendK(rec.compactRecommendK)
-            : config.compactRecommendK
-        return persistSettingChanges(
-          'cacheExpiryConfig',
-          { cacheTtlMinutes: nextTtl, compactRecommendK: nextCompact },
-          [
-            ['cacheTtlMinutes', nextTtl],
-            ['compactRecommendK', nextCompact]
-          ]
-        )
+        return persistSettingChanges('cacheExpiryConfig', () => {
+          const patch: Partial<PluginConfig> = {}
+          const writes: Array<[string, unknown]> = []
+          if (rec.cacheTtlMinutes !== undefined) {
+            const nextTtl = normalizeCacheTtlMinutes(rec.cacheTtlMinutes)
+            patch.cacheTtlMinutes = nextTtl
+            writes.push(['cacheTtlMinutes', nextTtl])
+          }
+          if (rec.compactRecommendK !== undefined) {
+            const nextCompact = normalizeCompactRecommendK(rec.compactRecommendK)
+            patch.compactRecommendK = nextCompact
+            writes.push(['compactRecommendK', nextCompact])
+          }
+          return { patch, writes }
+        })
       }
       case 'togglePopover':
         return popover.toggle()
@@ -971,6 +1151,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   broadcastState = (state: MetricsStatePayload): void => {
+    if (stopped) return
     const payload = cleanJson(state)
     orca.panels.post('metrics.updated', payload as any)
     popover.broadcast('metrics.updated', payload)
@@ -983,6 +1164,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     'pinSession',
     'setScope',
     'setStatusBarPreset',
+    'setStatusBarSections',
     'setTheme',
     'setLanguage',
     'togglePrefix',
@@ -1040,18 +1222,26 @@ export default function activate(orca: OrcaWorkerApi): void {
     orca.settings.onDidChange(() => {
       historyCache = null
       const runSync = () =>
-        syncSettings().then(() => {
-          if (stopped) return
+        syncSettings().then((applied) => {
+          if (!applied || stopped) return
           restartPollTimer()
           applyConfigToLastState()
           void refresh()
         })
       if (pendingSettingWrites > 0) {
-        void settingsWriteChain
-          .catch(() => undefined)
-          .then(() => {
-            if (!stopped) return runSync()
-          })
+        const waitAndSync = (): void => {
+          void settingsWriteChain
+            .catch(() => undefined)
+            .then(() => {
+              if (stopped) return
+              if (pendingSettingWrites > 0) {
+                waitAndSync()
+                return
+              }
+              return runSync()
+            })
+        }
+        waitAndSync()
       } else {
         void runSync()
       }
