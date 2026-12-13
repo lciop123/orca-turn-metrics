@@ -3651,3 +3651,542 @@ test('Nit #1 & #2: orca-plugin.json names all 4 presets consistently and panel u
   assert.match(DICT.en.reasoningNotLoggedTitle, /may be 0 or not reported separately/)
   assert.doesNotMatch(DICT.en.reasoningNotLoggedTitle, CJK_RE)
 })
+
+// ========== Final Astra Round Fixes (1 P1 + 4 P2) ==========
+
+function encodeVarint(n: number): number[] {
+  const out: number[] = []
+  let v = BigInt(Math.max(0, Math.floor(n)))
+  do {
+    let b = Number(v & 0x7fn)
+    v >>= 7n
+    if (v > 0n) b |= 0x80
+    out.push(b)
+  } while (v > 0n)
+  return out
+}
+
+function encodeTimestampMsg(ms: number): Buffer {
+  const sec = Math.floor(ms / 1000)
+  const nanos = Math.round((ms - sec * 1000) * 1e6)
+  const bytes: number[] = [
+    (1 << 3) | 0,
+    ...encodeVarint(sec),
+    ...(nanos > 0 ? [(2 << 3) | 0, ...encodeVarint(nanos)] : [])
+  ]
+  return Buffer.from(bytes)
+}
+
+function encodeAgyStepMeta(fields: { startMs?: number; firstMs?: number; endMs?: number }): Buffer {
+  const chunks: Buffer[] = []
+  const addTs = (fieldNum: number, ms?: number) => {
+    if (!ms) return
+    const sub = encodeTimestampMsg(ms)
+    chunks.push(Buffer.from([(fieldNum << 3) | 2, ...encodeVarint(sub.length)]), sub)
+  }
+  addTs(1, fields.startMs)
+  addTs(6, fields.firstMs)
+  addTs(7, fields.endMs)
+  return Buffer.concat(chunks)
+}
+
+test('Final P1 #1: pickActiveSession uses trusted updatedAt (not just latestTurn) when a session starts a new turn before token_count', () => {
+  const now = Date.now()
+  const wsPath = 'E:/workspace/active-task'
+  const sessionA = makeSession({
+    key: 'codex:sess-a',
+    source: 'codex',
+    sessionId: 'sess-a',
+    cwd: wsPath,
+    updatedAt: now, // new task_started just arrived
+    running: true,
+    latestTurn: {
+      index: 1,
+      startedAt: now - 2 * 3_600_000 - 3000,
+      endedAt: now - 2 * 3_600_000,
+      durationMs: 3000,
+      ttftMs: 500,
+      tps: 100,
+      input: 1000,
+      cached: 0,
+      cacheWrite: 0,
+      output: 200,
+      reasoning: 0,
+      totalTokens: 1200
+    }
+  })
+  const sessionB = makeSession({
+    key: 'codex:sess-b',
+    source: 'codex',
+    sessionId: 'sess-b',
+    cwd: wsPath,
+    updatedAt: now - 5000,
+    running: true,
+    latestTurn: {
+      index: 1,
+      startedAt: now - 8000,
+      endedAt: now - 5000,
+      durationMs: 3000,
+      ttftMs: 500,
+      tps: 100,
+      input: 1000,
+      cached: 0,
+      cacheWrite: 0,
+      output: 200,
+      reasoning: 0,
+      totalTokens: 1200
+    }
+  })
+
+  // While running: B listed first, A still wins because A.updatedAt (now) > B.updatedAt (now - 5s)
+  const pickedRunning = pickActiveSession([sessionB, sessionA], {
+    pinnedKey: null,
+    focusedPath: wsPath,
+    hasFocusedWorkspace: true,
+    workspaceSessionPrefixes: new Set()
+  })
+  assert.equal(pickedRunning.session?.key, sessionA.key)
+  assert.equal(pickedRunning.followMode, 'workspace-active')
+
+  // After both leave the running window: A STILL wins because A.updatedAt > B.updatedAt
+  const pickedIdle = pickActiveSession(
+    [
+      { ...sessionB, running: false },
+      { ...sessionA, running: false }
+    ],
+    {
+      pinnedKey: null,
+      focusedPath: wsPath,
+      hasFocusedWorkspace: true,
+      workspaceSessionPrefixes: new Set()
+    }
+  )
+  assert.equal(pickedIdle.session?.key, sessionA.key)
+  assert.equal(pickedIdle.followMode, 'workspace-recent')
+})
+
+test('Final P2 #2 & #3: Antigravity supersedes earlier start-only DB steps and never uses pre-request gap as durMs/tok/s when end is missing', () => {
+  withTempDir((dir) => {
+    clearAntigravityCache()
+    const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string) => any }
+    const now = Date.now()
+
+    // Case A (P2 #2): Step 1 has start = now - 60s (no end), Step 2 has start = now - 40s, end = now - 30s -> running must be false
+    {
+      const convId = 'agy-superseded-11111111'
+      const logsDir = path.join(dir, 'brain', convId, '.system_generated', 'logs')
+      const convDir = path.join(dir, 'conversations')
+      fs.mkdirSync(logsDir, { recursive: true })
+      fs.mkdirSync(convDir, { recursive: true })
+
+      const transcriptPath = path.join(logsDir, 'transcript_full.jsonl')
+      fs.writeFileSync(
+        transcriptPath,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: new Date(now - 65_000).toISOString() }),
+          JSON.stringify({
+            step_index: 2,
+            type: 'PLANNER_RESPONSE',
+            model: 'gemini-4-neon-high',
+            input_tokens: 1000,
+            cache_read_tokens: 0,
+            output_tokens: 300,
+            created_at: new Date(now - 30_000).toISOString()
+          })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+
+      const dbPath = path.join(convDir, `${convId}.db`)
+      const db = new DatabaseSync(dbPath)
+      db.exec(`
+        CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+        CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+      `)
+      db.prepare('INSERT INTO steps VALUES (?, ?)').run(1, encodeAgyStepMeta({ startMs: now - 60_000 }))
+      db.prepare('INSERT INTO steps VALUES (?, ?)').run(
+        2,
+        encodeAgyStepMeta({ startMs: now - 40_000, firstMs: now - 38_000, endMs: now - 30_000 })
+      )
+      db.close()
+
+      const parsed = parseAntigravityFile(transcriptPath, now)!
+      assert.ok(parsed)
+      assert.equal(parsed.running, false, 'superseded start-only step 1 must not keep session running=true')
+      assert.equal(parsed.updatedAt, now - 30_000)
+    }
+
+    // Case B (P2 #3): prev = 0s, DB start = 4s (no end), output = 120 -> durMs and tps must be null (NOT 30 tok/s!)
+    {
+      const convId = 'agy-noend-22222222'
+      const logsDir = path.join(dir, 'brain', convId, '.system_generated', 'logs')
+      const convDir = path.join(dir, 'conversations')
+      fs.mkdirSync(logsDir, { recursive: true })
+      fs.mkdirSync(convDir, { recursive: true })
+
+      const t0 = now - 60_000
+      const transcriptPath = path.join(logsDir, 'transcript_full.jsonl')
+      fs.writeFileSync(
+        transcriptPath,
+        [
+          JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: new Date(t0).toISOString() }),
+          JSON.stringify({
+            step_index: 1,
+            type: 'PLANNER_RESPONSE',
+            model: 'gemini-4-neon-high',
+            input_tokens: 1000,
+            cache_read_tokens: 0,
+            output_tokens: 120,
+            created_at: new Date(t0 + 4000).toISOString()
+          })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+
+      const dbPath = path.join(convDir, `${convId}.db`)
+      const db = new DatabaseSync(dbPath)
+      db.exec(`
+        CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+        CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+      `)
+      db.prepare('INSERT INTO steps VALUES (?, ?)').run(1, encodeAgyStepMeta({ startMs: t0 + 4000 }))
+      db.close()
+
+      const parsed = parseAntigravityFile(transcriptPath, t0 + 4000)!
+      assert.ok(parsed)
+      assert.equal(parsed.latestTurn?.durMs, null, 'explicit start without end must not use pre-request gap as durMs')
+      assert.equal(parsed.latestTurn?.tps, null, 'explicit start without end must not fabricate 30 tok/s from pre-request gap')
+    }
+  })
+})
+
+test('Final P2 #4: Codex rate-limit-only token_count (info: null) and Claude metadata lines at now do not bump updatedAt or running', () => {
+  withTempDir((dir) => {
+    clearCodexCache()
+    clearClaudeCache()
+    const now = Date.now()
+    const oldStart = now - 2 * 3_600_000 - 4000
+    const oldEnd = now - 2 * 3_600_000
+
+    // Codex: 2h-old finished turn + rate-limit-only token_count (info: null) & metadata appended at `now`
+    const codexFile = path.join(dir, 'rollout-dddddddd-1111-2222-3333-444444444444.jsonl')
+    fs.writeFileSync(
+      codexFile,
+      [
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: new Date(oldStart - 1000).toISOString(),
+          payload: { id: 'dddddddd-1111-2222-3333-444444444444', cwd: 'E:/repo' }
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: new Date(oldStart).toISOString(),
+          payload: { type: 'task_started' }
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: new Date(oldEnd).toISOString(),
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: { input_tokens: 1000, cached_input_tokens: 500, output_tokens: 200 },
+              total_token_usage: { total_tokens: 1200 }
+            }
+          }
+        }),
+        // Non-conversation / rate-limit-only events at `now`
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: new Date(now).toISOString(),
+          payload: { type: 'token_count', info: null, rate_limits: { primary: { used_percent: 12 } } }
+        }),
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: new Date(now).toISOString(),
+          payload: { id: 'dddddddd-1111-2222-3333-444444444444', cwd: 'E:/repo' }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    const cdx = parseCodexFile(codexFile, now)!
+    assert.ok(cdx)
+    assert.equal(cdx.updatedAt, oldEnd)
+    assert.equal(cdx.running, false)
+
+    // Claude: 2h-old finished turn + metadata / file-history-snapshot / isMeta user line appended at `now`
+    const claudeFile = path.join(dir, 'claude-meta-old.jsonl')
+    fs.writeFileSync(
+      claudeFile,
+      [
+        JSON.stringify({
+          type: 'user',
+          timestamp: new Date(oldStart).toISOString(),
+          cwd: 'E:/repo',
+          message: { content: 'Fix bug' }
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: new Date(oldEnd).toISOString(),
+          message: {
+            id: 'msg-1',
+            model: 'claude-sonnet-4-5',
+            usage: { input_tokens: 1000, cache_read_input_tokens: 2000, output_tokens: 300 }
+          }
+        }),
+        // Non-conversation metadata appended at `now`
+        JSON.stringify({
+          type: 'file-history-snapshot',
+          timestamp: new Date(now).toISOString(),
+          snapshot: {}
+        }),
+        JSON.stringify({
+          type: 'user',
+          isMeta: true,
+          timestamp: new Date(now).toISOString(),
+          message: { content: 'system meta note' }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    const cld = parseClaudeFile(claudeFile, now)!
+    assert.ok(cld)
+    assert.equal(cld.updatedAt, oldEnd)
+    assert.equal(cld.running, false)
+  })
+})
+
+test('Final P2 #5: panel preserves pending custom section edits across Custom -> Minimal -> Custom -> toggle speed before first RPC settles', async () => {
+  const repoDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+  const i18nCode = fs.readFileSync(path.join(repoDir, 'panel', 'i18n.js'), 'utf8')
+  const appCode = fs.readFileSync(path.join(repoDir, 'panel', 'app.js'), 'utf8')
+
+  const makeNode = (id = '') => {
+    const classes = new Set<string>()
+    const attrs = new Map<string, string>()
+    const listeners = new Map<string, Array<(ev: any) => void>>()
+    const node: any = {
+      id,
+      textContent: '',
+      innerHTML: '',
+      title: '',
+      value: '',
+      checked: false,
+      style: { setProperty: () => undefined },
+      dataset: {},
+      children: [] as any[],
+      className: '',
+      parentNode: null as any,
+      classList: {
+        add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+        remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+        toggle: (c: string, force?: boolean) => {
+          const on = force === undefined ? !classes.has(c) : Boolean(force)
+          if (on) classes.add(c)
+          else classes.delete(c)
+          return on
+        },
+        contains: (c: string) => classes.has(c)
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => attrs.delete(k),
+      addEventListener: (ev: string, fn: (e: any) => void) => {
+        const list = listeners.get(ev) || []
+        list.push(fn)
+        listeners.set(ev, list)
+      },
+      dispatch: async (ev: string, payload: any = {}) => {
+        for (const fn of [...(listeners.get(ev) || [])]) await fn(payload)
+      },
+      querySelectorAll: () => node.children,
+      appendChild: (c: any) => {
+        c.parentNode = node
+        node.children.push(c)
+        return c
+      },
+      insertBefore: (c: any, ref: any) => {
+        c.parentNode = node
+        const idx = ref ? node.children.indexOf(ref) : -1
+        if (idx >= 0) node.children.splice(idx, 0, c)
+        else node.children.push(c)
+        return c
+      },
+      remove: () => {
+        if (!node.parentNode) return
+        const idx = node.parentNode.children.indexOf(node)
+        if (idx >= 0) node.parentNode.children.splice(idx, 1)
+        node.parentNode = null
+      }
+    }
+    return node
+  }
+
+  const elements = new Map<string, any>()
+  const getEl = (id: string) => {
+    let n = elements.get(id)
+    if (!n) {
+      n = makeNode(id)
+      elements.set(id, n)
+    }
+    return n
+  }
+
+  const presetCtrl = getEl('presetCtrl')
+  const presetButtons = new Map<string, any>()
+  for (const p of ['minimal', 'standard', 'full', 'custom']) {
+    const b = makeNode(`preset-${p}`)
+    b.dataset.preset = p
+    b.closest = () => b
+    presetCtrl.appendChild(b)
+    presetButtons.set(p, b)
+  }
+
+  const sectionCtrl = getEl('sectionCtrl')
+  const sectionButtons = new Map<string, any>()
+  for (const sec of ALL_STATUS_BAR_SECTIONS) {
+    const b = makeNode(`sec-${sec}`)
+    b.dataset.section = sec
+    b.closest = () => b
+    sectionCtrl.appendChild(b)
+    sectionButtons.set(sec, b)
+  }
+
+  const sess = makeSession()
+  let stateSeq = 1
+  let serverPreset: StatusBarPreset = 'full'
+  let serverSections: StatusBarSection[] = [...ALL_STATUS_BAR_SECTIONS]
+  const makeState = (preset: StatusBarPreset, sections: StatusBarSection[]) => ({
+    updatedAt: Date.now(),
+    stateSeq: stateSeq++,
+    focusedWorkspace: null,
+    config: {
+      clickOpenMode: 'sidebar',
+      defaultPanelTab: 'live',
+      popoverAutoClose: true,
+      tokenScope: 'session',
+      statusBarPreset: preset,
+      statusBarSections: [...sections],
+      panelTheme: 'dark',
+      language: 'en',
+      showAgentPrefix: false,
+      enableCacheExpiryWarning: true
+    },
+    resolvedLanguage: 'en',
+    selectedKey: sess.key,
+    pinnedKey: null,
+    followMode: 'workspace-recent',
+    active: sess,
+    cacheHealth: null,
+    sessions: [sess],
+    statusBarText: formatStatusBarText(sess, 'session', false, 'en', null, preset, sections),
+    statusBarTone: 'accent'
+  })
+
+  const sectionSubmissions: StatusBarSection[][] = []
+  const resolvers: Array<() => void> = []
+  const docEl = makeNode('html')
+
+  const sandbox: any = {
+    URLSearchParams,
+    console,
+    Date,
+    Math,
+    Number,
+    String,
+    Array,
+    Object,
+    Map,
+    Set,
+    Promise,
+    JSON,
+    Intl,
+    encodeURIComponent,
+    setTimeout,
+    clearTimeout,
+    requestAnimationFrame: () => 0,
+    cancelAnimationFrame: () => undefined,
+    performance: { now: () => 0 },
+    matchMedia: () => ({ matches: false, addEventListener: () => undefined, removeEventListener: () => undefined }),
+    navigator: { language: 'en-US', languages: ['en-US'] },
+    localStorage: { getItem: () => null, setItem: () => undefined },
+    getComputedStyle: () => ({ getPropertyValue: () => '', visibility: 'visible', color: 'rgb(0,0,0)' }),
+    document: {
+      documentElement: docEl,
+      title: '',
+      hidden: false,
+      visibilityState: 'visible',
+      body: makeNode('body'),
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      createElement: () => makeNode(),
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined
+    },
+    orca: {
+      locale: 'en-US',
+      on: () => ({ dispose() {} }),
+      plugin: {
+        on: () => ({ dispose() {} }),
+        request: (name: string, input: any) => {
+          if (name === 'getState') return Promise.resolve(makeState(serverPreset, serverSections))
+          if (name === 'setStatusBarSections') {
+            const copy = Array.from(input.sections as StatusBarSection[])
+            sectionSubmissions.push(copy)
+            return new Promise((resolve) => {
+              resolvers.push(() => {
+                serverPreset = 'custom'
+                serverSections = copy
+                resolve(makeState(serverPreset, serverSections))
+              })
+            })
+          }
+          if (name === 'setStatusBarPreset') {
+            const p = input.preset as StatusBarPreset
+            return new Promise((resolve) => {
+              resolvers.push(() => {
+                serverPreset = p
+                resolve(makeState(serverPreset, serverSections))
+              })
+            })
+          }
+          return Promise.resolve(makeState(serverPreset, serverSections))
+        }
+      }
+    },
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    location: { search: '' },
+    innerWidth: 360,
+    innerHeight: 600
+  }
+  sandbox.window = sandbox
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(i18nCode, sandbox, { filename: 'panel/i18n.js' })
+  vm.runInNewContext(appCode, sandbox, { filename: 'panel/app.js' })
+  try {
+    await new Promise((r) => setTimeout(r, 20))
+
+    // Before first RPC returns: toggle cache OFF -> Minimal -> Custom -> toggle speed OFF
+    const p1 = sectionCtrl.dispatch('click', { target: sectionButtons.get('cache') })
+    const p2 = presetCtrl.dispatch('click', { target: presetButtons.get('minimal') })
+    const p3 = presetCtrl.dispatch('click', { target: presetButtons.get('custom') })
+    assert.equal(sectionButtons.get('cache').classList.contains('on'), false, 'cache must remain OFF after Minimal -> Custom')
+    const p4 = sectionCtrl.dispatch('click', { target: sectionButtons.get('speed') })
+
+    assert.equal(sectionSubmissions.length, 2)
+    assert.deepEqual(sectionSubmissions[0], ['tokens', 'reasoning', 'turns', 'ttft', 'speed'])
+    assert.deepEqual(sectionSubmissions[1], ['tokens', 'reasoning', 'turns', 'ttft'])
+
+    // Settle all 4 RPCs in order
+    for (const r of resolvers) r()
+    await Promise.all([p1, p2, p3, p4])
+
+    assert.equal(sectionButtons.get('cache').classList.contains('on'), false)
+    assert.equal(sectionButtons.get('speed').classList.contains('on'), false)
+    assert.equal(sectionButtons.get('tokens').classList.contains('on'), true)
+    assert.equal(presetButtons.get('custom').classList.contains('on'), true)
+  } finally {
+    sandbox.TurnMetricsUI.disposePanel()
+  }
+})

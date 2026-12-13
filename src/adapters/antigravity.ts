@@ -251,13 +251,32 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   let lastEventTs = 0
   const steps: RawStep[] = []
 
+  let latestCompletedEndMs = 0
+  let latestCompletedIdx = -1
   let liveStepStartMs = 0
-  for (const timing of dbInfo.timings.values()) {
+  let liveStepIdx = -1
+  for (const [idx, timing] of dbInfo.timings.entries()) {
     const dbTs = Math.max(timing.endMs || 0, timing.firstMs || 0, timing.startMs || 0)
     if (dbTs > lastEventTs) lastEventTs = dbTs
-    if (timing.startMs && !timing.endMs && timing.startMs > liveStepStartMs) {
-      liveStepStartMs = timing.startMs
+    if (timing.endMs) {
+      if (timing.endMs > latestCompletedEndMs) latestCompletedEndMs = timing.endMs
+      if (idx > latestCompletedIdx) latestCompletedIdx = idx
     }
+    if (timing.startMs && !timing.endMs) {
+      if (
+        timing.startMs > liveStepStartMs ||
+        (timing.startMs === liveStepStartMs && idx > liveStepIdx)
+      ) {
+        liveStepStartMs = timing.startMs
+        liveStepIdx = idx
+      }
+    }
+  }
+  if (
+    liveStepStartMs > 0 &&
+    (latestCompletedEndMs >= liveStepStartMs || latestCompletedIdx > liveStepIdx)
+  ) {
+    liveStepStartMs = 0
   }
 
   let raw = ''
@@ -309,14 +328,22 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     const rowModel = normalizeModelName(String(row.model || ''))
     if (rowModel) model = rowModel
     const turnIdx = Math.max(1, turnCount)
+    const hasExplicitStartWithoutEnd = Boolean(dbt?.startMs && !dbt?.endMs && !dbt?.durMs)
     const fallbackDur =
-      !dbt?.durMs && prevStepTs && ts > prevStepTs && ts - prevStepTs < 300_000
+      !dbt?.durMs &&
+      !hasExplicitStartWithoutEnd &&
+      prevStepTs &&
+      ts > prevStepTs &&
+      ts - prevStepTs < 300_000
         ? ts - prevStepTs
         : undefined
     const durMs = dbt?.durMs ?? fallbackDur
     const stepStartTs = dbt?.startMs || (fallbackDur != null ? prevStepTs : ts)
     const endTs = dbt?.endMs || (dbt?.durMs && ts ? ts + dbt.durMs : ts)
     if (endTs > lastEventTs) lastEventTs = endTs
+    if (liveStepStartMs > 0 && stepIdx > liveStepIdx && endTs > liveStepStartMs) {
+      liveStepStartMs = 0
+    }
 
     steps.push({
       turnIndex: turnIdx,

@@ -130,7 +130,9 @@ function feedCodexLine(state: CodexParseState, line: string): void {
     return
   }
   const ts = parseIsoMs(row.timestamp)
-  if (ts > state.lastEventTs) state.lastEventTs = ts
+  const markEventTs = () => {
+    if (ts > state.lastEventTs) state.lastEventTs = ts
+  }
   const payload = (row.payload || {}) as Record<string, unknown>
 
   if (row.type === 'session_meta') {
@@ -143,6 +145,7 @@ function feedCodexLine(state: CodexParseState, line: string): void {
   }
 
   if (row.type === 'event_msg' && payload.type === 'task_started') {
+    markEventTs()
     state.sawTaskStarted = true
     state.turnCount++
     if (ts) state.lastCallStartTs = ts
@@ -152,6 +155,7 @@ function feedCodexLine(state: CodexParseState, line: string): void {
   }
 
   if (row.type === 'event_msg' && payload.type === 'user_message') {
+    markEventTs()
     if (!state.sawTaskStarted) state.turnCount++
     if (!state.title && typeof payload.message === 'string' && payload.message.trim()) {
       state.title = payload.message.trim()
@@ -163,6 +167,7 @@ function feedCodexLine(state: CodexParseState, line: string): void {
   }
 
   if (row.type === 'event_msg' && payload.type === 'agent_reasoning') {
+    markEventTs()
     if (ts && !state.firstActivityTs) state.firstActivityTs = ts
     return
   }
@@ -174,14 +179,18 @@ function feedCodexLine(state: CodexParseState, line: string): void {
         : typeof payload.text === 'string'
           ? payload.text.trim()
           : ''
-    if (ts && visibleMsg.length > 0) {
-      if (!state.firstActivityTs) state.firstActivityTs = ts
-      if (!state.firstVisibleTextTs) state.firstVisibleTextTs = ts
+    if (visibleMsg.length > 0) {
+      markEventTs()
+      if (ts) {
+        if (!state.firstActivityTs) state.firstActivityTs = ts
+        if (!state.firstVisibleTextTs) state.firstVisibleTextTs = ts
+      }
     }
     return
   }
 
   if (row.type === 'turn_context') {
+    markEventTs()
     if (typeof payload.cwd === 'string' && payload.cwd) state.cwd = payload.cwd
     if (typeof payload.model === 'string' && payload.model) {
       state.model = normalizeModelName(payload.model) || state.model
@@ -196,6 +205,7 @@ function feedCodexLine(state: CodexParseState, line: string): void {
     const pt = String(payload.type || '')
     const role = String(payload.role || '')
     if (role === 'user') {
+      markEventTs()
       const txt = extractCodexText(payload.content)
       if (txt && !state.title) state.title = txt
       if (!state.sawTaskStarted && txt) state.turnCount++
@@ -203,15 +213,18 @@ function feedCodexLine(state: CodexParseState, line: string): void {
       state.firstActivityTs = 0
       state.firstVisibleTextTs = 0
     } else if (pt.endsWith('_output')) {
+      markEventTs()
       if (ts) state.lastCallStartTs = ts
       state.firstActivityTs = 0
       state.firstVisibleTextTs = 0
     } else if (isVisibleAssistantPayload(payload)) {
+      markEventTs()
       if (ts) {
         if (!state.firstActivityTs) state.firstActivityTs = ts
         if (!state.firstVisibleTextTs) state.firstVisibleTextTs = ts
       }
     } else if (role === 'assistant' || pt === 'reasoning' || pt.endsWith('_call')) {
+      markEventTs()
       if (ts && !state.firstActivityTs) state.firstActivityTs = ts
     }
     return
@@ -231,6 +244,7 @@ function feedCodexLine(state: CodexParseState, line: string): void {
   }
   if (!usage) return
   if (cumTotal > 0 && (state.seenTotals.has(cumTotal) || state.lastTotalTokens === cumTotal)) return
+  markEventTs()
   if (cumTotal > 0) {
     state.seenTotals.add(cumTotal)
     state.lastTotalTokens = cumTotal

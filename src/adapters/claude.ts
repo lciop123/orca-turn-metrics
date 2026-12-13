@@ -91,13 +91,16 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
   }
 
   const ts = parseIsoMs(row.timestamp)
-  if (ts > state.lastEventTs) state.lastEventTs = ts
+  const markEventTs = () => {
+    if (ts > state.lastEventTs) state.lastEventTs = ts
+  }
   if (typeof row.cwd === 'string' && row.cwd) state.cwd = row.cwd
   if (typeof row.gitBranch === 'string' && row.gitBranch) state.branch = row.gitBranch
   if (typeof row.sessionId === 'string' && row.sessionId) state.sessionId = row.sessionId
   else if (typeof row.session_id === 'string' && row.session_id) state.sessionId = row.session_id
 
   if (row.type === 'api-request') {
+    markEventTs()
     const rid = typeof row.id === 'string' ? row.id : ''
     const params = row.params as Record<string, unknown> | undefined
     const rm = typeof params?.model === 'string' ? params.model : undefined
@@ -112,21 +115,30 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
 
   if (row.type === 'user') {
     if (!row.isMeta) {
+      markEventTs()
       const msg = row.message as Record<string, unknown> | undefined
       const userText = extractUserText(msg?.content)
       if (userText) {
         state.turnCount++
         if (!state.title) state.title = userText
       }
+      if (ts) state.lastReqTs = ts
     }
-    if (ts) state.lastReqTs = ts
     return
   }
 
   if (row.type !== 'assistant') return
   const msg = (row.message || {}) as Record<string, unknown>
   const usage = msg.usage as Record<string, unknown> | undefined
-  if (!usage) return
+  if (!usage) {
+    const content = msg.content
+    const hasContent =
+      (typeof content === 'string' && content.trim().length > 0) ||
+      (Array.isArray(content) && content.length > 0)
+    if (hasContent) markEventTs()
+    return
+  }
+  markEventTs()
 
   const msgId = String(msg.id || row.uuid || ts)
   const reqRef = String(row.requestRef || row.requestId || state.lastReqId || '')

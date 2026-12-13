@@ -620,7 +620,7 @@ let currentEffectiveSections = [...STATUS_BAR_SECTIONS]
 let sectionMutationSeq = 0
 let pendingSectionMutations = 0
 let optimisticPreset = null
-let optimisticSections = null
+let optimisticCustomSections = null
 let launchNoBrowserActive = false
 let colorCanvasCtx = null
 let themeObserver = null
@@ -895,8 +895,8 @@ function applyStaticTranslations() {
         ? optimisticPreset
         : normalizeStatusBarPresetUi(lastState?.config?.statusBarPreset)
     const displaySections =
-      pendingSectionMutations > 0 && optimisticSections
-        ? optimisticSections
+      pendingSectionMutations > 0 && optimisticCustomSections
+        ? optimisticCustomSections
         : lastState?.config?.statusBarSections
     syncSectionPills(displayPreset, displaySections, activeLang)
   }
@@ -2674,13 +2674,15 @@ function render(state, opts = {}) {
     btn.classList.toggle('on', btn.dataset.scope === scope)
   }
 
-  const holdOptimisticSections =
+  const holdOptimisticPreset =
     pendingSectionMutations > 0 && optimisticPreset !== null && !opts.clearOptimisticSections
-  const preset = holdOptimisticSections
+  const holdOptimisticCustom =
+    pendingSectionMutations > 0 && optimisticCustomSections !== null && !opts.clearOptimisticSections
+  const preset = holdOptimisticPreset
     ? optimisticPreset
     : normalizeStatusBarPresetUi(state.config?.statusBarPreset)
-  const sectionsForUi = holdOptimisticSections
-    ? optimisticSections
+  const sectionsForUi = holdOptimisticCustom
+    ? optimisticCustomSections
     : state.config?.statusBarSections
   const presetCtrl = el('presetCtrl')
   if (presetCtrl) {
@@ -3247,24 +3249,20 @@ async function init() {
       const nextPreset = normalizeStatusBarPresetUi(btn.dataset.preset)
       const seq = ++configMutationSeq
       const secSeq = ++sectionMutationSeq
-      const nextCustomSections =
-        nextPreset === 'custom'
-          ? optimisticSections || normalizeStatusBarSectionsUi(lastState?.config?.statusBarSections)
-          : lastState?.config?.statusBarSections
+      const customSectionsSource =
+        optimisticCustomSections || normalizeStatusBarSectionsUi(lastState?.config?.statusBarSections)
       pendingSectionMutations++
       optimisticPreset = nextPreset
-      optimisticSections =
-        nextPreset === 'custom' ? [...normalizeStatusBarSectionsUi(nextCustomSections)] : null
       for (const b of presetCtrlEl.querySelectorAll('button')) {
         b.classList.toggle('on', b.dataset.preset === nextPreset)
       }
-      syncSectionPills(nextPreset, nextCustomSections, activeLang)
+      syncSectionPills(nextPreset, customSectionsSource, activeLang)
       try {
         const updated = await bridge.request('setStatusBarPreset', { preset: nextPreset })
         clearSettingsNotice()
         if (secSeq === sectionMutationSeq) {
           optimisticPreset = null
-          optimisticSections = null
+          optimisticCustomSections = null
         }
         if (seq === configMutationSeq && secSeq === sectionMutationSeq && updated) {
           render(updated, { immediate: true, clearOptimisticSections: true })
@@ -3273,7 +3271,7 @@ async function init() {
         showSettingsNotice(err)
         if (secSeq === sectionMutationSeq) {
           optimisticPreset = null
-          optimisticSections = null
+          optimisticCustomSections = null
           if (lastState) {
             render(lastState, {
               immediate: true,
@@ -3287,7 +3285,7 @@ async function init() {
         pendingSectionMutations = Math.max(0, pendingSectionMutations - 1)
         if (pendingSectionMutations === 0) {
           optimisticPreset = null
-          optimisticSections = null
+          optimisticCustomSections = null
         }
       }
     })
@@ -3312,7 +3310,7 @@ async function init() {
       const secSeq = ++sectionMutationSeq
       pendingSectionMutations++
       optimisticPreset = 'custom'
-      optimisticSections = [...nextSections]
+      optimisticCustomSections = [...nextSections]
       if (presetCtrlEl) {
         for (const b of presetCtrlEl.querySelectorAll('button')) {
           b.classList.toggle('on', b.dataset.preset === 'custom')
@@ -3327,7 +3325,7 @@ async function init() {
         clearSettingsNotice()
         if (secSeq === sectionMutationSeq) {
           optimisticPreset = null
-          optimisticSections = null
+          optimisticCustomSections = null
         }
         if (seq === configMutationSeq && secSeq === sectionMutationSeq && updated) {
           render(updated, { immediate: true, clearOptimisticSections: true })
@@ -3336,7 +3334,7 @@ async function init() {
         showSettingsNotice(err)
         if (secSeq === sectionMutationSeq) {
           optimisticPreset = null
-          optimisticSections = null
+          optimisticCustomSections = null
           if (lastState) {
             render(lastState, {
               immediate: true,
@@ -3350,7 +3348,7 @@ async function init() {
         pendingSectionMutations = Math.max(0, pendingSectionMutations - 1)
         if (pendingSectionMutations === 0) {
           optimisticPreset = null
-          optimisticSections = null
+          optimisticCustomSections = null
         }
       }
     })

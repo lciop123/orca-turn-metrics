@@ -184,7 +184,7 @@ function findByCandidateIds(
 
 function sessionActivityTs(s: SessionMetrics): number {
   const turnTs = Math.max(s.latestTurn?.endedAt || 0, s.latestTurn?.startedAt || 0)
-  return turnTs > 0 ? turnTs : s.updatedAt || 0
+  return Math.max(s.updatedAt || 0, turnTs)
 }
 
 function pickMostRecent(list: SessionMetrics[]): SessionMetrics | null {
