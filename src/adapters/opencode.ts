@@ -7,6 +7,7 @@ import {
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
+  exactFsKey,
   extractCleanSessionTitle,
   extractCleanTitleFromParts,
   normFsPath,
@@ -84,7 +85,7 @@ export function scanOpenCodeSessions(
 
   const query = parseAdapterPriorityQuery(priorityIds)
   const sig = dbSig(dbPath)
-  const cacheKey = `${normFsPath(dbPath)}|${limit}|${maxAgeMs}|${query.cacheKey}`
+  const cacheKey = `${exactFsKey(dbPath)}|${limit}|${maxAgeMs}|${query.cacheKey}`
   const hit = opencodeDbCache.get(cacheKey)
   if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 5_000)) {
     const nowMs = Date.now()

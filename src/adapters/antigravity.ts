@@ -16,6 +16,7 @@ import {
   parseIsoMs,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
+  rootsCacheKey,
   selectPriorityFiles,
   statBigIntSafe,
   statSafe,
@@ -406,7 +407,7 @@ export function scanAntigravitySessions(
 ): SessionMetrics[] {
   const brainDirs = discoverBrainDirs(homeDir)
   if (!brainDirs.length) return []
-  const cacheKey = `agy:${brainDirs.map(normFsPath).join('|')}`
+  const cacheKey = rootsCacheKey('agy', brainDirs)
   const { allFiles, recent, dirSig } = agyDiscovery.scan(
     cacheKey,
     brainDirs,

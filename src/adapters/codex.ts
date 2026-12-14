@@ -17,6 +17,7 @@ import {
   parsePositiveContextWindow,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
+  rootsCacheKey,
   selectPriorityFiles,
   statSafe,
   type AdapterPriorityInput,
@@ -393,7 +394,7 @@ export function scanCodexSessions(
   priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
   const roots = codexSessionRoots(homeDir)
-  const cacheKey = `codex:${roots.map(normFsPath).join('|')}`
+  const cacheKey = rootsCacheKey('codex', roots)
   const { allFiles, recent, dirSig } = codexDiscovery.scan(
     cacheKey,
     roots,

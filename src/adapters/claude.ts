@@ -14,6 +14,7 @@ import {
   parseIsoMs,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
+  rootsCacheKey,
   selectPriorityFiles,
   type AdapterPriorityInput,
   type RawStep
@@ -278,8 +279,9 @@ export function scanClaudeSessions(
   priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
   const root = path.join(homeDir, '.claude', 'projects')
+  const cacheKey = rootsCacheKey('claude', [root])
   const { allFiles, recent, dirSig } = claudeDiscovery.scan(
-    `claude:${normFsPath(root)}`,
+    cacheKey,
     [root],
     (p) => p.endsWith('.jsonl'),
     limit,
@@ -293,7 +295,7 @@ export function scanClaudeSessions(
       seenFiles,
       query,
       discoveryCache: claudeDiscovery,
-      missScope: `claude:${normFsPath(root)}`,
+      missScope: cacheKey,
       dirSig,
       internalIdIndex: claudeInternalIdIndex
     })

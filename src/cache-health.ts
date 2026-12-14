@@ -145,26 +145,29 @@ export const CACHE_EXPIRY_MIN_EXPIRED_TOKENS = 2000
  */
 export function computeColdResendTokens(session: SessionMetrics | null | undefined): number {
   if (!session) return 0
+  if (session.hasMeasuredContext === false) return 0
+  if (session.latestTurn?.endContextMeasured === false) return 0
   const ctx = session.latestContext
   if (ctx) {
-    return (
+    const promptTokens =
       Math.max(0, ctx.input || 0) +
       Math.max(0, ctx.cached || 0) +
-      Math.max(0, ctx.cacheWrite || 0) +
-      visibleCarryOverOutput(ctx.output, ctx.reasoning)
-    )
+      Math.max(0, ctx.cacheWrite || 0)
+    // Require real measured prompt tokens; output-only rows must not report fake prompt resend tokens.
+    if (promptTokens <= 0) return 0
+    return promptTokens + visibleCarryOverOutput(ctx.output, ctx.reasoning)
   }
   const latest = session.latestTurn
   if (!latest) return 0
   if (typeof latest.endContextTokens === 'number' && Number.isFinite(latest.endContextTokens)) {
     return Math.max(0, latest.endContextTokens)
   }
-  return (
+  const latestPrompt =
     Math.max(0, latest.input || 0) +
     Math.max(0, latest.cached || 0) +
-    Math.max(0, latest.cacheWrite || 0) +
-    visibleCarryOverOutput(latest.output, latest.reasoning)
-  )
+    Math.max(0, latest.cacheWrite || 0)
+  if (latestPrompt <= 0) return 0
+  return latestPrompt + visibleCarryOverOutput(latest.output, latest.reasoning)
 }
 
 export function computeCacheHealth(

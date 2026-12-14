@@ -15,6 +15,7 @@ import {
   parseIsoMs,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
+  rootsCacheKey,
   selectPriorityFiles,
   statSafe,
   type AdapterPriorityInput,
@@ -144,7 +145,7 @@ export function scanGeminiSessions(
   priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
   const root = path.join(homeDir, '.gemini', 'tmp')
-  const cacheKey = `gemini:${normFsPath(root)}`
+  const cacheKey = rootsCacheKey('gemini', [root])
   const { allFiles, recent, dirSig } = geminiDiscovery.scan(
     cacheKey,
     [root],

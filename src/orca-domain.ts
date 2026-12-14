@@ -690,16 +690,23 @@ export function resolveWorkspaceDomainMatch(
   }
 
   const ownNativeSet = new Set<string>()
+  const seenEntryKey = new Set<string>()
   const nativeIdEntries: Array<{ id: string; provider?: string }> = []
   for (const r of matchedRecords) {
     orcaSessionIds.push(r.orcaSessionId)
+    const prov = r.provider || undefined
+    const provKey = (prov || '').toLowerCase()
     for (const nid of r.nativeIds) {
       for (const variant of preserveNativeIdVariants(nid)) {
         const low = variant.toLowerCase()
         if (!ownNativeSet.has(low)) {
           ownNativeSet.add(low)
           nativeIds.push(low)
-          nativeIdEntries.push({ id: variant, provider: r.provider || undefined })
+        }
+        const entryKey = `${provKey}\0${low}`
+        if (!seenEntryKey.has(entryKey)) {
+          seenEntryKey.add(entryKey)
+          nativeIdEntries.push({ id: variant, provider: prov })
         }
       }
     }

@@ -15,6 +15,7 @@ import {
   parseIsoMs,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
+  rootsCacheKey,
   selectPriorityFiles,
   type AdapterPriorityInput,
   type RawStep
@@ -208,7 +209,7 @@ export function scanPiSessions(
   priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
   const root = defaultPiSessionsRoot(homeDir, rootOverride)
-  const cacheKey = `pi:${normFsPath(root)}`
+  const cacheKey = rootsCacheKey('pi', [root])
   const { allFiles, recent, dirSig } = piDiscovery.scan(
     cacheKey,
     [root],

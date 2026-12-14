@@ -14,12 +14,16 @@ import {
 import { clearClaudeCache, parseClaudeFile, scanClaudeSessions } from '../src/adapters/claude.ts'
 import { clearCodexCache, parseCodexFile, scanCodexSessions } from '../src/adapters/codex.ts'
 import {
+  DirectoryDiscoveryCache,
+  InternalFileIdIndex,
   annotateTurnContextDeltas,
   buildSessionMetrics,
   extractCleanSessionTitle,
   isNoiseTitleCandidate,
+  parseAdapterPriorityQuery,
   parsePositiveContextWindow,
   resolveSessionTitle,
+  selectPriorityFiles,
   sqlPrefixUpperBound
 } from '../src/adapters/common.ts'
 import { clearGeminiCache, parseGeminiFile, scanGeminiSessions } from '../src/adapters/gemini.ts'
@@ -27,7 +31,7 @@ import { clearHermesFileCaches, parseHermesFile, scanHermesSessions } from '../s
 import { collectAllSessions } from '../src/adapters/index.ts'
 import { clearOpenCodeCache, scanOpenCodeSessions } from '../src/adapters/opencode.ts'
 import { clearPiCache, parsePiFile, scanPiSessions } from '../src/adapters/pi.ts'
-import { annotateCacheExpiryTurns, computeCacheHealth } from '../src/cache-health.ts'
+import { annotateCacheExpiryTurns, computeCacheHealth, computeColdResendTokens } from '../src/cache-health.ts'
 import { loadOrcaDomainIndex, resolveWorkspaceDomainMatch } from '../src/orca-domain.ts'
 import {
   ALL_COLLAPSIBLE_SECTIONS,
@@ -3119,4 +3123,312 @@ test('Re-audit Medium #9: collapse write rejects instead of wiping saved section
   } finally {
     deactivate()
   }
+})
+
+// =========================================================================
+// Final Micro-Edge Case Regression Tests (1 High + 5 Medium)
+// =========================================================================
+
+test('Final High #1: untagged working terminal in agents.list reconciles provider from agent.listSessions and never selects or marks Gemini running', async () => {
+  await withTempDir(async (dir) => {
+    clearGeminiCache()
+    const now = Date.now()
+    const sharedId = 'reconcile-cross-agent-7788'
+    const chatsDir = path.join(dir, '.gemini', 'tmp', 'p', 'chats')
+    fs.mkdirSync(chatsDir, { recursive: true })
+    const gemFile = path.join(chatsDir, `session-2026-01-01T00-00-${sharedId}.json`)
+    const elevenSecAgo = now - 11_000 // > 8s local running threshold, < 30s runtime & 120s working threshold
+    fs.writeFileSync(
+      gemFile,
+      JSON.stringify({
+        sessionId: sharedId,
+        messages: [
+          { type: 'user', content: 'Gemini chat', timestamp: new Date(elevenSecAgo - 1000).toISOString() },
+          { type: 'gemini', model: 'gemini-2.5-pro', timestamp: new Date(elevenSecAgo).toISOString(), tokens: { input: 500, output: 80 } }
+        ]
+      }),
+      'utf8'
+    )
+    fs.utimesSync(gemFile, elevenSecAgo / 1000, elevenSecAgo / 1000)
+
+    const prevHome = process.env.HOME
+    const prevUserProfile = process.env.USERPROFILE
+    process.env.HOME = dir
+    process.env.USERPROFILE = dir
+    const rpcHandlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+    try {
+      activate({
+        log: () => undefined,
+        settings: {
+          get: async () => ({
+            enableAntigravity: false,
+            enableClaude: false,
+            enableCodex: true,
+            enableOpenCode: false,
+            enableGemini: true,
+            enablePi: false,
+            enableHermes: false
+          }),
+          set: async () => undefined,
+          onDidChange: () => ({ dispose() {} })
+        },
+        storage: {
+          get: async () => [],
+          set: async () => undefined,
+          onDidChange: () => ({ dispose() {} })
+        },
+        panels: {
+          post: () => undefined,
+          handle: (name: string, fn: any) => {
+            rpcHandlers.set(name, fn)
+            return { dispose() {} }
+          }
+        },
+        commands: { register: () => ({ dispose() {} }) },
+        events: { on: () => ({ dispose() {} }) },
+        host: {
+          has: (m: string) =>
+            m === 'workspace.readContext' ||
+            m === 'workspace.list' ||
+            m === 'agents.list' ||
+            m === 'agent.listSessions',
+          call: async (m: string) => {
+            if (m === 'workspace.readContext') {
+              return { workspaceId: 'ws-rec', displayName: 'RecWS', activeTerminalId: 'term-untagged' }
+            }
+            if (m === 'workspace.list') {
+              return { workspaces: [{ id: 'ws-rec', name: 'RecWS', path: '/rec-ws' }] }
+            }
+            if (m === 'agents.list') {
+              // Untagged (agent: null) working terminal!
+              return {
+                agents: [
+                  {
+                    workspaceId: 'ws-rec',
+                    terminalId: 'term-untagged',
+                    sessionId: sharedId,
+                    agent: null,
+                    state: 'working'
+                  }
+                ]
+              }
+            }
+            if (m === 'agent.listSessions') {
+              // Tagged as 'codex' in agent.listSessions!
+              return {
+                sessions: [
+                  {
+                    workspaceId: 'ws-rec',
+                    sessionId: sharedId,
+                    agent: 'codex',
+                    running: true
+                  }
+                ]
+              }
+            }
+            return null
+          }
+        }
+      } as any)
+
+      const state = (await rpcHandlers.get('getState')!()) as MetricsStatePayload
+      assert.equal(state.active, null, 'Reconciled Codex terminal must NOT select 11s-old Gemini session')
+      assert.equal(state.followMode, 'empty-chat')
+      const gemInList = state.sessions.find((s) => s.source === 'gemini' && s.sessionId === sharedId)
+      assert.ok(gemInList)
+      assert.equal(gemInList.running, false, 'Reconciled Codex working state must NOT mark Gemini running=true')
+    } finally {
+      deactivate()
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = prevUserProfile
+    }
+  })
+})
+
+test('Final Medium #2: domain nativeIdEntries deduplicates by composite (provider, id) keeping both providers', async () => {
+  const { DatabaseSync } = req('node:sqlite')
+  await withTempDir((dir) => {
+    const orcaRoot =
+      process.platform === 'win32'
+        ? path.join(dir, 'AppData', 'Roaming', 'orca')
+        : process.platform === 'darwin'
+          ? path.join(dir, 'Library', 'Application Support', 'orca')
+          : path.join(dir, '.config', 'orca')
+    fs.mkdirSync(orcaRoot, { recursive: true })
+    const wsId = 'wt2:local:aaaaaaaa-1111-2222-3333-444444444444'
+    const sharedNativeId = 'shared-native-id-999'
+    const now = Date.now()
+
+    const domDb = new DatabaseSync(path.join(orcaRoot, 'agent-session-domain.db'))
+    domDb.exec(`
+      CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, adopted_native_id TEXT, record_json TEXT NOT NULL);
+      CREATE TABLE journal_chat_state (session_id TEXT PRIMARY KEY, workspace_id TEXT, last_activity_at INTEGER);
+    `)
+    domDb
+      .prepare('INSERT INTO agent_session_records VALUES (?, ?, ?)')
+      .run('orca-s-1', sharedNativeId, JSON.stringify({ provider: 'codex', updatedAt: now, location: { workspaceId: wsId } }))
+    domDb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?)').run('orca-s-1', wsId, now)
+    domDb
+      .prepare('INSERT INTO agent_session_records VALUES (?, ?, ?)')
+      .run('orca-s-2', sharedNativeId, JSON.stringify({ provider: 'gemini', updatedAt: now - 1000, location: { workspaceId: wsId } }))
+    domDb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?)').run('orca-s-2', wsId, now - 1000)
+    domDb.close()
+
+    const idx = loadOrcaDomainIndex(dir)
+    const match = resolveWorkspaceDomainMatch(wsId, idx)
+    assert.ok(
+      match.nativeIdEntries?.some((e) => e.provider === 'codex' && e.id === sharedNativeId),
+      'codex entry must be kept'
+    )
+    assert.ok(
+      match.nativeIdEntries?.some((e) => e.provider === 'gemini' && e.id === sharedNativeId),
+      'gemini entry with same ID must not be dropped by id-only dedup'
+    )
+  })
+})
+
+test('Final Medium #3: exact filesystem root cache keys keep Project%20A and Project A strictly distinct', async () => {
+  await withTempDir((dir) => {
+    clearHermesFileCaches()
+    const dirEncoded = path.join(dir, 'Project%20A')
+    const dirSpaced = path.join(dir, 'Project A')
+    fs.mkdirSync(dirEncoded, { recursive: true })
+    fs.mkdirSync(dirSpaced, { recursive: true })
+    const nowSec = Math.floor(Date.now() / 1000)
+
+    fs.writeFileSync(
+      path.join(dirEncoded, 's1.json'),
+      JSON.stringify({
+        session_id: 'hermes-percent-20-dir',
+        model: 'gpt-5',
+        messages: [
+          { role: 'user', content: 'Encoded dir', timestamp: nowSec - 10 },
+          { role: 'assistant', content: 'Ok', timestamp: nowSec - 5, usage: { input_tokens: 200, output_tokens: 40 } }
+        ]
+      }),
+      'utf8'
+    )
+    fs.writeFileSync(
+      path.join(dirSpaced, 's2.json'),
+      JSON.stringify({
+        session_id: 'hermes-spaced-dir',
+        model: 'gpt-5',
+        messages: [
+          { role: 'user', content: 'Spaced dir', timestamp: nowSec - 8 },
+          { role: 'assistant', content: 'Ok', timestamp: nowSec - 4, usage: { input_tokens: 300, output_tokens: 50 } }
+        ]
+      }),
+      'utf8'
+    )
+
+    const resEncoded = scanHermesSessions(dir, dirEncoded, 24, 30 * 86_400_000)
+    const resSpaced = scanHermesSessions(dir, dirSpaced, 24, 30 * 86_400_000)
+    assert.deepEqual(resEncoded.map((s) => s.sessionId), ['hermes-percent-20-dir'])
+    assert.deepEqual(resSpaced.map((s) => s.sessionId), ['hermes-spaced-dir'])
+  })
+})
+
+test('Final Medium #4: header scan cursor wraps back to 0 cleanly after LRU eviction of early file ID', async () => {
+  await withTempDir((dir) => {
+    const files: string[] = []
+    for (let i = 1; i <= 90; i++) {
+      const f = path.join(dir, `export-${String(i).padStart(3, '0')}.json`)
+      fs.writeFileSync(
+        f,
+        JSON.stringify({
+          sessionId: `internal-sess-${String(i).padStart(3, '0')}`,
+          messages: [{ id: `msg-${i}`, type: 'user', content: `Hi ${i}` }]
+        }),
+        'utf8'
+      )
+      files.push(f)
+    }
+
+    const disc = new DirectoryDiscoveryCache(8, 10_000)
+    // Small capacity (64) so scanning all 90 files evicts internal-sess-001!
+    const smallIndex = new InternalFileIdIndex(64)
+    const dirSig = 'sig-evict-test'
+
+    // Pass 1: search for file #90 -> scans 1..90 across 4 ticks, evicting internal-sess-001 from smallIndex
+    let foundLast = false
+    for (let t = 0; t < 5; t++) {
+      const added = selectPriorityFiles({
+        allFiles: files,
+        seenFiles: new Set(),
+        query: parseAdapterPriorityQuery(['internal-sess-090']),
+        discoveryCache: disc,
+        missScope: 'test-scope',
+        dirSig,
+        internalIdIndex: smallIndex,
+        peekHeaderIds: true
+      })
+      if (added.some((x) => x.file === files[89])) {
+        foundLast = true
+        break
+      }
+    }
+    assert.equal(foundLast, true, 'Pass 1 must reach file #90')
+    assert.equal(smallIndex.peekAll('internal-sess-001').length, 0, 'Early entry should be evicted from 64-entry index')
+
+    // Pass 2: now target evicted early file #1 -> cursor must wrap back to 0 and find it immediately!
+    const wrapped = selectPriorityFiles({
+      allFiles: files,
+      seenFiles: new Set(),
+      query: parseAdapterPriorityQuery(['internal-sess-001']),
+      discoveryCache: disc,
+      missScope: 'test-scope',
+      dirSig,
+      internalIdIndex: smallIndex,
+      peekHeaderIds: true
+    })
+    assert.ok(
+      wrapped.some((x) => x.file === files[0]),
+      'Header scan cursor must wrap to 0 and rediscover evicted early file #1'
+    )
+  })
+})
+
+test('Final Medium #5: unclosed <USER_REQUEST> with 64k spaces runs in linear time without losing normal unwrapping', () => {
+  const evil64k = '<USER_REQUEST>' + ' '.repeat(64_000) + 'Fix bug'
+  const t0 = performance.now()
+  const out = extractCleanSessionTitle(evil64k)
+  const elapsedMs = performance.now() - t0
+  assert.equal(out, 'Fix bug')
+  assert.ok(elapsedMs < 50, `Unclosed <USER_REQUEST> + 64k spaces must run in <50ms (took ${elapsedMs.toFixed(1)}ms)`)
+
+  // Inline mention & paired envelope behavior preserved
+  assert.equal(
+    extractCleanSessionTitle('Why does <USER_REQUEST> disappear?'),
+    'Why does <USER_REQUEST> disappear?'
+  )
+  assert.equal(
+    extractCleanSessionTitle('Prefix\n<USER_REQUEST>\n  Real prompt\n</USER_REQUEST>\nFooter'),
+    'Real prompt'
+  )
+})
+
+test('Final Medium #6: computeColdResendTokens returns 0 for output-only turns with no measured prompt tokens', () => {
+  const t0 = Date.now() - 60_000
+  const outputOnlySess = buildSessionMetrics({
+    source: 'claude',
+    sessionId: 'cold-resend-out-only',
+    title: 'Output only',
+    model: 'claude-sonnet-4-6',
+    updatedAt: t0,
+    running: false,
+    turnCount: 1,
+    steps: [
+      { turnIndex: 1, startedAt: t0 - 2000, endedAt: t0, model: 'claude-sonnet-4-6', input: 0, cached: 0, cacheWrite: 0, output: 900, reasoning: 0 }
+    ]
+  })
+  assert.equal(computeColdResendTokens(outputOnlySess), 0, 'Output-only turn must report 0 coldResendTokens')
+  const health = computeCacheHealth(outputOnlySess, {
+    nowMs: t0 + 600_000,
+    cacheTtlMinutes: 5,
+    compactRecommendK: 120
+  })
+  assert.equal(health.coldResendTokens, 0)
+  assert.equal(health.status, 'disabled')
 })

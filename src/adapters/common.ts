@@ -201,7 +201,8 @@ export class DirectoryDiscoveryCache {
   ): { allFiles: string[]; recent: DiscoveredFileItem[]; dirSig: string } {
     const nowMs = Date.now()
     const cutoff = nowMs - maxAgeMs
-    const hit = this.cache.get(cacheKey)
+    const exactKey = `${cacheKey}\0${JSON.stringify(roots.map(exactFsKey))}`
+    const hit = this.cache.get(exactKey)
 
     if (hit && nowMs - hit.scannedAt < this.ttlMs) {
       let dirsUnchanged = hit.dirs.length > 0
@@ -248,7 +249,7 @@ export class DirectoryDiscoveryCache {
 
     const dirSig = dirs.map((d) => `${d.dir}:${d.mtimeNs}`).join('|')
     if (dirs.length > 0) {
-      this.cache.set(cacheKey, {
+      this.cache.set(exactKey, {
         scannedAt: nowMs,
         dirSig,
         dirs,
@@ -302,6 +303,23 @@ export function normFsPath(p?: string | null): string {
     .replace(/\\/g, '/')
     .replace(/\/+$/, '')
     .toLowerCase()
+}
+
+/**
+ * Exact filesystem path key for cache scoping — never percent-decodes literal
+ * `%20` directory names so `Project%20A` and `Project A` stay strictly distinct.
+ */
+export function exactFsKey(p?: string | null): string {
+  const raw = String(p || '').trim()
+  if (!raw) return ''
+  const resolved = path.resolve(raw).replace(/\\/g, '/').replace(/\/+$/, '')
+  return process.platform === 'win32' || process.platform === 'darwin'
+    ? resolved.toLowerCase()
+    : resolved
+}
+
+export function rootsCacheKey(prefix: string, roots: readonly string[]): string {
+  return `${prefix}:${JSON.stringify(roots.map(exactFsKey))}`
 }
 
 export function isPathInside(target?: string | null, root?: string | null): boolean {
@@ -532,7 +550,8 @@ export function matchesPriorityFileName(
   return false
 }
 
-const HEADER_SESSION_ID_RE = /"(?:sessionId|session_id|id)"\s*:\s*"([^"\r\n]{4,128})"/g
+const HEADER_SESSION_KEY_RE = /"(?:sessionId|session_id)"\s*:\s*"([^"\r\n]{4,128})"/g
+const HEADER_GENERIC_ID_RE = /"id"\s*:\s*"([^"\r\n]{4,128})"/g
 
 /**
  * Bounded multi-path internal-ID-to-file index so switching adapter roots never
@@ -606,12 +625,22 @@ function peekFileHeaderSessionIds(filePath: string): string[] {
     if (bytesRead <= 0) return []
     const head = buf.toString('utf8', 0, bytesRead)
     const out: string[] = []
-    HEADER_SESSION_ID_RE.lastIndex = 0
+    // Prefer explicit sessionId/session_id fields first so nested message "id" values
+    // don't bloat or evict real session IDs from InternalFileIdIndex.
+    HEADER_SESSION_KEY_RE.lastIndex = 0
     let m: RegExpExecArray | null
-    while ((m = HEADER_SESSION_ID_RE.exec(head)) !== null) {
+    while ((m = HEADER_SESSION_KEY_RE.exec(head)) !== null) {
       const id = m[1]?.trim()
       if (id && !out.includes(id)) out.push(id)
-      if (out.length >= 4) break
+      if (out.length >= 2) break
+    }
+    if (!out.length) {
+      HEADER_GENERIC_ID_RE.lastIndex = 0
+      while ((m = HEADER_GENERIC_ID_RE.exec(head)) !== null) {
+        const id = m[1]?.trim()
+        if (id && !out.includes(id)) out.push(id)
+        if (out.length >= 2) break
+      }
     }
     return out
   } catch {
@@ -734,8 +763,9 @@ export function selectPriorityFiles(params: {
     }
   }
 
-  // Optional bounded monotonic header-ID scan for cold-start noncanonical filenames (e.g. export.json)
-  // Retains cursor progress across TTL refreshes so even 1,200+ file directories converge monotonically.
+  // Optional bounded monotonic header-ID scan for cold-start noncanonical filenames (e.g. export.json).
+  // Retains cursor progress across TTL refreshes and wraps back to 0 when an uncached target
+  // remains unmatched after a completed pass (e.g. after LRU eviction of an early entry).
   let headerScanComplete = !peekHeaderIds
   if (peekHeaderIds && internalIdIndex) {
     const stillUnmatched = uncachedTargets.filter((pid) => !matchedExactTargets.has(pid))
@@ -744,10 +774,11 @@ export function selectPriorityFiles(params: {
         ? discoveryCache.getHeaderScanProgress(missScope, dirSig)
         : { cursor: 0, complete: false }
     headerScanComplete = progress.complete
-    if (stillUnmatched.length && !progress.complete) {
+    if (stillUnmatched.length) {
       const peekBudget = 24
       let peeked = 0
-      let cursor = progress.cursor
+      // Wrap cleanly to 0 if a previous pass completed and an uncached target is still unmatched.
+      let cursor = progress.complete || progress.cursor >= allFiles.length ? 0 : progress.cursor
       const targetSet = new Set(stillUnmatched)
       while (cursor < allFiles.length && peeked < peekBudget) {
         const file = allFiles[cursor++]
@@ -963,15 +994,41 @@ function stripLeadingWrapperPrefixes(input: string): string {
 }
 
 function unwrapUserRequestEnvelope(text: string): string {
-  // 1. Explicit paired <USER_REQUEST>...</USER_REQUEST> envelope
-  const paired = text.match(/<USER_REQUEST\b[^>]*>\s*([\s\S]*?)<\/USER_REQUEST>/i)
-  if (paired?.[1] !== undefined) {
-    return paired[1].trim()
-  }
-  // 2. Unclosed envelope ONLY when <USER_REQUEST> begins a line (never inline mentions like "Why does <USER_REQUEST> disappear?")
-  const lineStart = text.match(/(?:^|\n)\s*<USER_REQUEST\b[^>]*>\s*([\s\S]*)$/i)
-  if (lineStart?.[1] !== undefined) {
-    return lineStart[1].trim()
+  const lower = text.toLowerCase()
+  const openTag = '<user_request'
+  let pos = 0
+  while (pos < lower.length) {
+    const start = lower.indexOf(openTag, pos)
+    if (start < 0) break
+    const afterName = start + openTag.length
+    const nextCh = afterName < lower.length ? lower.charCodeAt(afterName) : 0
+    // Require tag-name boundary ('>', '/', or whitespace)
+    if (nextCh !== 0x3e && nextCh !== 0x2f && nextCh > 0x20) {
+      pos = afterName
+      continue
+    }
+    const openEnd = text.indexOf('>', afterName)
+    if (openEnd < 0) break
+
+    // 1. Explicit paired <USER_REQUEST>...</USER_REQUEST> envelope
+    const closeIdx = lower.indexOf('</user_request>', openEnd + 1)
+    if (closeIdx >= 0) {
+      return text.slice(openEnd + 1, closeIdx).trim()
+    }
+
+    // 2. Unclosed envelope ONLY when <USER_REQUEST> begins a line (linear-time scan, never inline mentions)
+    const lineStart = text.lastIndexOf('\n', start - 1) + 1
+    let onlyWsBefore = true
+    for (let i = lineStart; i < start; i++) {
+      if (text.charCodeAt(i) > 0x20) {
+        onlyWsBefore = false
+        break
+      }
+    }
+    if (onlyWsBefore) {
+      return text.slice(openEnd + 1).trim()
+    }
+    pos = openEnd + 1
   }
   return text
 }

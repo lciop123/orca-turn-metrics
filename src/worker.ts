@@ -532,7 +532,9 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
-  const resolveHostContext = async (): Promise<{
+  const resolveHostContext = async (
+    domainIndex?: ReturnType<typeof loadOrcaDomainIndex>
+  ): Promise<{
     focusedWorkspace: MetricsStatePayload['focusedWorkspace']
     focusedHint: FocusedSessionHint | null
     workingPrefixes: ScopedPrefixBucket
@@ -552,17 +554,30 @@ export default function activate(orca: OrcaWorkerApi): void {
     const terminalProviderMap = new Map<string, AgentSource>()
     const workingEntries: Array<{ id: string; source: AgentSource | null }> = []
     const seenWorkingEntry = new Set<string>()
-    const addWorkingEntry = (id?: string | null, rawAgent?: string | null) => {
+    const addWorkingEntry = (id?: string | null, source?: AgentSource | null) => {
       if (!id || typeof id !== 'string') return
       const trimmed = id.trim()
       if (!trimmed) return
-      const source = normalizeAgentHint(rawAgent)
       const dedupeKey = `${source || ''}:${trimmed}`
       if (seenWorkingEntry.has(dedupeKey)) return
       seenWorkingEntry.add(dedupeKey)
-      workingEntries.push({ id: trimmed, source })
+      workingEntries.push({ id: trimmed, source: source ?? null })
     }
     let isSharedPathWorkspace = false
+
+    const rawAgents: Array<{
+      terminalId?: string
+      sessionId?: string
+      state?: string
+      source: AgentSource | null
+    }> = []
+    const rawRuntimeSessions: Array<{
+      sessionId?: string
+      inFocused: boolean
+      inExplicitFocusedWs: boolean
+      running: boolean
+      source: AgentSource | null
+    }> = []
 
     try {
       const ctx = orca.host.has('workspace.readContext')
@@ -612,23 +627,12 @@ export default function activate(orca: OrcaWorkerApi): void {
               : typeof (a as any).provider === 'string'
                 ? (a as any).provider
                 : undefined
-          const agentSource = normalizeAgentHint(agentRaw)
-          if (a.terminalId && a.sessionId) {
-            terminalSessionMap.set(a.terminalId, a.sessionId)
-            if (agentSource) terminalProviderMap.set(a.terminalId, agentSource)
-          }
-          if (a.sessionId) {
-            for (const v of normalizeNativeIdVariants(a.sessionId)) {
-              addToScopedBucket(workspaceSessionPrefixes, v, agentSource)
-              // Only 'working' means actively generating a turn; 'waiting' and 'blocked' are idle/paused tabs.
-              if (a.state === 'working') {
-                addToScopedBucket(workingPrefixes, v, agentSource)
-              }
-            }
-            if (a.state === 'working') {
-              addWorkingEntry(a.sessionId, agentRaw)
-            }
-          }
+          rawAgents.push({
+            terminalId: a.terminalId,
+            sessionId: a.sessionId,
+            state: a.state,
+            source: normalizeAgentHint(agentRaw)
+          })
         }
       }
 
@@ -644,26 +648,109 @@ export default function activate(orca: OrcaWorkerApi): void {
             !focusedWorkspace?.id ||
             !s.workspaceId ||
             sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)
+          const inExplicitFocusedWs = Boolean(
+            focusedWorkspace?.id && s.workspaceId && sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)
+          )
           const sessAgentRaw =
             typeof (s as any).agent === 'string'
               ? (s as any).agent
               : typeof (s as any).provider === 'string'
                 ? (s as any).provider
                 : undefined
-          const sessSource = normalizeAgentHint(sessAgentRaw)
-          for (const v of normalizeNativeIdVariants(s.sessionId)) {
-            if (focusedWorkspace?.id && s.workspaceId && sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)) {
-              addToScopedBucket(workspaceSessionPrefixes, v, sessSource)
-            }
-            if (s.running && inFocused) addToScopedBucket(runtimeSessionPrefixes, v, sessSource)
-          }
-          if (s.running && inFocused && s.sessionId) {
-            addWorkingEntry(s.sessionId, sessAgentRaw)
-          }
+          rawRuntimeSessions.push({
+            sessionId: s.sessionId,
+            inFocused,
+            inExplicitFocusedWs,
+            running: Boolean(s.running),
+            source: normalizeAgentHint(sessAgentRaw)
+          })
         }
       }
     } catch {
       /* host queries are best-effort */
+    }
+
+    // Reconcile known providers across agents.list, agent.listSessions, focusedHint, and domain records
+    // BEFORE populating unscoped buckets so an untagged feed entry never leaks into another agent.
+    const knownProviderByVariant = new Map<string, AgentSource | 'ambiguous'>()
+    const recordKnownProvider = (id?: string | null, source?: AgentSource | null) => {
+      if (!id || !source) return
+      for (const v of normalizeNativeIdVariants(id)) {
+        const prev = knownProviderByVariant.get(v)
+        if (!prev) knownProviderByVariant.set(v, source)
+        else if (prev !== source) knownProviderByVariant.set(v, 'ambiguous')
+      }
+    }
+
+    if (focusedHint) {
+      const fhSource = normalizeAgentHint(focusedHint.agent)
+      if (fhSource) {
+        recordKnownProvider(focusedHint.providerSessionId, fhSource)
+        recordKnownProvider(focusedHint.orcaSessionId, fhSource)
+      }
+    }
+    for (const a of rawAgents) recordKnownProvider(a.sessionId, a.source)
+    for (const s of rawRuntimeSessions) recordKnownProvider(s.sessionId, s.source)
+    if (domainIndex && focusedWorkspace?.id) {
+      const dm = resolveWorkspaceDomainMatch(focusedWorkspace.id, domainIndex)
+      for (const e of dm.nativeIdEntries || []) {
+        recordKnownProvider(e.id, normalizeAgentHint(e.provider))
+      }
+    }
+
+    const resolveReconciledSource = (
+      explicit: AgentSource | null,
+      id?: string | null
+    ): AgentSource | null => {
+      if (explicit) return explicit
+      if (!id) return null
+      let found: AgentSource | null = null
+      for (const v of normalizeNativeIdVariants(id)) {
+        const prov = knownProviderByVariant.get(v)
+        if (prov === 'ambiguous') return null
+        if (prov) {
+          if (found && found !== prov) return null
+          found = prov
+        }
+      }
+      return found
+    }
+
+    for (const a of rawAgents) {
+      const resolvedSource = resolveReconciledSource(a.source, a.sessionId)
+      if (a.terminalId && a.sessionId) {
+        terminalSessionMap.set(a.terminalId, a.sessionId)
+        if (resolvedSource) terminalProviderMap.set(a.terminalId, resolvedSource)
+      }
+      if (a.sessionId) {
+        for (const v of normalizeNativeIdVariants(a.sessionId)) {
+          addToScopedBucket(workspaceSessionPrefixes, v, resolvedSource)
+          // Only 'working' means actively generating a turn; 'waiting' and 'blocked' are idle/paused tabs.
+          if (a.state === 'working') {
+            addToScopedBucket(workingPrefixes, v, resolvedSource)
+          }
+        }
+        if (a.state === 'working') {
+          addWorkingEntry(a.sessionId, resolvedSource)
+        }
+      }
+    }
+
+    for (const s of rawRuntimeSessions) {
+      const resolvedSource = resolveReconciledSource(s.source, s.sessionId)
+      if (s.sessionId) {
+        for (const v of normalizeNativeIdVariants(s.sessionId)) {
+          if (s.inExplicitFocusedWs) {
+            addToScopedBucket(workspaceSessionPrefixes, v, resolvedSource)
+          }
+          if (s.running && s.inFocused) {
+            addToScopedBucket(runtimeSessionPrefixes, v, resolvedSource)
+          }
+        }
+        if (s.running && s.inFocused) {
+          addWorkingEntry(s.sessionId, resolvedSource)
+        }
+      }
     }
 
     return {
@@ -855,6 +942,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const run = (async (): Promise<MetricsStatePayload> => {
       try {
         await Promise.all([initialSettingsReady, initialStorageReady])
+        const domainIndex = loadOrcaDomainIndex(homeDir)
         const {
           focusedWorkspace,
           focusedHint,
@@ -865,9 +953,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           terminalProviderMap,
           workingEntries,
           isSharedPathWorkspace
-        } = await resolveHostContext()
+        } = await resolveHostContext(domainIndex)
 
-        const domainIndex = loadOrcaDomainIndex(homeDir)
         const domainMatch = resolveWorkspaceDomainMatch(focusedWorkspace?.id, domainIndex)
         const strictWorkspaceIsolation =
           Boolean(focusedWorkspace?.id) && (domainMatch.hasWorkspaceRecord || isSharedPathWorkspace)

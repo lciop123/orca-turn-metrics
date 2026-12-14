@@ -10,6 +10,7 @@ import {
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
+  exactFsKey,
   extractCleanSessionTitle,
   extractCleanTitleFromParts,
   matchesPriorityQueryId,
@@ -20,6 +21,7 @@ import {
   parsePositiveContextWindow,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
+  rootsCacheKey,
   selectPriorityFiles,
   sqlPrefixUpperBound,
   statSafe,
@@ -181,7 +183,7 @@ function discoverHermesSourceLayout(
   const seenSingle = new Set<string>()
 
   const addDb = (p: string) => {
-    const norm = normFsPath(p)
+    const norm = exactFsKey(p)
     if (!norm || seenDb.has(norm)) return
     const st = statSafe(p)
     if (st?.isFile() && st.size > 0) {
@@ -191,7 +193,7 @@ function discoverHermesSourceLayout(
   }
 
   const addSessionDir = (d: string) => {
-    const norm = normFsPath(d)
+    const norm = exactFsKey(d)
     if (!norm || seenDirs.has(norm)) return
     if (statSafe(d)?.isDirectory()) {
       seenDirs.add(norm)
@@ -201,7 +203,7 @@ function discoverHermesSourceLayout(
 
   const addSingleFile = (p: string) => {
     if (!isHermesSessionFile(p)) return
-    const norm = normFsPath(p)
+    const norm = exactFsKey(p)
     if (!norm || seenSingle.has(norm)) return
     const st = statSafe(p)
     if (st?.isFile() && st.size > 0) {
@@ -265,7 +267,7 @@ function discoverHermesSourceLayout(
 
   const seenRoots = new Set<string>()
   for (const r of roots) {
-    const norm = normFsPath(r)
+    const norm = exactFsKey(r)
     if (!norm || seenRoots.has(norm)) continue
     seenRoots.add(norm)
     scanRoot(r)
@@ -1182,7 +1184,7 @@ export function scanHermesSessions(
   }
 
   if (sessionDirs.length > 0) {
-    const cacheKey = `hermes-files:${normFsPath(pathOverride || homeDir)}:${sessionDirs.map(normFsPath).sort().join('|')}`
+    const cacheKey = rootsCacheKey('hermes-files', [...sessionDirs].sort())
     const scanned = hermesDiscovery.scan(
       cacheKey,
       sessionDirs,
