@@ -89,6 +89,29 @@ export function statSafe(p: string): fs.Stats | null {
   }
 }
 
+export function walkFilesWithDirs(
+  dir: string,
+  pred: (fullPath: string) => boolean,
+  outFiles: string[] = [],
+  outDirs: Array<{ dir: string; mtimeNs: bigint }> = []
+): { files: string[]; dirs: Array<{ dir: string; mtimeNs: bigint }> } {
+  const st = statBigIntSafe(dir)
+  if (!st || !st.isDirectory()) return { files: outFiles, dirs: outDirs }
+  outDirs.push({ dir, mtimeNs: st.mtimeNs })
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true })
+  } catch {
+    return { files: outFiles, dirs: outDirs }
+  }
+  for (const ent of entries) {
+    const full = path.join(dir, ent.name)
+    if (ent.isDirectory()) walkFilesWithDirs(full, pred, outFiles, outDirs)
+    else if (ent.isFile() && pred(full)) outFiles.push(full)
+  }
+  return { files: outFiles, dirs: outDirs }
+}
+
 export function walkFiles(
   dir: string,
   pred: (fullPath: string) => boolean,
@@ -107,6 +130,118 @@ export function walkFiles(
     else if (ent.isFile() && pred(full)) out.push(full)
   }
   return out
+}
+
+export interface DiscoveredFileItem {
+  file: string
+  mtimeMs: number
+  size: number
+}
+
+interface DiscoveryCacheEntry {
+  scannedAt: number
+  dirSig: string
+  dirs: Array<{ dir: string; mtimeNs: bigint }>
+  allFiles: string[]
+  sortedItems: DiscoveredFileItem[]
+}
+
+/**
+ * Short-lived directory discovery cache that validates directory `mtimeNs`
+ * (O(dirs), not O(files)) on live polls and only re-stats the top recent files,
+ * avoiding repeated full directory walks and 1,000+ file stats on every poll.
+ */
+export class DirectoryDiscoveryCache {
+  private readonly cache: LruCache<string, DiscoveryCacheEntry>
+  private readonly missCache: LruCache<string, { dirSig: string; ts: number }>
+  private readonly ttlMs: number
+
+  constructor(maxEntries = 32, ttlMs = 10_000) {
+    this.cache = new LruCache(maxEntries)
+    this.missCache = new LruCache(256)
+    this.ttlMs = ttlMs
+  }
+
+  clear(): void {
+    this.cache.clear()
+    this.missCache.clear()
+  }
+
+  isRecentMiss(cacheScope: string, dirSig: string, id: string, nowMs = Date.now()): boolean {
+    const hit = this.missCache.get(`${cacheScope}|${id}`)
+    return Boolean(hit && hit.dirSig === dirSig && nowMs - hit.ts < this.ttlMs)
+  }
+
+  recordMiss(cacheScope: string, dirSig: string, id: string, nowMs = Date.now()): void {
+    this.missCache.set(`${cacheScope}|${id}`, { dirSig, ts: nowMs })
+  }
+
+  scan(
+    cacheKey: string,
+    roots: readonly string[],
+    pred: (fullPath: string) => boolean,
+    limit: number,
+    maxAgeMs: number,
+    dedupe?: (files: string[]) => string[]
+  ): { allFiles: string[]; recent: DiscoveredFileItem[]; dirSig: string } {
+    const nowMs = Date.now()
+    const cutoff = nowMs - maxAgeMs
+    const hit = this.cache.get(cacheKey)
+
+    if (hit && nowMs - hit.scannedAt < this.ttlMs) {
+      let dirsUnchanged = hit.dirs.length > 0
+      for (const d of hit.dirs) {
+        const st = statBigIntSafe(d.dir)
+        if (!st || !st.isDirectory() || st.mtimeNs !== d.mtimeNs) {
+          dirsUnchanged = false
+          break
+        }
+      }
+      if (dirsUnchanged) {
+        // Re-stat only the top recent slice to catch active writes without statting all old files.
+        const recent: DiscoveredFileItem[] = []
+        for (const item of hit.sortedItems) {
+          if (recent.length >= limit) break
+          const st = statSafe(item.file)
+          if (!st || !st.isFile() || st.size <= 0) continue
+          if (st.mtimeMs < cutoff) continue
+          item.mtimeMs = st.mtimeMs
+          item.size = st.size
+          recent.push({ file: item.file, mtimeMs: st.mtimeMs, size: st.size })
+        }
+        recent.sort((a, b) => b.mtimeMs - a.mtimeMs)
+        return { allFiles: hit.allFiles, recent, dirSig: hit.dirSig }
+      }
+    }
+
+    const rawFiles: string[] = []
+    const dirs: Array<{ dir: string; mtimeNs: bigint }> = []
+    for (const root of roots) {
+      walkFilesWithDirs(root, pred, rawFiles, dirs)
+    }
+    const allFiles = dedupe ? dedupe(rawFiles) : rawFiles
+    const sortedItems: DiscoveredFileItem[] = []
+    for (const file of allFiles) {
+      const st = statSafe(file)
+      if (!st || !st.isFile() || st.size <= 0) continue
+      sortedItems.push({ file, mtimeMs: st.mtimeMs, size: st.size })
+    }
+    sortedItems.sort((a, b) => b.mtimeMs - a.mtimeMs)
+
+    const dirSig = dirs.map((d) => `${d.dir}:${d.mtimeNs}`).join('|')
+    if (dirs.length > 0) {
+      this.cache.set(cacheKey, {
+        scannedAt: nowMs,
+        dirSig,
+        dirs,
+        allFiles,
+        sortedItems
+      })
+    }
+
+    const recent = sortedItems.filter((item) => item.mtimeMs >= cutoff).slice(0, limit)
+    return { allFiles, recent, dirSig }
+  }
 }
 
 export function listRecentFiles(
@@ -159,34 +294,152 @@ export function isPathInside(target?: string | null, root?: string | null): bool
 }
 
 const KNOWN_SOURCE_PREFIX_RE = /^(?:antigravity|claude|codex|opencode|gemini|pi|hermes):(.+)$/i
-const FILE_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+export const FILE_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+
+export interface AdapterPriorityQuery {
+  /** IDs that may match exact or unique abbreviated prefix. */
+  ids?: readonly string[]
+  /** Full exact-only IDs (e.g. pinned sessions) that must NEVER expand as prefixes. */
+  exactIds?: readonly string[]
+}
+
+export type AdapterPriorityInput = readonly string[] | AdapterPriorityQuery
+
+export interface PriorityLookupSpec {
+  /** Unscoped IDs when provider/source is unknown. */
+  any?: string[]
+  /** Provider-scoped IDs dispatched ONLY to that specific adapter. */
+  bySource?: Partial<Record<AgentSource, string[]>>
+  /** Exact-only provider-scoped IDs (e.g. pinnedKey) — never prefix-expanded. */
+  exactOnlyBySource?: Partial<Record<AgentSource, string[]>>
+}
+
+export type PriorityLookupInput = readonly string[] | PriorityLookupSpec
+
+export interface ParsedPriorityQuery {
+  /** Lowercased IDs eligible for exact match only (never prefix-expanded). */
+  exactOnlyLower: string[]
+  /** Lowercased IDs eligible for exact match first, then unique prefix fallback. */
+  flexibleLower: string[]
+  /** Union of all lowercased IDs (exactOnly + flexible) for exact equality lookup. */
+  allLower: string[]
+  /** Original-case raw IDs (deduplicated) for indexed native SQLite equality queries. */
+  allRaw: string[]
+  /** Original-case raw flexible IDs for indexed SQLite prefix range queries. */
+  flexibleRaw: string[]
+  /** Stable cache key suffix for DB adapters. */
+  cacheKey: string
+}
+
+function expandNormalizedIdVariants(raw: string): string[] {
+  const trimmed = raw.trim()
+  if (!trimmed) return []
+  const out = new Set<string>()
+  out.add(trimmed)
+  const srcMatch = trimmed.match(KNOWN_SOURCE_PREFIX_RE)
+  if (srcMatch?.[1]) out.add(srcMatch[1].trim())
+  if (/\.(jsonl|json)$/i.test(trimmed)) {
+    const base = path.basename(trimmed).replace(/\.(jsonl|json)$/i, '').trim()
+    if (base) out.add(base)
+  }
+  return [...out]
+}
+
+export function parseAdapterPriorityQuery(
+  input?: AdapterPriorityInput,
+  maxIds = 32
+): ParsedPriorityQuery {
+  const rawExact = Array.isArray(input) ? [] : input?.exactIds || []
+  const rawFlex = Array.isArray(input) ? input : input?.ids || []
+
+  const exactOnlyLower: string[] = []
+  const flexibleLower: string[] = []
+  const allLower: string[] = []
+  const allRaw: string[] = []
+  const flexibleRaw: string[] = []
+  const seenExact = new Set<string>()
+  const seenFlex = new Set<string>()
+  const seenAllLower = new Set<string>()
+  const seenAllRaw = new Set<string>()
+  const seenFlexRaw = new Set<string>()
+
+  const pushExact = (raw: string) => {
+    for (const v of expandNormalizedIdVariants(raw)) {
+      const low = v.toLowerCase()
+      if (!low) continue
+      if (!seenAllRaw.has(v) && allRaw.length < maxIds * 2) {
+        seenAllRaw.add(v)
+        allRaw.push(v)
+      }
+      if (!seenExact.has(low) && exactOnlyLower.length < maxIds) {
+        seenExact.add(low)
+        exactOnlyLower.push(low)
+      }
+      if (!seenAllLower.has(low) && allLower.length < maxIds) {
+        seenAllLower.add(low)
+        allLower.push(low)
+      }
+    }
+  }
+
+  const pushFlex = (raw: string) => {
+    for (const v of expandNormalizedIdVariants(raw)) {
+      const low = v.toLowerCase()
+      if (!low) continue
+      if (!seenAllRaw.has(v) && allRaw.length < maxIds * 2) {
+        seenAllRaw.add(v)
+        allRaw.push(v)
+      }
+      if (!seenFlexRaw.has(v) && flexibleRaw.length < maxIds * 2) {
+        seenFlexRaw.add(v)
+        flexibleRaw.push(v)
+      }
+      if (!seenFlex.has(low) && flexibleLower.length < maxIds) {
+        seenFlex.add(low)
+        flexibleLower.push(low)
+      }
+      if (!seenAllLower.has(low) && allLower.length < maxIds) {
+        seenAllLower.add(low)
+        allLower.push(low)
+      }
+    }
+  }
+
+  for (const r of rawExact) {
+    if (typeof r === 'string') pushExact(r)
+  }
+  for (const r of rawFlex) {
+    if (typeof r === 'string') pushFlex(r)
+  }
+
+  const keyExact = [...exactOnlyLower].sort().join(',')
+  const keyFlex = [...flexibleLower].sort().join(',')
+  const cacheKey = keyExact || keyFlex ? `e:${keyExact}|f:${keyFlex}` : ''
+  return { exactOnlyLower, flexibleLower, allLower, allRaw, flexibleRaw, cacheKey }
+}
 
 export function normalizePriorityIds(
   priorityIds?: readonly string[],
   maxIds = 32
 ): string[] {
-  if (!priorityIds || !priorityIds.length) return []
-  const out: string[] = []
-  const seen = new Set<string>()
-  const push = (raw: string) => {
-    const v = raw.trim().toLowerCase()
-    if (!v || seen.has(v) || out.length >= maxIds) return
-    seen.add(v)
-    out.push(v)
+  return parseAdapterPriorityQuery(priorityIds, maxIds).allLower
+}
+
+export function matchesExactId(candidateId: string, targetLower: string): boolean {
+  const cand = candidateId.trim().toLowerCase()
+  return Boolean(cand && targetLower && cand === targetLower)
+}
+
+export function matchesStrictPrefixId(candidateId: string, targetLower: string): boolean {
+  const cand = candidateId.trim().toLowerCase()
+  if (!cand || !targetLower || cand === targetLower) return false
+  if (targetLower.length >= 8 && cand.length > targetLower.length && cand.startsWith(targetLower)) {
+    return true
   }
-  for (const raw of priorityIds) {
-    if (typeof raw !== 'string') continue
-    const trimmed = raw.trim()
-    if (!trimmed) continue
-    push(trimmed)
-    const srcMatch = trimmed.match(KNOWN_SOURCE_PREFIX_RE)
-    if (srcMatch?.[1]) push(srcMatch[1])
-    if (/\.(jsonl|json)$/i.test(trimmed)) {
-      const base = path.basename(trimmed).replace(/\.(jsonl|json)$/i, '')
-      if (base) push(base)
-    }
+  if (cand.length >= 8 && targetLower.length > cand.length && targetLower.startsWith(cand)) {
+    return true
   }
-  return out
+  return false
 }
 
 export function matchesPriorityId(
@@ -194,14 +447,52 @@ export function matchesPriorityId(
   normalizedPriorityIds: readonly string[]
 ): boolean {
   if (!normalizedPriorityIds.length) return false
-  const cand = candidateId.trim().toLowerCase()
-  if (!cand) return false
   for (const pid of normalizedPriorityIds) {
-    if (cand === pid) return true
-    if (cand.length >= 8 && pid.length > cand.length && pid.startsWith(cand)) return true
-    if (pid.length >= 8 && cand.length > pid.length && cand.startsWith(pid)) return true
+    if (matchesExactId(candidateId, pid) || matchesStrictPrefixId(candidateId, pid)) return true
   }
   return false
+}
+
+export function matchesPriorityQueryId(
+  candidateId: string,
+  query: ParsedPriorityQuery
+): boolean {
+  for (const pid of query.allLower) {
+    if (matchesExactId(candidateId, pid)) return true
+  }
+  for (const pid of query.flexibleLower) {
+    if (matchesStrictPrefixId(candidateId, pid)) return true
+  }
+  return false
+}
+
+function extractFileIdCandidates(filePath: string): string[] {
+  const base = path.basename(filePath).replace(/\.(jsonl|json)$/i, '').toLowerCase()
+  if (!base) return []
+  const out = [base]
+  const uuidMatch = base.match(FILE_UUID_RE)
+  if (uuidMatch?.[1] && uuidMatch[1] !== base) out.push(uuidMatch[1])
+  const underIdx = base.lastIndexOf('_')
+  if (underIdx >= 0) {
+    const tail = base.slice(underIdx + 1)
+    if (tail.length >= 8 && !out.includes(tail)) out.push(tail)
+  }
+  const dashIdx = base.lastIndexOf('-')
+  if (dashIdx >= 0) {
+    const tail = base.slice(dashIdx + 1)
+    if (tail.length >= 8 && !out.includes(tail)) out.push(tail)
+  }
+  return out
+}
+
+export function matchesFileExactId(filePath: string, targetLower: string): boolean {
+  const candidates = extractFileIdCandidates(filePath)
+  return candidates.some((c) => c === targetLower)
+}
+
+export function matchesFilePrefixId(filePath: string, targetLower: string): boolean {
+  const candidates = extractFileIdCandidates(filePath)
+  return candidates.some((c) => matchesStrictPrefixId(c, targetLower))
 }
 
 export function matchesPriorityFileName(
@@ -209,22 +500,237 @@ export function matchesPriorityFileName(
   normalizedPriorityIds: readonly string[]
 ): boolean {
   if (!normalizedPriorityIds.length) return false
-  const base = path.basename(filePath).replace(/\.(jsonl|json)$/i, '').toLowerCase()
-  if (!base) return false
-  if (matchesPriorityId(base, normalizedPriorityIds)) return true
-  const uuidMatch = base.match(FILE_UUID_RE)
-  if (uuidMatch?.[1] && matchesPriorityId(uuidMatch[1], normalizedPriorityIds)) return true
-  const underIdx = base.lastIndexOf('_')
-  if (underIdx >= 0) {
-    const tail = base.slice(underIdx + 1)
-    if (tail.length >= 8 && matchesPriorityId(tail, normalizedPriorityIds)) return true
-  }
-  const dashIdx = base.lastIndexOf('-')
-  if (dashIdx >= 0) {
-    const tail = base.slice(dashIdx + 1)
-    if (tail.length >= 8 && matchesPriorityId(tail, normalizedPriorityIds)) return true
+  for (const pid of normalizedPriorityIds) {
+    if (matchesFileExactId(filePath, pid) || matchesFilePrefixId(filePath, pid)) return true
   }
   return false
+}
+
+const HEADER_SESSION_ID_RE = /"(?:sessionId|session_id|id)"\s*:\s*"([^"\r\n]{4,128})"/g
+const peekedFileSigCache = new Map<string, string>()
+
+function peekFileHeaderSessionIds(filePath: string): string[] {
+  let fd: number | null = null
+  try {
+    fd = fs.openSync(filePath, 'r')
+    const buf = Buffer.allocUnsafe(512)
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0)
+    if (bytesRead <= 0) return []
+    const head = buf.toString('utf8', 0, bytesRead)
+    const out: string[] = []
+    HEADER_SESSION_ID_RE.lastIndex = 0
+    let m: RegExpExecArray | null
+    while ((m = HEADER_SESSION_ID_RE.exec(head)) !== null) {
+      const id = m[1]?.trim()
+      if (id && !out.includes(id)) out.push(id)
+      if (out.length >= 4) break
+    }
+    return out
+  } catch {
+    return []
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd)
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+}
+
+/**
+ * Selects additional files matching a parsed priority query, prioritizing exact
+ * equality globally before unique/bounded prefix matches, consulting an optional
+ * internal-ID-to-file index and short-lived miss cache to avoid repeated full scans.
+ */
+export function selectPriorityFiles(params: {
+  allFiles: readonly string[]
+  seenFiles: Set<string>
+  query: ParsedPriorityQuery
+  discoveryCache?: DirectoryDiscoveryCache
+  missScope?: string
+  dirSig?: string
+  internalIdIndex?: LruCache<string, string>
+  fileIdExtractor?: (filePath: string) => string[]
+  peekHeaderIds?: boolean
+}): DiscoveredFileItem[] {
+  const {
+    allFiles,
+    seenFiles,
+    query,
+    discoveryCache,
+    missScope,
+    dirSig,
+    internalIdIndex,
+    fileIdExtractor,
+    peekHeaderIds
+  } = params
+  if (!query.allLower.length) return []
+
+  const added: DiscoveredFileItem[] = []
+  const addFile = (file: string): boolean => {
+    if (seenFiles.has(file)) return true
+    const st = statSafe(file)
+    if (!st || !st.isFile() || st.size <= 0) return false
+    seenFiles.add(file)
+    added.push({ file, mtimeMs: st.mtimeMs, size: st.size })
+    return true
+  }
+
+  const getCands = fileIdExtractor ?? extractFileIdCandidates
+  const matchedExactTargets = new Set<string>()
+  const uncachedTargets: string[] = []
+
+  // Fast path: check internalIdIndex & skip recently-cached misses
+  for (const pid of query.allLower) {
+    const indexedFile = internalIdIndex?.get(pid)
+    if (indexedFile) {
+      if (addFile(indexedFile)) {
+        matchedExactTargets.add(pid)
+        continue
+      }
+      internalIdIndex?.delete(pid)
+    }
+    if (discoveryCache && missScope && dirSig && discoveryCache.isRecentMiss(missScope, dirSig, pid)) {
+      continue
+    }
+    uncachedTargets.push(pid)
+  }
+
+  if (!uncachedTargets.length) return added
+
+  // Pass 1: Exact equality check over filenames (never suppressed by a prefix hit)
+  const remainingForPrefix: string[] = []
+  const flexSet = new Set(query.flexibleLower)
+  const fileCandsCache = new Map<string, string[]>()
+  const getCachedCands = (f: string): string[] => {
+    let c = fileCandsCache.get(f)
+    if (!c) {
+      c = getCands(f)
+      fileCandsCache.set(f, c)
+    }
+    return c
+  }
+
+  for (const pid of uncachedTargets) {
+    let foundExact = false
+    for (const file of allFiles) {
+      if (getCachedCands(file).some((c) => c === pid)) {
+        if (addFile(file)) {
+          foundExact = true
+          matchedExactTargets.add(pid)
+          break
+        }
+      }
+    }
+    if (!foundExact) {
+      if (flexSet.has(pid) && pid.length >= 8) {
+        remainingForPrefix.push(pid)
+      }
+    }
+  }
+
+  // Optional bounded header-ID peek for cold-start noncanonical filenames (e.g. export.json)
+  // that were not matched by filename or warm internalIdIndex.
+  if (peekHeaderIds && internalIdIndex) {
+    const stillUnmatched = uncachedTargets.filter((pid) => !matchedExactTargets.has(pid))
+    if (stillUnmatched.length) {
+      const peekBudget = 24
+      let peeked = 0
+      const targetSet = new Set(stillUnmatched)
+      for (const file of allFiles) {
+        if (peeked >= peekBudget) break
+        if (seenFiles.has(file)) continue
+        const sigKey = dirSig ? `${file}|${dirSig}` : file
+        if (peekedFileSigCache.get(file) === sigKey) continue
+        if (peekedFileSigCache.size >= 1024) peekedFileSigCache.clear()
+        peekedFileSigCache.set(file, sigKey)
+        peeked++
+        const ids = peekFileHeaderSessionIds(file)
+        for (const id of ids) {
+          const low = id.toLowerCase()
+          internalIdIndex.set(low, file)
+          if (targetSet.has(low)) {
+            if (addFile(file)) matchedExactTargets.add(low)
+          }
+        }
+        if (stillUnmatched.every((pid) => matchedExactTargets.has(pid))) break
+      }
+      // Remove any newly exact-matched targets from remainingForPrefix
+      for (let i = remainingForPrefix.length - 1; i >= 0; i--) {
+        if (matchedExactTargets.has(remainingForPrefix[i])) {
+          remainingForPrefix.splice(i, 1)
+        }
+      }
+    }
+  }
+
+  // Record exact-only misses only after optional cold header peek had a chance to find them
+  if (discoveryCache && missScope && dirSig) {
+    for (const pid of uncachedTargets) {
+      if (matchedExactTargets.has(pid)) continue
+      if (!(flexSet.has(pid) && pid.length >= 8)) {
+        discoveryCache.recordMiss(missScope, dirSig, pid)
+      }
+    }
+  }
+
+  // Pass 2: Prefix fallback for flexible IDs without an exact match (bounded to 2 hits to expose ambiguity)
+  for (const pid of remainingForPrefix) {
+    const hits: string[] = []
+    if (internalIdIndex) {
+      for (const k of internalIdIndex.keys()) {
+        if (matchesStrictPrefixId(k, pid)) {
+          const f = internalIdIndex.peek(k)
+          if (f && !hits.includes(f)) {
+            hits.push(f)
+            if (hits.length >= 2) break
+          }
+        }
+      }
+    }
+    if (hits.length < 2) {
+      for (const file of allFiles) {
+        if (hits.includes(file)) continue
+        if (getCachedCands(file).some((c) => matchesStrictPrefixId(c, pid))) {
+          hits.push(file)
+          if (hits.length >= 2) break
+        }
+      }
+    }
+    let addedAny = false
+    for (const f of hits) {
+      if (addFile(f)) addedAny = true
+    }
+    if (!addedAny && discoveryCache && missScope && dirSig) {
+      discoveryCache.recordMiss(missScope, dirSig, pid)
+    }
+  }
+
+  return added
+}
+
+/** Computes an exclusive upper-bound string for indexed SQLite prefix range queries (`id >= p AND id < nextPrefix(p)`). */
+export function sqlPrefixUpperBound(prefix: string): string | null {
+  if (!prefix) return null
+  const lastCode = prefix.charCodeAt(prefix.length - 1)
+  if (lastCode >= 0xffff) return null
+  return prefix.slice(0, -1) + String.fromCharCode(lastCode + 1)
+}
+
+/** Validates an explicit numeric context window limit before coercion (rejects booleans/objects/non-numeric strings). */
+export function parsePositiveContextWindow(raw: unknown): number | undefined {
+  let n: number
+  if (typeof raw === 'number') {
+    n = raw
+  } else if (typeof raw === 'string' && /^\s*\d+(?:\.\d+)?\s*$/.test(raw)) {
+    n = Number(raw.trim())
+  } else {
+    return undefined
+  }
+  if (!Number.isFinite(n) || n < 1024) return undefined
+  return Math.round(n)
 }
 
 export function isInternalScratchPath(p?: string | null): boolean {
@@ -244,6 +750,7 @@ export function cleanTitle(raw?: string | null, fallback = '未命名会话'): s
 const PURE_SYMBOL_LINE_RE = /^[\p{P}\p{S}\s]+$/u
 const PURE_XML_TAG_LINE_RE = /^<\/?[A-Za-z_][A-Za-z0-9_:-]*(?:\s+[^>]*)?\/?>$/
 const MAIL_HEADER_DIVIDER_RE = /^[─━\-=]{2,}\s*From:/i
+const MAX_WRAPPER_SCAN_LEN = 320
 
 const STRIP_XML_BLOCK_RES: readonly RegExp[] = [
   /<CONTEXT_SUMMARY\b[^>]*>[\s\S]*?(?:<\/CONTEXT_SUMMARY>|$)/gi,
@@ -267,31 +774,71 @@ const BOOTSTRAP_NOISE_PREFIX_RES: readonly RegExp[] = [
   /^This session is being continued from a previous conversation\b/i,
   /^The saved chat history\b/i,
   /^The following is a\s*<SYSTEM_MESSAGE>/i,
-  /^#\s*AGENTS\.md\b/i,
-  /^\[Orca\s+rules\s+update\b/i
+  /^#\s*AGENTS\.md\b/i
 ]
 
-const LEADING_WRAPPER_TAG_RES: readonly RegExp[] = [
-  /^\[Orca(?:\s+rules\s+update)?[:\s][^\]]*\]\s*/i,
-  /^\[Your\s+(?:SOUL|MEMORY|AGENTS|USER|HEARTBEAT)\.md[^\]]*\]\s*/i,
-  /^\[(?:Image|Attachment|Attached|File|Context)\s*#?\d*[^\]]*\]\s*/i,
-  /^<<<[^\r\n]*>>>\s*/
-]
+const ORCA_BRACKET_INNER_RE = /^Orca(?:\s+rules\s+update)?(?:[:\s]|$)/i
+const DOC_UPDATE_BRACKET_INNER_RE = /^Your\s+(?:SOUL|MEMORY|AGENTS|USER|HEARTBEAT)\.md(?:\b|$)/i
+const MEDIA_META_BRACKET_INNER_RE =
+  /^(?:Image|Attachment|Attached|File|Context)(?:\s*#\d+|\s+\d+|\s*:[\s\S]*)?$/i
 
+function isDocumentedWrapperBracket(inner: string): boolean {
+  const trimmed = inner.trim()
+  if (!trimmed) return false
+  return (
+    ORCA_BRACKET_INNER_RE.test(trimmed) ||
+    DOC_UPDATE_BRACKET_INNER_RE.test(trimmed) ||
+    MEDIA_META_BRACKET_INNER_RE.test(trimmed)
+  )
+}
+
+/**
+ * Linear-time O(n) leading wrapper prefix stripper (no quadratic regex backtracking).
+ * Only strips documented wrapper envelopes at the start of text/line so legitimate
+ * bracketed code titles like `[ContextMenu]` or `[FileNotFoundError] 如何处理？` remain intact.
+ */
 function stripLeadingWrapperPrefixes(input: string): string {
-  let s = input.trim()
-  let changed = true
-  while (changed && s) {
-    changed = false
-    for (const re of LEADING_WRAPPER_TAG_RES) {
-      const next = s.replace(re, '').trim()
-      if (next !== s) {
-        s = next
-        changed = true
+  let s = input.trimStart()
+  while (s) {
+    if (s.charCodeAt(0) === 0x5b /* '[' */) {
+      const searchEnd = Math.min(s.length, MAX_WRAPPER_SCAN_LEN)
+      const closeIdx = s.indexOf(']', 1)
+      if (closeIdx > 0 && closeIdx < searchEnd) {
+        const inner = s.slice(1, closeIdx)
+        if (isDocumentedWrapperBracket(inner)) {
+          s = s.slice(closeIdx + 1).trimStart()
+          continue
+        }
       }
+      break
     }
+    if (s.startsWith('<<<')) {
+      const nlIdx = s.indexOf('\n')
+      const limit = nlIdx >= 0 ? Math.min(nlIdx, MAX_WRAPPER_SCAN_LEN) : Math.min(s.length, MAX_WRAPPER_SCAN_LEN)
+      const endIdx = s.indexOf('>>>', 3)
+      if (endIdx >= 3 && endIdx + 3 <= limit) {
+        s = s.slice(endIdx + 3).trimStart()
+        continue
+      }
+      break
+    }
+    break
   }
-  return s
+  return s.trim()
+}
+
+function unwrapUserRequestEnvelope(text: string): string {
+  // 1. Explicit paired <USER_REQUEST>...</USER_REQUEST> envelope
+  const paired = text.match(/<USER_REQUEST\b[^>]*>\s*([\s\S]*?)<\/USER_REQUEST>/i)
+  if (paired?.[1] !== undefined) {
+    return paired[1].trim()
+  }
+  // 2. Unclosed envelope ONLY when <USER_REQUEST> begins a line (never inline mentions like "Why does <USER_REQUEST> disappear?")
+  const lineStart = text.match(/(?:^|\n)\s*<USER_REQUEST\b[^>]*>\s*([\s\S]*)$/i)
+  if (lineStart?.[1] !== undefined) {
+    return lineStart[1].trim()
+  }
+  return text
 }
 
 export function isNoiseTitleCandidate(text: string): boolean {
@@ -304,27 +851,26 @@ export function isNoiseTitleCandidate(text: string): boolean {
   for (const re of BOOTSTRAP_NOISE_PREFIX_RES) {
     if (re.test(s)) return true
   }
-  if (/^\[Orca(?:\s+rules\s+update)?[:\s][^\]]*\]$/i.test(s)) return true
-  if (/^\[Your\s+(?:SOUL|MEMORY|AGENTS|USER|HEARTBEAT)\.md[^\]]*\]$/i.test(s)) return true
+  if (s.charCodeAt(0) === 0x5b && s.charCodeAt(s.length - 1) === 0x5d && s.length <= MAX_WRAPPER_SCAN_LEN) {
+    const inner = s.slice(1, -1)
+    if (isDocumentedWrapperBracket(inner)) return true
+  }
   return false
 }
 
 /**
  * Extracts a clean, human-meaningful session title from a raw user prompt or
- * stored title string, unwrapping `<USER_REQUEST>` and stripping Orca/agent
- * wrapper prefixes, metadata blocks, and pure-symbol delimiter noise.
+ * stored title string, unwrapping `<USER_REQUEST>` envelopes and stripping Orca/agent
+ * wrapper prefixes, metadata blocks, and pure-symbol delimiter noise in linear time.
  * Returns `null` when the candidate is pure noise so adapters can keep scanning
- * subsequent human user messages.
+ * subsequent content parts or human user messages.
  */
 export function extractCleanSessionTitle(raw?: string | null): string | null {
   if (typeof raw !== 'string') return null
   let text = raw.replace(/\r\n?/g, '\n').trim()
   if (!text) return null
 
-  const userReqMatch = text.match(/<USER_REQUEST\b[^>]*>\s*([\s\S]*?)(?:<\/USER_REQUEST>|$)/i)
-  if (userReqMatch?.[1] !== undefined) {
-    text = userReqMatch[1].trim()
-  }
+  text = unwrapUserRequestEnvelope(text)
 
   for (const re of STRIP_XML_BLOCK_RES) {
     text = text.replace(re, '\n')
@@ -332,13 +878,15 @@ export function extractCleanSessionTitle(raw?: string | null): string | null {
   text = text.trim()
   if (!text) return null
 
-  // Reject entire message when it is an Orca/agent bootstrap or worker dispatch prompt
+  // Strip leading wrapper tags BEFORE bootstrap classification so prefixed dispatches
+  // like `[Orca: ctx]\nYou are working inside Orca...` are rejected as a whole, while
+  // `[Orca rules update: ...]\nFix login bug` preserves `Fix login bug`.
+  text = stripLeadingWrapperPrefixes(text)
+  if (!text) return null
+
   for (const re of BOOTSTRAP_NOISE_PREFIX_RES) {
     if (re.test(text)) return null
   }
-
-  text = stripLeadingWrapperPrefixes(text)
-  if (!text) return null
 
   for (const rawLine of text.split('\n')) {
     let line = stripLeadingWrapperPrefixes(rawLine)
@@ -348,6 +896,38 @@ export function extractCleanSessionTitle(raw?: string | null): string | null {
     line = stripLeadingWrapperPrefixes(line)
     if (!line || isNoiseTitleCandidate(line)) continue
     return cleanTitle(line, '') || null
+  }
+  return null
+}
+
+/**
+ * Applies `extractCleanSessionTitle` across multi-part message content blocks
+ * (skipping `tool_result` parts) until a real human title survives.
+ */
+export function extractCleanTitleFromParts(
+  content: unknown,
+  skipPart?: (text: string) => boolean
+): string | null {
+  if (typeof content === 'string') {
+    const s = content.trim()
+    if (!s || skipPart?.(s)) return null
+    return extractCleanSessionTitle(s)
+  }
+  if (!Array.isArray(content)) return null
+  for (const part of content) {
+    let raw = ''
+    if (typeof part === 'string') {
+      raw = part
+    } else if (part && typeof part === 'object') {
+      const rec = part as Record<string, unknown>
+      if (rec.type === 'tool_result') continue
+      if (typeof rec.text === 'string') raw = rec.text
+      else if (typeof rec.content === 'string') raw = rec.content
+    }
+    const trimmed = raw.trim()
+    if (!trimmed || skipPart?.(trimmed)) continue
+    const cleaned = extractCleanSessionTitle(trimmed)
+    if (cleaned) return cleaned
   }
   return null
 }
@@ -370,7 +950,8 @@ export function resolveSessionTitle(
 
 /**
  * Computes `contextDeltaTokens` between consecutive chronological turns when both
- * turns have trustworthy positive `endContextTokens` and did not switch models.
+ * turns have consecutive turn indices, trustworthy positive `endContextTokens`,
+ * and did not switch models between their final calls.
  */
 export function annotateTurnContextDeltas(turnsChronological: TurnMetric[]): TurnMetric[] {
   if (!Array.isArray(turnsChronological) || turnsChronological.length < 2) {
@@ -380,6 +961,15 @@ export function annotateTurnContextDeltas(turnsChronological: TurnMetric[]): Tur
   for (let i = 1; i < turnsChronological.length; i++) {
     const prev = turnsChronological[i - 1]
     const cur = turnsChronological[i]
+
+    if (
+      typeof prev.turnIndex === 'number' &&
+      typeof cur.turnIndex === 'number' &&
+      cur.turnIndex !== prev.turnIndex + 1
+    ) {
+      delete cur.contextDeltaTokens
+      continue
+    }
 
     const prevCtx =
       typeof prev.endContextTokens === 'number' && Number.isFinite(prev.endContextTokens)
@@ -395,8 +985,8 @@ export function annotateTurnContextDeltas(turnsChronological: TurnMetric[]): Tur
       continue
     }
 
-    const prevModel = normalizeModelName(prev.model)?.toLowerCase()
-    const curModel = normalizeModelName(cur.model)?.toLowerCase()
+    const prevModel = normalizeModelName(prev.endModel ?? prev.model)?.toLowerCase()
+    const curModel = normalizeModelName(cur.endModel ?? cur.model)?.toLowerCase()
     if (prevModel && curModel && prevModel !== curModel) {
       delete cur.contextDeltaTokens
       continue
@@ -764,6 +1354,7 @@ export function resolveEffectiveUpdatedAt(
 export function buildSessionMetrics(params: {
   source: AgentSource
   sessionId: string
+  sessionIdAliases?: string[]
   title: string
   cwd?: string
   branch?: string
@@ -775,6 +1366,8 @@ export function buildSessionMetrics(params: {
   skipCacheExpiryDetection?: boolean
   /** Explicitly logged model context window limit (tokens), ONLY when reported by the session log. */
   contextWindowTokens?: number
+  /** False when latestContext / endContextTokens come from synthetic weights or aggregate session totals rather than real measured calls. */
+  hasMeasuredContext?: boolean
   /** Session-level residual tokens reported without per-turn attribution (added only to totals, never fabricating steps or altering latestContext). */
   extraSessionTotals?: ExtraSessionTotals
 }): SessionMetrics | null {
@@ -871,12 +1464,17 @@ export function buildSessionMetrics(params: {
     const entryInput = firstCall ? Math.max(0, firstCall.input) : 0
     const entryCached = firstCall ? Math.max(0, firstCall.cached) : 0
     const entryCacheWrite = firstCall ? Math.max(0, firstCall.cacheWrite) : 0
-    const endContextTokens = lastCall
-      ? Math.max(0, lastCall.input) +
-        Math.max(0, lastCall.cached) +
-        Math.max(0, lastCall.cacheWrite) +
-        visibleOutputTokens(lastCall.output, lastCall.reasoning)
+    const entryModel = firstCall?.model || tModel
+    const endModel = lastCall?.model || tModel
+    const lastCallPromptTokens = lastCall
+      ? Math.max(0, lastCall.input) + Math.max(0, lastCall.cached) + Math.max(0, lastCall.cacheWrite)
       : 0
+    // Only record endContextTokens when the final call actually reported prompt usage;
+    // output-only rows must not masquerade as a shrunk full context footprint.
+    const endContextTokens =
+      lastCall && lastCallPromptTokens > 0
+        ? lastCallPromptTokens + visibleOutputTokens(lastCall.output, lastCall.reasoning)
+        : undefined
 
     const tps = computeReliableTps(timedOut, timedGenMs)
     if (tps != null) {
@@ -888,6 +1486,8 @@ export function buildSessionMetrics(params: {
       startedAt,
       endedAt,
       model: tModel,
+      ...(entryModel ? { entryModel } : {}),
+      ...(endModel ? { endModel } : {}),
       input: tIn,
       cached: tCached,
       cacheWrite: tWrite,
@@ -901,7 +1501,7 @@ export function buildSessionMetrics(params: {
       entryInput,
       entryCached,
       entryCacheWrite,
-      endContextTokens
+      ...(endContextTokens !== undefined ? { endContextTokens } : {})
     })
   }
 
@@ -947,16 +1547,24 @@ export function buildSessionMetrics(params: {
   const finalTotReas = extraReas > 0 ? Math.min(finalOut, totReas + extraReas) : totReas
 
   const loggedContextWindow =
-    typeof params.contextWindowTokens === 'number' &&
-    Number.isFinite(params.contextWindowTokens) &&
-    params.contextWindowTokens >= 1024
-      ? Math.round(params.contextWindowTokens)
-      : undefined
+    params.hasMeasuredContext === false
+      ? undefined
+      : parsePositiveContextWindow(params.contextWindowTokens)
+  const cleanAliases = Array.isArray(params.sessionIdAliases)
+    ? [
+        ...new Set(
+          params.sessionIdAliases
+            .map((a) => (typeof a === 'string' ? a.trim() : ''))
+            .filter((a) => a && a.toLowerCase() !== params.sessionId.trim().toLowerCase())
+        )
+      ]
+    : []
 
   return {
     key: `${params.source}:${params.sessionId}`,
     source: params.source,
     sessionId: params.sessionId,
+    ...(cleanAliases.length ? { sessionIdAliases: cleanAliases } : {}),
     title: cleanTitle(params.title),
     cwd: params.cwd,
     branch: params.branch,
@@ -978,6 +1586,7 @@ export function buildSessionMetrics(params: {
     avgTps: avgTps && Number.isFinite(avgTps) ? avgTps : null,
     avgTtftMs: avgTtftMs && Number.isFinite(avgTtftMs) ? avgTtftMs : null,
     turns: turnsNewestFirst,
-    ...(loggedContextWindow !== undefined ? { contextWindowTokens: loggedContextWindow } : {})
+    ...(loggedContextWindow !== undefined ? { contextWindowTokens: loggedContextWindow } : {}),
+    ...(params.hasMeasuredContext === false ? { hasMeasuredContext: false } : {})
   }
 }

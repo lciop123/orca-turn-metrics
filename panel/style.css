@@ -1275,11 +1275,13 @@ body {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-width: 0;
 }
 
 .stat .k {
   font-size: 10px;
   color: var(--muted);
+  overflow-wrap: anywhere;
 }
 
 .stat .v {
@@ -2151,6 +2153,12 @@ html.popover-mode .heatmap-scroll::-webkit-scrollbar-thumb:hover {
 
 html.popover-mode .grid-4 {
   grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@media (max-width: 520px) {
+  html.popover-mode .grid-4 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 html.popover-mode .turn-list,

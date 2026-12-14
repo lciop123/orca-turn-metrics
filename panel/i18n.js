@@ -175,7 +175,8 @@
       chSaveBtn: '保存',
       chResetBtn: '默认',
       settingsSaveFailed: '保存设置失败，已恢复原设置，请重试',
-      settingsSavePartialFailed: '部分设置已写入且回滚失败，请核对当前生效值'
+      settingsSavePartialFailed: '部分设置已写入且回滚失败，请核对当前生效值',
+      storageSaveFailed: '保存面板折叠状态失败，已恢复原状态'
     },
     en: {
       htmlLang: 'en',
@@ -319,7 +320,8 @@
       chSaveBtn: 'Save',
       chResetBtn: 'Reset',
       settingsSaveFailed: 'Failed to save setting. Previous values restored — please try again.',
-      settingsSavePartialFailed: 'Only part of the setting saved and rollback failed — please check active values.'
+      settingsSavePartialFailed: 'Only part of the setting saved and rollback failed — please check active values.',
+      storageSaveFailed: 'Failed to save section state. Previous layout restored.'
     }
   }
 
@@ -625,15 +627,21 @@
       : `本轮上下文净减 ${signedTokensStr} tokens（相比上一轮）`
   }
 
-  function formatContextWindowUsage(usedStr, limitStr, pct) {
+  function formatContextWindowUsage(usedStr, limitStr, pct, rawPct) {
+    if (typeof rawPct === 'number' && Number.isFinite(rawPct) && rawPct > 100) {
+      return `${usedStr} / ${limitStr} (100%+)`
+    }
     return `${usedStr} / ${limitStr} (${pct}%)`
   }
 
-  function formatContextWindowTitle(usedStr, limitStr, pct, lang) {
+  function formatContextWindowTitle(usedStr, limitStr, pct, lang, rawPct) {
+    const overage = typeof rawPct === 'number' && Number.isFinite(rawPct) && rawPct > 100
     if (lang === 'en') {
-      return `Logged context usage: ${usedStr} / ${limitStr} (${pct}%) — limit reported directly by session log`
+      const pctText = overage ? `100% full, ${rawPct}% raw` : `${pct}%`
+      return `Logged context usage: ${usedStr} / ${limitStr} (${pctText}) — limit reported directly by session log`
     }
-    return `当前上下文占用：${usedStr} / ${limitStr}（${pct}%）— 模型窗口上限来自会话日志上报`
+    const pctText = overage ? `已达 100%，原始 ${rawPct}%` : `${pct}%`
+    return `当前上下文占用：${usedStr} / ${limitStr}（${pctText}）— 模型窗口上限来自会话日志上报`
   }
 
   function formatControlsSummary(scope, preset, lang) {

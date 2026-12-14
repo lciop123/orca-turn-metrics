@@ -3,20 +3,23 @@ import { createRequire } from 'node:module'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  DirectoryDiscoveryCache,
   LruCache,
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
   extractCleanSessionTitle,
-  listRecentFiles,
-  matchesPriorityId,
+  normFsPath,
   normalizeModelName,
-  normalizePriorityIds,
   orcaAppDataRoots,
+  parseAdapterPriorityQuery,
   parseIsoMs,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
+  selectPriorityFiles,
+  statBigIntSafe,
   statSafe,
+  type AdapterPriorityInput,
   type RawStep
 } from './common.ts'
 
@@ -212,10 +215,12 @@ const sessionCache = new LruCache<
   string,
   { sig: string; liveStepStartMs: number; session: SessionMetrics | null }
 >(150)
+const agyDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 
 export function clearAntigravityCache(): void {
   sessionCache.clear()
   dbMemo.clear()
+  agyDiscovery.clear()
 }
 
 function isAntigravitySessionRunning(
@@ -386,47 +391,61 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   return cloneSessionMetrics(session)
 }
 
+function extractAgyConvId(filePath: string): string[] {
+  const normFile = filePath.replace(/\\/g, '/')
+  const m = normFile.match(/\/brain\/([^/]+)\/\.system_generated\//i)
+  const convId = (m?.[1] || path.basename(path.dirname(filePath))).toLowerCase()
+  return convId ? [convId] : []
+}
+
 export function scanAntigravitySessions(
   homeDir = defaultHomeDir(),
   limit = 24,
-  priorityIds: string[] = [],
+  priorityIds: AdapterPriorityInput = [],
   maxAgeMs = 30 * 86_400_000
 ): SessionMetrics[] {
-  const candidates: string[] = []
-  for (const brainDir of discoverBrainDirs(homeDir)) {
-    try {
-      for (const d of fs.readdirSync(brainDir, { withFileTypes: true })) {
-        if (!d.isDirectory() || d.name.startsWith('.')) continue
-        const logsDir = path.join(brainDir, d.name, '.system_generated', 'logs')
-        const full = path.join(logsDir, 'transcript_full.jsonl')
-        if (fs.existsSync(full)) candidates.push(full)
-        else {
-          const compact = path.join(logsDir, 'transcript.jsonl')
-          if (fs.existsSync(compact)) candidates.push(compact)
+  const brainDirs = discoverBrainDirs(homeDir)
+  if (!brainDirs.length) return []
+  const cacheKey = `agy:${brainDirs.map(normFsPath).join('|')}`
+  const { allFiles, recent, dirSig } = agyDiscovery.scan(
+    cacheKey,
+    brainDirs,
+    (p) => {
+      const base = path.basename(p)
+      return (
+        (base === 'transcript_full.jsonl' || base === 'transcript.jsonl') &&
+        p.replace(/\\/g, '/').includes('/.system_generated/logs/')
+      )
+    },
+    limit,
+    maxAgeMs,
+    (files) => {
+      // Prefer transcript_full.jsonl over transcript.jsonl within the same conversation dir
+      const byConv = new Map<string, string>()
+      for (const f of files) {
+        const key = path.dirname(f).toLowerCase()
+        const prev = byConv.get(key)
+        if (!prev || (path.basename(f) === 'transcript_full.jsonl' && path.basename(prev) !== 'transcript_full.jsonl')) {
+          byConv.set(key, f)
         }
       }
-    } catch {
-      /* ignore */
+      return [...byConv.values()]
     }
-  }
+  )
 
-  const recent = listRecentFiles(candidates, limit, maxAgeMs)
   const seenFiles = new Set(recent.map((r) => r.file))
-  const normPrio = normalizePriorityIds(priorityIds)
-  if (normPrio.length) {
-    for (const file of candidates) {
-      if (seenFiles.has(file)) continue
-      const normFile = file.replace(/\\/g, '/')
-      const m = normFile.match(/\/brain\/([^/]+)\/\.system_generated\//i)
-      const convId = m?.[1] || path.basename(path.dirname(file))
-      if (matchesPriorityId(convId, normPrio)) {
-        const st = statSafe(file)
-        if (st && st.size > 0) {
-          recent.push({ file, mtimeMs: st.mtimeMs, size: st.size })
-          seenFiles.add(file)
-        }
-      }
-    }
+  const query = parseAdapterPriorityQuery(priorityIds)
+  if (query.allLower.length) {
+    const extra = selectPriorityFiles({
+      allFiles,
+      seenFiles,
+      query,
+      discoveryCache: agyDiscovery,
+      missScope: cacheKey,
+      dirSig,
+      fileIdExtractor: extractAgyConvId
+    })
+    recent.push(...extra)
   }
   const out: SessionMetrics[] = []
   for (const item of recent) {

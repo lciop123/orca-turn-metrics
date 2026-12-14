@@ -1,21 +1,25 @@
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  DirectoryDiscoveryCache,
   IncrementalJsonlCache,
+  LruCache,
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
   extractCleanSessionTitle,
-  listRecentFiles,
-  matchesPriorityFileName,
+  extractCleanTitleFromParts,
+  normFsPath,
   normalizeModelName,
-  normalizePriorityIds,
   orcaAppDataRoots,
+  parseAdapterPriorityQuery,
   parseIsoMs,
+  parsePositiveContextWindow,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
+  selectPriorityFiles,
   statSafe,
-  walkFiles,
+  type AdapterPriorityInput,
   type RawStep
 } from './common.ts'
 
@@ -86,6 +90,7 @@ interface CodexParseState {
   branch?: string
   model?: string
   contextWindowTokens?: number
+  contextWindowModel?: string
   title: string
   turnCount: number
   sawTaskStarted: boolean
@@ -199,7 +204,15 @@ function feedCodexLine(state: CodexParseState, line: string): void {
     markEventTs()
     if (typeof payload.cwd === 'string' && payload.cwd) state.cwd = payload.cwd
     if (typeof payload.model === 'string' && payload.model) {
-      state.model = normalizeModelName(payload.model) || state.model
+      const nextModel = normalizeModelName(payload.model)
+      if (nextModel) {
+        if (state.model && state.model.toLowerCase() !== nextModel.toLowerCase()) {
+          // Clear previous model's logged window limit on model switch until the new model logs its own.
+          state.contextWindowTokens = undefined
+          state.contextWindowModel = undefined
+        }
+        state.model = nextModel
+      }
     }
     if (ts) state.lastCallStartTs = ts
     state.firstActivityTs = 0
@@ -213,8 +226,11 @@ function feedCodexLine(state: CodexParseState, line: string): void {
     if (role === 'user') {
       markEventTs()
       const txt = extractCodexText(payload.content)
-      if (txt && !state.title) {
-        const cleaned = extractCleanSessionTitle(txt)
+      if (!state.title) {
+        const cleaned = extractCleanTitleFromParts(
+          payload.content,
+          (t) => t.startsWith('<environment_context>') || t.startsWith('# AGENTS.md')
+        )
         if (cleaned) state.title = cleaned
       }
       if (!state.sawTaskStarted && txt) state.turnCount++
@@ -241,21 +257,24 @@ function feedCodexLine(state: CodexParseState, line: string): void {
 
   let usage: Record<string, unknown> | undefined
   let cumTotal = 0
-  let loggedCtxWindow = 0
+  let loggedCtxWindow: number | undefined
   if (row.type === 'token_usage_record') {
     usage = payload.usage as Record<string, unknown> | undefined
     const threadUsage = payload.thread_token_usage as Record<string, unknown> | undefined
     cumTotal = Number(threadUsage?.total_tokens || 0)
-    loggedCtxWindow = Number(payload.model_context_window || payload.context_window || 0)
+    loggedCtxWindow =
+      parsePositiveContextWindow(payload.model_context_window) ??
+      parsePositiveContextWindow(payload.context_window)
   } else if (row.type === 'event_msg' && payload.type === 'token_count') {
     const info = payload.info as Record<string, unknown> | undefined
     usage = info?.last_token_usage as Record<string, unknown> | undefined
     const totUsage = info?.total_token_usage as Record<string, unknown> | undefined
     cumTotal = Number(totUsage?.total_tokens || 0)
-    loggedCtxWindow = Number(info?.model_context_window || 0)
+    loggedCtxWindow = parsePositiveContextWindow(info?.model_context_window)
   }
-  if (Number.isFinite(loggedCtxWindow) && loggedCtxWindow >= 1024) {
-    state.contextWindowTokens = Math.round(loggedCtxWindow)
+  if (loggedCtxWindow !== undefined) {
+    state.contextWindowTokens = loggedCtxWindow
+    state.contextWindowModel = state.model
   }
   if (!usage) return
   if (cumTotal > 0 && (state.seenTotals.has(cumTotal) || state.lastTotalTokens === cumTotal)) return
@@ -321,6 +340,13 @@ const codexCache = new IncrementalJsonlCache<CodexParseState, SessionMetrics | n
   feedLine: feedCodexLine,
   buildResult: (state, _filePath, mtimeMs) => {
     const updatedAt = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.lastEventTs)
+    const boundContextWindow =
+      state.contextWindowTokens !== undefined &&
+      (!state.contextWindowModel ||
+        !state.model ||
+        state.contextWindowModel.toLowerCase() === state.model.toLowerCase())
+        ? state.contextWindowTokens
+        : undefined
     return buildSessionMetrics({
       source: 'codex',
       sessionId: state.sessionId,
@@ -328,7 +354,7 @@ const codexCache = new IncrementalJsonlCache<CodexParseState, SessionMetrics | n
       cwd: state.cwd,
       branch: state.branch,
       model: state.model,
-      contextWindowTokens: state.contextWindowTokens,
+      contextWindowTokens: boundContextWindow,
       updatedAt,
       running: Date.now() - updatedAt < 8000,
       turnCount: state.turnCount,
@@ -339,8 +365,15 @@ const codexCache = new IncrementalJsonlCache<CodexParseState, SessionMetrics | n
     cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
 })
 
+const codexDiscovery = new DirectoryDiscoveryCache(16, 10_000)
+const codexInternalIdIndex = new LruCache<string, string>(512)
+
 export function parseCodexFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  return codexCache.parse(filePath, mtimeMs)
+  const session = codexCache.parse(filePath, mtimeMs)
+  if (session?.sessionId) {
+    codexInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
+  }
+  return session
 }
 
 export function getCodexCacheStats(filePath: string) {
@@ -349,33 +382,39 @@ export function getCodexCacheStats(filePath: string) {
 
 export function clearCodexCache(): void {
   codexCache.clear()
+  codexDiscovery.clear()
+  codexInternalIdIndex.clear()
 }
 
 export function scanCodexSessions(
   homeDir = defaultHomeDir(),
   limit = 8,
   maxAgeMs = 30 * 86_400_000,
-  priorityIds: string[] = []
+  priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
-  const allFiles: string[] = []
-  for (const root of codexSessionRoots(homeDir)) {
-    walkFiles(root, (p) => p.endsWith('.jsonl'), allFiles)
-  }
-  const deduped = dedupeCodexFiles(allFiles)
-  const recent = listRecentFiles(deduped, limit, maxAgeMs)
+  const roots = codexSessionRoots(homeDir)
+  const cacheKey = `codex:${roots.map(normFsPath).join('|')}`
+  const { allFiles, recent, dirSig } = codexDiscovery.scan(
+    cacheKey,
+    roots,
+    (p) => p.endsWith('.jsonl'),
+    limit,
+    maxAgeMs,
+    dedupeCodexFiles
+  )
   const seenFiles = new Set(recent.map((r) => r.file))
-  const normPrio = normalizePriorityIds(priorityIds)
-  if (normPrio.length) {
-    for (const file of deduped) {
-      if (seenFiles.has(file)) continue
-      if (matchesPriorityFileName(file, normPrio)) {
-        const st = statSafe(file)
-        if (st && st.isFile() && st.size > 0) {
-          recent.push({ file, mtimeMs: st.mtimeMs, size: st.size })
-          seenFiles.add(file)
-        }
-      }
-    }
+  const query = parseAdapterPriorityQuery(priorityIds)
+  if (query.allLower.length) {
+    const extra = selectPriorityFiles({
+      allFiles,
+      seenFiles,
+      query,
+      discoveryCache: codexDiscovery,
+      missScope: cacheKey,
+      dirSig,
+      internalIdIndex: codexInternalIdIndex
+    })
+    recent.push(...extra)
   }
   const out: SessionMetrics[] = []
   for (const item of recent) {

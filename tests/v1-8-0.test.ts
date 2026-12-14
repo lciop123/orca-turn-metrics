@@ -18,10 +18,12 @@ import {
   buildSessionMetrics,
   extractCleanSessionTitle,
   isNoiseTitleCandidate,
-  resolveSessionTitle
+  parsePositiveContextWindow,
+  resolveSessionTitle,
+  sqlPrefixUpperBound
 } from '../src/adapters/common.ts'
-import { parseGeminiFile, scanGeminiSessions } from '../src/adapters/gemini.ts'
-import { clearHermesFileCaches, scanHermesSessions } from '../src/adapters/hermes.ts'
+import { clearGeminiCache, parseGeminiFile, scanGeminiSessions } from '../src/adapters/gemini.ts'
+import { clearHermesFileCaches, parseHermesFile, scanHermesSessions } from '../src/adapters/hermes.ts'
 import { collectAllSessions } from '../src/adapters/index.ts'
 import { scanOpenCodeSessions } from '../src/adapters/opencode.ts'
 import { clearPiCache, parsePiFile, scanPiSessions } from '../src/adapters/pi.ts'
@@ -1299,7 +1301,14 @@ test('Collapsible panel sections persist via orca.storage, sync via onDidChange,
       rpcCalls.push({ name, input })
       if (name === 'getState') return makeState()
       if (name === 'setCollapsedSections') {
-        savedCollapsed = normalizeCollapsedSections(input?.collapsedSections)
+        if (typeof input?.section === 'string' && typeof input?.collapsed === 'boolean') {
+          const set = new Set(savedCollapsed)
+          if (input.collapsed) set.add(input.section)
+          else set.delete(input.section)
+          savedCollapsed = normalizeCollapsedSections([...set])
+        } else {
+          savedCollapsed = normalizeCollapsedSections(input?.collapsedSections)
+        }
         return makeState()
       }
       return { ok: true }
@@ -1404,5 +1413,1122 @@ test('v1.8.0 manifest keeps strictly unchanged read-only capabilities and status
       assert.ok(tip.length <= STATUS_BAR_TOOLTIP_MAX_LEN, `Tooltip > 256: ${tip}`)
       if (lang === 'en') assert.doesNotMatch(tip, CJK_RE)
     }
+  }
+})
+
+// =========================================================================
+// Audit Regression Tests (Addressing All 18 Review Findings)
+// =========================================================================
+
+test('High #1: known provider never falls back to another agent session in discovery or selection', () => {
+  const now = Date.now()
+  const claudeSess: SessionMetrics = {
+    key: 'claude:deadbeef-1234-5678-9999-aaaaaaaaaaaa',
+    source: 'claude',
+    sessionId: 'deadbeef-1234-5678-9999-aaaaaaaaaaaa',
+    title: 'Claude session',
+    cwd: '/repo',
+    updatedAt: now,
+    running: false,
+    turnCount: 2,
+    totals: { input: 1000, cached: 500, cacheWrite: 0, output: 200, reasoning: 0, totalTokens: 1700, cachePct: 33 },
+    latestTurn: null,
+    latestContext: null,
+    avgTps: 50,
+    avgTtftMs: 500,
+    turns: []
+  }
+
+  // Focused hint specifies agent='codex' with prefix matching Claude's UUID -> MUST return empty-chat, not Claude!
+  const resFocused = pickActiveSession([claudeSess], {
+    pinnedKey: null,
+    focusedPath: '/repo',
+    hasFocusedWorkspace: true,
+    workspaceSessionPrefixes: new Set(),
+    focusedHint: {
+      surface: 'chat',
+      agent: 'codex',
+      providerSessionId: 'deadbeef-123'
+    }
+  })
+  assert.equal(resFocused.session, null)
+  assert.equal(resFocused.followMode, 'empty-chat')
+
+  // Active chat tab records activeTabProvider='codex' with native ID matching Claude -> MUST return empty-chat!
+  const resActiveTab = pickActiveSession([claudeSess], {
+    pinnedKey: null,
+    focusedPath: '/repo',
+    hasFocusedWorkspace: true,
+    workspaceSessionPrefixes: new Set(),
+    activeTabOrcaSessionId: 'orca-tab-codex',
+    activeTabNativeIds: ['deadbeef-123'],
+    activeTabProvider: 'codex'
+  })
+  assert.equal(resActiveTab.session, null)
+  assert.equal(resActiveTab.followMode, 'empty-chat')
+})
+
+test('High #2: exact ID wins globally over newer prefix collisions (ses_rec_1 vs ses_rec_199) in OpenCode, Hermes & selection, and ambiguous prefixes / full pins stay strict', async () => {
+  const { DatabaseSync } = req('node:sqlite')
+  await withTempDir(async (dir) => {
+    const baseMs = Date.now() - 600_000
+
+    // 1) OpenCode DB with 210 sessions: ses_rec_1 .. ses_rec_210 (ses_rec_199 is newer than ses_rec_1)
+    const ocDbPath = path.join(dir, 'opencode.db')
+    const ocDb = new DatabaseSync(ocDbPath)
+    ocDb.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, model TEXT, time_created INTEGER, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    `)
+    const insOcSess = ocDb.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    const insOcMsg = ocDb.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)')
+    for (let i = 1; i <= 210; i++) {
+      const id = `ses_rec_${i}`
+      const t = baseMs + i * 1000
+      insOcSess.run(id, '/repo', `OC ${i}`, 'gpt-5', t, t, null, t + 500)
+      insOcMsg.run(
+        `msg_${i}`,
+        id,
+        'assistant',
+        t,
+        t + 500,
+        JSON.stringify({
+          role: 'assistant',
+          modelID: 'gpt-5',
+          time: { created: t, completed: t + 500 },
+          tokens: { input: 500, output: 100, reasoning: 0, cache: { read: 500, write: 0 } }
+        })
+      )
+    }
+    ocDb.close()
+
+    const ocExact = scanOpenCodeSessions(dir, ocDbPath, 24, 30 * 86_400_000, {
+      exactIds: ['ses_rec_1']
+    })
+    assert.ok(
+      ocExact.some((s) => s.sessionId === 'ses_rec_1'),
+      'OpenCode exact lookup for ses_rec_1 must not be suppressed by newer ses_rec_199'
+    )
+    const ocFlex = scanOpenCodeSessions(dir, ocDbPath, 24, 30 * 86_400_000, ['ses_rec_1'])
+    assert.ok(
+      ocFlex.some((s) => s.sessionId === 'ses_rec_1'),
+      'OpenCode flexible lookup for ses_rec_1 must also fetch exact ses_rec_1 despite newer ses_rec_199'
+    )
+
+    // Pinning opencode:ses_rec_1 picks exact ses_rec_1 (not ses_rec_199)
+    const pickedPin = pickActiveSession(ocExact, {
+      pinnedKey: 'opencode:ses_rec_1',
+      workspaceSessionPrefixes: new Set()
+    })
+    assert.equal(pickedPin.session?.sessionId, 'ses_rec_1')
+    assert.equal(pickedPin.followMode, 'pinned')
+
+    // Full pin for non-existent ses_rec_1 when only ses_rec_199..ses_rec_210 exist must NOT prefix-expand!
+    const ocWithout1 = ocExact.filter((s) => s.sessionId !== 'ses_rec_1')
+    const pickedMissingPin = pickActiveSession(ocWithout1, {
+      pinnedKey: 'opencode:ses_rec_1',
+      workspaceSessionPrefixes: new Set(),
+      hasFocusedWorkspace: true
+    })
+    assert.notEqual(pickedMissingPin.session?.sessionId, 'ses_rec_199')
+
+    // 2) Hermes DB with 210 sessions: ses_rec_1 .. ses_rec_210
+    clearHermesFileCaches()
+    const hmDbPath = path.join(dir, 'state.db')
+    const hmDb = new DatabaseSync(hmDbPath)
+    hmDb.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT, model TEXT, title TEXT,
+        started_at REAL, ended_at REAL, message_count INTEGER,
+        input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER
+      );
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT,
+        timestamp REAL, token_count INTEGER, finish_reason TEXT
+      );
+    `)
+    const insHmSess = hmDb.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    const insHmMsg = hmDb.prepare('INSERT INTO messages (session_id, role, content, timestamp, token_count, finish_reason) VALUES (?, ?, ?, ?, ?, ?)')
+    for (let i = 1; i <= 210; i++) {
+      const id = `ses_rec_${i}`
+      const tSec = (baseMs + i * 1000) / 1000
+      insHmSess.run(id, 'cli', 'gpt-5', `Hermes ${i}`, tSec, tSec + 1, 2, 1000, 200, 500, 0)
+      insHmMsg.run(id, 'user', `Prompt ${i}`, tSec, 0, null)
+      insHmMsg.run(id, 'assistant', `Reply ${i}`, tSec + 1, 200, 'stop')
+    }
+    hmDb.close()
+
+    const hmExact = scanHermesSessions(dir, hmDbPath, 24, 30 * 86_400_000, {
+      exactIds: ['ses_rec_1']
+    })
+    assert.ok(
+      hmExact.some((s) => s.sessionId === 'ses_rec_1'),
+      'Hermes exact lookup for ses_rec_1 must not be suppressed by newer ses_rec_199'
+    )
+    const hmFlex = scanHermesSessions(dir, hmDbPath, 24, 30 * 86_400_000, ['ses_rec_1'])
+    assert.ok(
+      hmFlex.some((s) => s.sessionId === 'ses_rec_1'),
+      'Hermes flexible lookup for ses_rec_1 must also fetch exact ses_rec_1 despite newer ses_rec_199'
+    )
+
+    // 3) Ambiguous prefix matching 2 sessions returns empty-chat instead of arbitrary pick
+    const mk = (id: string): SessionMetrics => ({
+      key: `codex:${id}`,
+      source: 'codex',
+      sessionId: id,
+      title: id,
+      cwd: '/repo',
+      updatedAt: baseMs,
+      running: false,
+      turnCount: 1,
+      totals: { input: 100, cached: 0, cacheWrite: 0, output: 20, reasoning: 0, totalTokens: 120, cachePct: 0 },
+      latestTurn: null,
+      latestContext: null,
+      avgTps: null,
+      avgTtftMs: null,
+      turns: []
+    })
+    const ambigRes = pickActiveSession([mk('abc12345-first'), mk('abc12345-second')], {
+      pinnedKey: null,
+      focusedPath: '/repo',
+      hasFocusedWorkspace: true,
+      workspaceSessionPrefixes: new Set(),
+      focusedHint: { surface: 'chat', agent: 'codex', providerSessionId: 'abc12345' }
+    })
+    assert.equal(ambigRes.session, null)
+    assert.equal(ambigRes.followMode, 'empty-chat')
+  })
+})
+
+test('Medium #3: same-tab activeTabNativeIds resolve with focusedHint, and worker discovers rank #25+ working terminal without breaking empty-chat isolation', async () => {
+  const now = Date.now()
+  const targetSess: SessionMetrics = {
+    key: 'codex:native-codex-uuid-999',
+    source: 'codex',
+    sessionId: 'native-codex-uuid-999',
+    title: 'Active tab session',
+    cwd: '/repo',
+    updatedAt: now - 5000,
+    running: false,
+    turnCount: 3,
+    totals: { input: 2000, cached: 8000, cacheWrite: 0, output: 500, reasoning: 0, totalTokens: 10500, cachePct: 80 },
+    latestTurn: null,
+    latestContext: null,
+    avgTps: 60,
+    avgTtftMs: 700,
+    turns: []
+  }
+
+  // focusedHint has only orcaSessionId (no providerSessionId) matching activeTabOrcaSessionId -> resolves via activeTabNativeIds!
+  const picked = pickActiveSession([targetSess], {
+    pinnedKey: null,
+    focusedPath: '/repo',
+    hasFocusedWorkspace: true,
+    workspaceSessionPrefixes: new Set(),
+    activeTabOrcaSessionId: 'orca-chat-77',
+    activeTabNativeIds: ['native-codex-uuid-999'],
+    activeTabProvider: 'codex',
+    focusedHint: {
+      surface: 'chat',
+      orcaSessionId: 'orca-chat-77',
+      agent: 'codex'
+    }
+  })
+  assert.equal(picked.session?.key, targetSess.key)
+  assert.equal(picked.followMode, 'focused-session')
+
+  // Worker discovers a rank #25+ working Gemini terminal from agents.list when no stronger focus exists
+  await withTempDir(async (dir) => {
+    clearGeminiCache()
+    const chatsDir = path.join(dir, '.gemini', 'tmp', 'proj', 'chats')
+    fs.mkdirSync(chatsDir, { recursive: true })
+    const oldMs = now - 90_000
+    const writeGem = (file: string, id: string, mtimeMs: number) => {
+      fs.writeFileSync(
+        file,
+        JSON.stringify({
+          sessionId: id,
+          messages: [
+            { type: 'user', content: `Work on ${id}`, timestamp: new Date(mtimeMs - 2000).toISOString() },
+            {
+              type: 'gemini',
+              model: 'gemini-2.5-pro',
+              timestamp: new Date(mtimeMs).toISOString(),
+              tokens: { input: 1000, cached: 500, output: 120, thoughts: 20 }
+            }
+          ]
+        }),
+        'utf8'
+      )
+      fs.utimesSync(file, mtimeMs / 1000, mtimeMs / 1000)
+    }
+    const targetId = 'gem-working-rank25-id'
+    writeGem(path.join(chatsDir, `session-2026-01-01T00-00-${targetId}.json`), targetId, oldMs)
+    for (let i = 1; i <= 26; i++) {
+      const id = `gem-newer-${String(i).padStart(3, '0')}`
+      writeGem(path.join(chatsDir, `session-2026-01-02T00-00-${id}.json`), id, now - 60_000 + i * 1000)
+    }
+
+    const prevHome = process.env.HOME
+    const prevUserProfile = process.env.USERPROFILE
+    process.env.HOME = dir
+    process.env.USERPROFILE = dir
+    const rpcHandlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+    try {
+      activate({
+        log: () => undefined,
+        settings: {
+          get: async () => ({
+            enableAntigravity: false,
+            enableClaude: false,
+            enableCodex: false,
+            enableOpenCode: false,
+            enableGemini: true,
+            enablePi: false,
+            enableHermes: false
+          }),
+          set: async () => undefined,
+          onDidChange: () => ({ dispose() {} })
+        },
+        storage: {
+          get: async () => [],
+          set: async () => undefined,
+          onDidChange: () => ({ dispose() {} })
+        },
+        panels: {
+          post: () => undefined,
+          handle: (name: string, fn: any) => {
+            rpcHandlers.set(name, fn)
+            return { dispose() {} }
+          }
+        },
+        commands: { register: () => ({ dispose() {} }) },
+        events: { on: () => ({ dispose() {} }) },
+        host: {
+          has: (m: string) =>
+            m === 'workspace.readContext' || m === 'workspace.list' || m === 'agents.list',
+          call: async (m: string) => {
+            if (m === 'workspace.readContext') {
+              return { workspaceId: 'ws-work', displayName: 'Work' }
+            }
+            if (m === 'workspace.list') {
+              return { workspaces: [{ id: 'ws-work', name: 'Work', path: '/work' }] }
+            }
+            if (m === 'agents.list') {
+              return {
+                agents: [
+                  {
+                    workspaceId: 'ws-work',
+                    terminalId: 'term-9',
+                    sessionId: targetId,
+                    agent: 'gemini',
+                    state: 'working'
+                  }
+                ]
+              }
+            }
+            return null
+          }
+        }
+      } as any)
+
+      const state = (await rpcHandlers.get('getState')!()) as MetricsStatePayload
+      assert.equal(state.active?.sessionId, targetId)
+      assert.equal(state.followMode, 'workspace-active')
+    } finally {
+      deactivate()
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = prevUserProfile
+    }
+  })
+})
+
+test('Medium #4: pi header UUID alias and noncanonical Gemini/Hermes filenames resolve at rank #25+', async () => {
+  await withTempDir(async (dir) => {
+    const now = Date.now()
+    const oldMs = now - 600_000
+
+    // 1) pi: filename has timestamp_stem, header has distinct UUID -> resolves by header UUID and 12-char prefix
+    clearPiCache()
+    const piDir = path.join(dir, '.pi', 'agent', 'sessions', 'proj')
+    fs.mkdirSync(piDir, { recursive: true })
+    const headerUuid = '11223344-5566-7788-99aa-bbccddeeff00'
+    const piTargetFile = path.join(piDir, '2026-01-01T00-00-00Z_custom-stem-file.jsonl')
+    fs.writeFileSync(
+      piTargetFile,
+      [
+        JSON.stringify({ type: 'session', id: headerUuid, cwd: '/repo', timestamp: new Date(oldMs).toISOString() }),
+        JSON.stringify({ type: 'message', timestamp: new Date(oldMs + 1000).toISOString(), message: { role: 'user', content: 'Fix pi alias' } }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(oldMs + 2000).toISOString(),
+          message: { role: 'assistant', model: 'claude-sonnet-4-6', usage: { input: 500, cacheRead: 200, output: 80 } }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    fs.utimesSync(piTargetFile, oldMs / 1000, oldMs / 1000)
+    for (let i = 1; i <= 25; i++) {
+      const f = path.join(piDir, `2026-01-02T00-00-${String(i).padStart(2, '0')}Z_pi-new-${i}.jsonl`)
+      const t = now - 60_000 + i * 1000
+      fs.writeFileSync(
+        f,
+        [
+          JSON.stringify({ type: 'session', id: `pi-new-${i}`, cwd: '/repo', timestamp: new Date(t).toISOString() }),
+          JSON.stringify({ type: 'message', timestamp: new Date(t + 500).toISOString(), message: { role: 'user', content: `New ${i}` } }),
+          JSON.stringify({ type: 'message', timestamp: new Date(t + 1000).toISOString(), message: { role: 'assistant', model: 'claude-sonnet-4-6', usage: { input: 100, output: 20 } } })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+      fs.utimesSync(f, t / 1000, t / 1000)
+    }
+
+    const piFound = scanPiSessions(dir, piDir, 24, 30 * 86_400_000, [headerUuid])
+    const piSess = piFound.find((s) => s.sessionIdAliases?.includes(headerUuid) || s.sessionId === headerUuid)
+    assert.ok(piSess, 'pi rank #25 file should be found via header UUID')
+    const piPicked = pickActiveSession(piFound, {
+      pinnedKey: null,
+      focusedPath: '/repo',
+      hasFocusedWorkspace: true,
+      workspaceSessionPrefixes: new Set(),
+      focusedHint: { surface: 'terminal', agent: 'pi', providerSessionId: headerUuid.slice(0, 12) }
+    })
+    assert.equal(piPicked.session?.key, piSess.key)
+
+    // 2) Gemini noncanonical filename export.json at rank #25 resolves on cold start AND warm re-lookup
+    clearGeminiCache()
+    const gemDir = path.join(dir, '.gemini', 'tmp', 'p', 'chats')
+    fs.mkdirSync(gemDir, { recursive: true })
+    const gemInternalId = 'gem-internal-custom-8899'
+    const gemExport = path.join(gemDir, 'export.json')
+    fs.writeFileSync(
+      gemExport,
+      JSON.stringify({
+        sessionId: gemInternalId,
+        messages: [
+          { type: 'user', content: 'Gemini export chat', timestamp: new Date(oldMs).toISOString() },
+          { type: 'gemini', model: 'gemini-2.5-pro', timestamp: new Date(oldMs + 1000).toISOString(), tokens: { input: 600, cached: 100, output: 90 } }
+        ]
+      }),
+      'utf8'
+    )
+    fs.utimesSync(gemExport, oldMs / 1000, oldMs / 1000)
+    for (let i = 1; i <= 25; i++) {
+      const f = path.join(gemDir, `session-2026-01-02T00-00-gemnew${String(i).padStart(2, '0')}.json`)
+      const t = now - 60_000 + i * 1000
+      fs.writeFileSync(
+        f,
+        JSON.stringify({
+          sessionId: `gemnew${String(i).padStart(2, '0')}`,
+          messages: [
+            { type: 'user', content: `Gem ${i}`, timestamp: new Date(t).toISOString() },
+            { type: 'gemini', model: 'gemini-2.5-pro', timestamp: new Date(t + 500).toISOString(), tokens: { input: 100, output: 20 } }
+          ]
+        }),
+        'utf8'
+      )
+      fs.utimesSync(f, t / 1000, t / 1000)
+    }
+    const gemCold = scanGeminiSessions(dir, 24, 30 * 86_400_000, [gemInternalId])
+    assert.ok(gemCold.some((s) => s.sessionId === gemInternalId), 'Gemini cold noncanonical export.json should resolve at rank #25')
+
+    // 3) Hermes legacy noncanonical export.json at rank #25
+    clearHermesFileCaches()
+    const hmSessDir = path.join(dir, '.hermes', 'sessions')
+    fs.mkdirSync(hmSessDir, { recursive: true })
+    const hmInternalId = 'hermes-internal-legacy-7788'
+    const hmExport = path.join(hmSessDir, 'export.json')
+    fs.writeFileSync(
+      hmExport,
+      JSON.stringify({
+        session_id: hmInternalId,
+        model: 'gpt-5',
+        messages: [
+          { role: 'user', content: 'Legacy Hermes chat', timestamp: oldMs / 1000 },
+          { role: 'assistant', content: 'Done', timestamp: (oldMs + 1000) / 1000, usage: { input_tokens: 400, output_tokens: 60 } }
+        ]
+      }),
+      'utf8'
+    )
+    fs.utimesSync(hmExport, oldMs / 1000, oldMs / 1000)
+    for (let i = 1; i <= 25; i++) {
+      const f = path.join(hmSessDir, `session_new_${String(i).padStart(2, '0')}.json`)
+      const t = now - 60_000 + i * 1000
+      fs.writeFileSync(
+        f,
+        JSON.stringify({
+          session_id: `hm_new_${i}`,
+          model: 'gpt-5',
+          messages: [
+            { role: 'user', content: `New ${i}`, timestamp: t / 1000 },
+            { role: 'assistant', content: 'Ok', timestamp: (t + 500) / 1000, usage: { input_tokens: 100, output_tokens: 20 } }
+          ]
+        }),
+        'utf8'
+      )
+      fs.utimesSync(f, t / 1000, t / 1000)
+    }
+    const hmCold = scanHermesSessions(dir, hmSessDir, 24, 30 * 86_400_000, [hmInternalId])
+    assert.ok(hmCold.some((s) => s.sessionId === hmInternalId), 'Hermes legacy noncanonical export.json should resolve at rank #25')
+  })
+})
+
+test('Medium #5: discovery & miss caches bound stat calls on large directories and SQLite exact/prefix queries use index search', async () => {
+  const { DatabaseSync } = req('node:sqlite')
+  await withTempDir(async (dir) => {
+    clearGeminiCache()
+    const chatsDir = path.join(dir, '.gemini', 'tmp', 'big', 'chats')
+    fs.mkdirSync(chatsDir, { recursive: true })
+    const now = Date.now()
+    for (let i = 1; i <= 260; i++) {
+      const f = path.join(chatsDir, `session-2026-01-01T00-00-bulk${String(i).padStart(4, '0')}.json`)
+      fs.writeFileSync(
+        f,
+        JSON.stringify({
+          sessionId: `bulk${String(i).padStart(4, '0')}`,
+          messages: [
+            { type: 'user', content: `Msg ${i}`, timestamp: new Date(now - i * 1000).toISOString() },
+            { type: 'gemini', model: 'gemini-2.5-pro', timestamp: new Date(now - i * 1000 + 200).toISOString(), tokens: { input: 50, output: 10 } }
+          ]
+        }),
+        'utf8'
+      )
+    }
+
+    // Warm scan (populates discovery cache + miss cache for nonexistent ID)
+    scanGeminiSessions(dir, 12, 30 * 86_400_000, ['nonexistent-session-xyz'])
+
+    // Measure statSync calls on 2nd poll with the same miss
+    let statCalls = 0
+    const origStatSync = fs.statSync
+    ;(fs as any).statSync = function (...args: any[]) {
+      statCalls++
+      return (origStatSync as any).apply(fs, args)
+    }
+    try {
+      scanGeminiSessions(dir, 12, 30 * 86_400_000, ['nonexistent-session-xyz'])
+    } finally {
+      ;(fs as any).statSync = origStatSync
+    }
+    assert.ok(
+      statCalls < 60,
+      `Cached poll over 260 files with repeated miss should do bounded stat calls (got ${statCalls})`
+    )
+
+    // Verify SQLite EXPLAIN QUERY PLAN for indexed exact and prefix range queries
+    const dbPath = path.join(dir, 'plan.db')
+    const db = new DatabaseSync(dbPath)
+    db.exec('CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT)')
+    for (let i = 0; i < 50; i++) {
+      db.prepare('INSERT INTO session VALUES (?, ?)').run(`ses_abc_${i}`, `T${i}`)
+    }
+    const exactPlan = db
+      .prepare('EXPLAIN QUERY PLAN SELECT id FROM session WHERE id IN (?)')
+      .all('ses_abc_1')
+      .map((r: any) => String(r.detail || ''))
+      .join(' ')
+    const upper = sqlPrefixUpperBound('ses_abc_')!
+    const prefixPlan = db
+      .prepare('EXPLAIN QUERY PLAN SELECT id FROM session WHERE id >= ? AND id < ? ORDER BY id ASC LIMIT 2')
+      .all('ses_abc_', upper)
+      .map((r: any) => String(r.detail || ''))
+      .join(' ')
+    db.close()
+
+    assert.match(exactPlan, /SEARCH/i, `Exact query should use index SEARCH: ${exactPlan}`)
+    assert.doesNotMatch(exactPlan, /\bSCAN\b/i, `Exact query must not table SCAN: ${exactPlan}`)
+    assert.match(prefixPlan, /SEARCH/i, `Prefix range query should use index SEARCH: ${prefixPlan}`)
+    assert.doesNotMatch(prefixPlan, /\bSCAN\b/i, `Prefix range query must not table SCAN: ${prefixPlan}`)
+  })
+})
+
+test('Medium #6 & Low #13, #14: linear-time title denoising preserves technical brackets/tags and scans multi-block content across adapters', async () => {
+  // #6: Pathological unclosed [Image + 8000 spaces must complete in linear time (<50ms)
+  const tStart = performance.now()
+  const evil = '[Image' + ' '.repeat(8000) + 'trailing'
+  extractCleanSessionTitle(evil)
+  const elapsedMs = performance.now() - tStart
+  assert.ok(elapsedMs < 50, `Linear-time bracket scan should take <50ms (took ${elapsedMs.toFixed(1)}ms)`)
+
+  // #13: Legitimate titles with brackets or literal <USER_REQUEST> stay intact
+  assert.equal(
+    extractCleanSessionTitle('[ContextMenu] right click menu fails'),
+    '[ContextMenu] right click menu fails'
+  )
+  assert.equal(
+    extractCleanSessionTitle('[FileNotFoundError] 如何处理？'),
+    '[FileNotFoundError] 如何处理？'
+  )
+  assert.equal(
+    extractCleanSessionTitle('Why does <USER_REQUEST> disappear?'),
+    'Why does <USER_REQUEST> disappear?'
+  )
+  // Bootstrap noise after [Orca: ...] prefix is rejected
+  assert.equal(
+    extractCleanSessionTitle('[Orca: ctx_123]\nYou are working inside Orca, a multi-agent IDE. You are a dispatched worker.'),
+    null
+  )
+  // Real user text after [Orca rules update...] wrapper is preserved
+  assert.equal(
+    extractCleanSessionTitle('[Orca rules update: keep it clean]\nFix login redirect bug'),
+    'Fix login redirect bug'
+  )
+
+  // #14: Multi-block non-tool extraction skips noisy block 1 and extracts real text from block 2 without altering turnCount
+  await withTempDir((dir) => {
+    const now = Date.now()
+    // Claude multi-block
+    clearClaudeCache()
+    const claudeFile = path.join(dir, 'claude-multi.jsonl')
+    fs.writeFileSync(
+      claudeFile,
+      [
+        JSON.stringify({
+          type: 'user',
+          cwd: '/repo',
+          timestamp: new Date(now - 2000).toISOString(),
+          message: {
+            role: 'user',
+            content: [
+              { type: 'text', text: '[Orca: bootstrap]' },
+              { type: 'text', text: '[FileNotFoundError] 如何处理？' }
+            ]
+          }
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          timestamp: new Date(now - 1000).toISOString(),
+          message: {
+            role: 'assistant',
+            model: 'claude-sonnet-4-6',
+            usage: { input_tokens: 400, cache_read_input_tokens: 100, output_tokens: 80 }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    const cSess = parseClaudeFile(claudeFile, now)
+    assert.equal(cSess?.title, '[FileNotFoundError] 如何处理？')
+    assert.equal(cSess?.turnCount, 1)
+
+    // pi multi-block
+    clearPiCache()
+    const piFile = path.join(dir, '2026-01-01T00-00-00Z_pi-multi.jsonl')
+    fs.writeFileSync(
+      piFile,
+      [
+        JSON.stringify({ type: 'session', id: 'pi-multi-1', cwd: '/repo', timestamp: new Date(now - 3000).toISOString() }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(now - 2000).toISOString(),
+          message: {
+            role: 'user',
+            content: [
+              { type: 'text', text: '>>>' },
+              { type: 'text', text: 'Real pi second block prompt' }
+            ]
+          }
+        }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(now - 1000).toISOString(),
+          message: { role: 'assistant', model: 'claude-sonnet-4-6', usage: { input: 300, output: 50 } }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    const pSess = parsePiFile(piFile, now)
+    assert.equal(pSess?.title, 'Real pi second block prompt')
+    assert.equal(pSess?.turnCount, 1)
+
+    // Gemini multi-part
+    clearGeminiCache()
+    const gemFile = path.join(dir, 'gem-multi.json')
+    fs.writeFileSync(
+      gemFile,
+      JSON.stringify({
+        sessionId: 'gem-multi-1',
+        messages: [
+          {
+            type: 'user',
+            content: [{ text: '<<<' }, { text: 'Real Gemini part 2 prompt' }],
+            timestamp: new Date(now - 2000).toISOString()
+          },
+          {
+            type: 'gemini',
+            model: 'gemini-2.5-pro',
+            timestamp: new Date(now - 1000).toISOString(),
+            tokens: { input: 300, output: 50 }
+          }
+        ]
+      }),
+      'utf8'
+    )
+    const gSess = parseGeminiFile(gemFile, now)
+    assert.equal(gSess?.title, 'Real Gemini part 2 prompt')
+    assert.equal(gSess?.turnCount, 1)
+  })
+})
+
+test('Medium #7, #8, #9, #10 & Low #15: consecutive turns, output-only guard, A->B->A entry model, model-switch window clearing, Hermes synthetic suppression & SQLite window column', async () => {
+  const { DatabaseSync } = req('node:sqlite')
+  const t0 = Date.now() - 60_000
+
+  // #7a: Sparse turn indices (turn 1 -> turn 3, missing turn 2) must omit delta & cache miss
+  const sparseTurns: TurnMetric[] = [
+    {
+      turnIndex: 1,
+      startedAt: t0,
+      endedAt: t0 + 1000,
+      model: 'claude-sonnet-4-6',
+      input: 1000,
+      cached: 50_000,
+      cacheWrite: 0,
+      output: 400,
+      reasoning: 0,
+      ttftMs: 500,
+      genMs: 500,
+      durMs: 1000,
+      tps: 80,
+      live: false,
+      entryInput: 1000,
+      entryCached: 50_000,
+      entryCacheWrite: 0,
+      endContextTokens: 51_400
+    },
+    {
+      turnIndex: 3,
+      startedAt: t0 + 10_000,
+      endedAt: t0 + 11_000,
+      model: 'claude-sonnet-4-6',
+      input: 90_000,
+      cached: 0,
+      cacheWrite: 0,
+      output: 500,
+      reasoning: 0,
+      ttftMs: 600,
+      genMs: 400,
+      durMs: 1000,
+      tps: 90,
+      live: false,
+      entryInput: 90_000,
+      entryCached: 0,
+      entryCacheWrite: 0,
+      endContextTokens: 90_500
+    }
+  ]
+  annotateCacheExpiryTurns(sparseTurns)
+  annotateTurnContextDeltas(sparseTurns)
+  assert.equal(sparseTurns[1].cacheExpiredTokens, undefined, 'Sparse turn gap must not mark cacheExpiredTokens')
+  assert.equal(sparseTurns[1].contextDeltaTokens, undefined, 'Sparse turn gap must not compute contextDeltaTokens')
+
+  // #7b: Output-only turn (0 prompt tokens) must not record endContextTokens or bogus negative delta
+  const outOnlySession = buildSessionMetrics({
+    source: 'claude',
+    sessionId: 'out-only',
+    title: 'Output only test',
+    updatedAt: t0 + 5000,
+    running: false,
+    turnCount: 2,
+    steps: [
+      { turnIndex: 1, startedAt: t0, endedAt: t0 + 1000, model: 'claude-sonnet-4-6', input: 2000, cached: 48_000, cacheWrite: 0, output: 500, reasoning: 0 },
+      { turnIndex: 2, startedAt: t0 + 2000, endedAt: t0 + 3000, model: 'claude-sonnet-4-6', input: 0, cached: 0, cacheWrite: 0, output: 300, reasoning: 0 }
+    ]
+  })
+  const turn2OutOnly = outOnlySession.turns.find((t) => t.turnIndex === 2)!
+  assert.equal(turn2OutOnly.endContextTokens, undefined)
+  assert.equal(turn2OutOnly.contextDeltaTokens, undefined)
+
+  // #8: Multi-call A -> B -> A switch (turn 1 ends on A, turn 2 enters on B then ends on A) must NOT false-positive cacheExpiredTokens
+  const abaSession = buildSessionMetrics({
+    source: 'claude',
+    sessionId: 'aba-switch',
+    title: 'ABA switch',
+    updatedAt: t0 + 15_000,
+    running: false,
+    turnCount: 2,
+    steps: [
+      { turnIndex: 1, startedAt: t0, endedAt: t0 + 1000, model: 'claude-sonnet-4-6', input: 1000, cached: 60_000, cacheWrite: 0, output: 300, reasoning: 0 },
+      { turnIndex: 2, startedAt: t0 + 5000, endedAt: t0 + 6000, model: 'claude-opus-4-6', input: 62_000, cached: 0, cacheWrite: 0, output: 200, reasoning: 0 },
+      { turnIndex: 2, startedAt: t0 + 7000, endedAt: t0 + 8000, model: 'claude-sonnet-4-6', input: 1000, cached: 62_000, cacheWrite: 0, output: 300, reasoning: 0 }
+    ]
+  })
+  const abaTurn2 = abaSession.turns.find((t) => t.turnIndex === 2)!
+  assert.equal(abaTurn2.entryModel, 'claude-opus-4-6')
+  assert.equal(abaTurn2.endModel, 'claude-sonnet-4-6')
+  assert.equal(abaTurn2.cacheExpiredTokens, undefined, 'A->B->A entry model switch must not flag cacheExpiredTokens')
+
+  // #9: parsePositiveContextWindow rejects booleans/objects/non-numeric strings
+  assert.equal(parsePositiveContextWindow(true), undefined)
+  assert.equal(parsePositiveContextWindow('200k'), undefined)
+  assert.equal(parsePositiveContextWindow(null), undefined)
+  assert.equal(parsePositiveContextWindow(200_000), 200_000)
+
+  await withTempDir((dir) => {
+    // #9: Codex model switch clears old model's contextWindowTokens when new model has no fresh limit
+    clearCodexCache()
+    const codexFile = path.join(dir, 'codex-switch.jsonl')
+    fs.writeFileSync(
+      codexFile,
+      [
+        JSON.stringify({ timestamp: new Date(t0).toISOString(), type: 'session_meta', payload: { id: 'cdx-sw', cwd: '/repo' } }),
+        JSON.stringify({ timestamp: new Date(t0 + 100).toISOString(), type: 'turn_context', payload: { model: 'gpt-5-codex', model_context_window: 200_000 } }),
+        JSON.stringify({ timestamp: new Date(t0 + 200).toISOString(), type: 'event_msg', payload: { type: 'user_message', message: 'First turn' } }),
+        JSON.stringify({
+          timestamp: new Date(t0 + 1000).toISOString(),
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              model_context_window: 200_000,
+              total_token_usage: { input_tokens: 10_000, cached_input_tokens: 5000, output_tokens: 200 },
+              last_token_usage: { input_tokens: 10_000, cached_input_tokens: 5000, output_tokens: 200 }
+            }
+          }
+        }),
+        JSON.stringify({ timestamp: new Date(t0 + 2000).toISOString(), type: 'turn_context', payload: { model: 'o3-mini' } }),
+        JSON.stringify({ timestamp: new Date(t0 + 2100).toISOString(), type: 'event_msg', payload: { type: 'user_message', message: 'Second turn on new model' } }),
+        JSON.stringify({
+          timestamp: new Date(t0 + 3000).toISOString(),
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: { input_tokens: 22_000, cached_input_tokens: 5000, output_tokens: 400 },
+              last_token_usage: { input_tokens: 12_000, cached_input_tokens: 0, output_tokens: 200 }
+            }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    const cdxSess = parseCodexFile(codexFile, t0 + 3000)
+    assert.equal(cdxSess?.model, 'o3-mini')
+    assert.equal(cdxSess?.contextWindowTokens, undefined, 'Switching model without fresh limit must clear stale contextWindowTokens')
+
+    // #10 & #15: Hermes SQLite with model_context_window column:
+    // (a) weighted/aggregate session suppresses contextWindowTokens & sets hasMeasuredContext: false
+    // (b) measured per-message usage session DOES extract sessions.model_context_window
+    clearHermesFileCaches()
+    const hmDbPath = path.join(dir, 'hermes-ctx.db')
+    const db = new DatabaseSync(hmDbPath)
+    db.exec(`
+      CREATE TABLE sessions (
+        id TEXT PRIMARY KEY, source TEXT, model TEXT, title TEXT,
+        started_at REAL, ended_at REAL, message_count INTEGER,
+        input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER,
+        model_context_window INTEGER
+      );
+      CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT,
+        timestamp REAL, token_count INTEGER, finish_reason TEXT,
+        input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER
+      );
+    `)
+    const tsSec = t0 / 1000
+    // (a) Weighted session: messages have NO per-message input_tokens/cache_read_tokens -> synthetic distributeByWeights
+    db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'hm-synth', 'cli', 'gpt-5', 'Synthetic session', tsSec, tsSec + 5, 2, 40_000, 1000, 10_000, 0, 200_000
+    )
+    db.prepare('INSERT INTO messages (session_id, role, content, timestamp, token_count, finish_reason) VALUES (?, ?, ?, ?, ?, ?)').run(
+      'hm-synth', 'user', 'Hello synthetic', tsSec, 0, null
+    )
+    db.prepare('INSERT INTO messages (session_id, role, content, timestamp, token_count, finish_reason) VALUES (?, ?, ?, ?, ?, ?)').run(
+      'hm-synth', 'assistant', 'Synthetic reply', tsSec + 5, 1000, 'stop'
+    )
+    // (b) Measured session: message has real input_tokens & cache_read_tokens
+    db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'hm-measured', 'cli', 'gpt-5', 'Measured session', tsSec, tsSec + 6, 2, 10_000, 500, 50_000, 0, 200_000
+    )
+    db.prepare('INSERT INTO messages (session_id, role, content, timestamp, token_count, finish_reason) VALUES (?, ?, ?, ?, ?, ?)').run(
+      'hm-measured', 'user', 'Hello measured', tsSec, 0, null
+    )
+    db.prepare('INSERT INTO messages (session_id, role, content, timestamp, token_count, finish_reason, input_tokens, output_tokens, cache_read_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'hm-measured', 'assistant', 'Measured reply', tsSec + 6, 500, 'stop', 10_000, 500, 50_000
+    )
+    db.close()
+
+    const hmSessions = scanHermesSessions(dir, hmDbPath, 10, 30 * 86_400_000)
+    const synth = hmSessions.find((s) => s.sessionId === 'hm-synth')
+    const measured = hmSessions.find((s) => s.sessionId === 'hm-measured')
+    assert.ok(synth)
+    assert.equal(synth.hasMeasuredContext, false)
+    assert.equal(synth.contextWindowTokens, undefined, 'Synthetic/weighted Hermes session must suppress contextWindowTokens')
+    assert.ok(measured)
+    assert.equal(measured.contextWindowTokens, 200_000, 'Measured Hermes SQLite session must extract model_context_window')
+
+    // (c) Hermes aggregate-only JSON suppresses contextWindowTokens & sets hasMeasuredContext: false
+    const aggJson = path.join(dir, 'hm-agg.json')
+    fs.writeFileSync(
+      aggJson,
+      JSON.stringify({
+        session_id: 'hm-agg-json',
+        model: 'gpt-5',
+        model_context_window: 200_000,
+        usage: { input_tokens: 50_000, output_tokens: 1000 },
+        messages: [
+          { role: 'user', content: 'Aggregate json', timestamp: tsSec },
+          { role: 'assistant', content: 'Reply', timestamp: tsSec + 2 }
+        ]
+      }),
+      'utf8'
+    )
+    const aggSess = parseHermesFile(aggJson, t0 + 2000)
+    assert.ok(aggSess)
+    assert.equal(aggSess.hasMeasuredContext, false)
+    assert.equal(aggSess.contextWindowTokens, undefined)
+  })
+})
+
+test('Medium #11, #12 & Low #16, #17: concurrent per-section collapse merge, storage failure rollback, failed initial read fallback, gear-on-collapsed, and consistent overage %', async () => {
+  // 1) Worker tests: concurrent per-section merge, storage write failure (no commit/broadcast), and failed initial read
+  let storedVal: unknown = ['turns']
+  let failSet = false
+  let failGet = false
+  let setDelayMs = 0
+  const broadcasts: any[] = []
+  const rpcHandlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+
+  try {
+    activate({
+      log: () => undefined,
+      settings: {
+        get: async () => ({
+          enableAntigravity: false,
+          enableClaude: false,
+          enableCodex: false,
+          enableOpenCode: false,
+          enableGemini: false,
+          enablePi: false,
+          enableHermes: false
+        }),
+        set: async () => undefined,
+        onDidChange: () => ({ dispose() {} })
+      },
+      storage: {
+        get: async () => {
+          if (failGet) throw new Error('storage read failed')
+          return storedVal
+        },
+        set: async (_k: string, v: unknown) => {
+          if (setDelayMs > 0) await new Promise((r) => setTimeout(r, setDelayMs))
+          if (failSet) throw new Error('disk full')
+          storedVal = v
+        },
+        onDidChange: () => ({ dispose() {} })
+      },
+      panels: {
+        post: (ev: string, payload: any) => {
+          if (ev === 'metrics.updated') broadcasts.push(payload)
+        },
+        handle: (name: string, fn: any) => {
+          rpcHandlers.set(name, fn)
+          return { dispose() {} }
+        }
+      },
+      commands: { register: () => ({ dispose() {} }) },
+      events: { on: () => ({ dispose() {} }) },
+      host: { has: () => false, call: async () => null }
+    } as any)
+
+    const initial = (await rpcHandlers.get('getState')!()) as MetricsStatePayload
+    assert.deepEqual(initial.collapsedSections, ['turns'])
+
+    // #11: Concurrent sidebar collapses 'controls' while popover expands 'turns' -> merges to ['controls']!
+    setDelayMs = 15
+    const [r1, r2] = (await Promise.all([
+      rpcHandlers.get('setCollapsedSections')!({ section: 'controls', collapsed: true }),
+      rpcHandlers.get('setCollapsedSections')!({ section: 'turns', collapsed: false })
+    ])) as [MetricsStatePayload, MetricsStatePayload]
+    assert.deepEqual(r1.collapsedSections, ['controls', 'turns'])
+    assert.deepEqual(r2.collapsedSections, ['controls'])
+    assert.deepEqual(storedVal, ['controls'])
+
+    // #12: Storage write failure must reject WITHOUT committing or broadcasting failed state!
+    setDelayMs = 0
+    failSet = true
+    const beforeBroadcastCount = broadcasts.length
+    await assert.rejects(
+      () => rpcHandlers.get('setCollapsedSections')!({ section: 'sessions', collapsed: true }),
+      /disk full/
+    )
+    assert.equal(broadcasts.length, beforeBroadcastCount, 'Failed storage write must not broadcast')
+    const afterFail = (await rpcHandlers.get('getState')!()) as MetricsStatePayload
+    assert.deepEqual(afterFail.collapsedSections, ['controls'])
+  } finally {
+    deactivate()
+  }
+
+  // #12b: Failed initial storage.get omits collapsedSections from payload so panel keeps local fallback
+  failGet = true
+  failSet = false
+  rpcHandlers.clear()
+  try {
+    activate({
+      log: () => undefined,
+      settings: {
+        get: async () => ({
+          enableAntigravity: false,
+          enableClaude: false,
+          enableCodex: false,
+          enableOpenCode: false,
+          enableGemini: false,
+          enablePi: false,
+          enableHermes: false
+        }),
+        set: async () => undefined,
+        onDidChange: () => ({ dispose() {} })
+      },
+      storage: {
+        get: async () => {
+          throw new Error('storage offline')
+        },
+        set: async () => undefined,
+        onDidChange: () => ({ dispose() {} })
+      },
+      panels: {
+        post: () => undefined,
+        handle: (name: string, fn: any) => {
+          rpcHandlers.set(name, fn)
+          return { dispose() {} }
+        }
+      },
+      commands: { register: () => ({ dispose() {} }) },
+      events: { on: () => ({ dispose() {} }) },
+      host: { has: () => false, call: async () => null }
+    } as any)
+    const state = (await rpcHandlers.get('getState')!()) as MetricsStatePayload
+    assert.equal(state.collapsedSections, undefined, 'Failed initial storage read must omit collapsedSections')
+  } finally {
+    deactivate()
+  }
+
+  // 2) Panel UI tests: rollback + localized notice on write failure, #16 gear-on-collapsed & reset, #17 consistent tiny & overage %
+  const t0 = Date.now() - 60_000
+  let rejectCollapseRpc = false
+  let savedCols: string[] = []
+  const mkSession = (used: number, limit: number, measured = true): SessionMetrics => ({
+    key: 'codex:ui-audit',
+    source: 'codex',
+    sessionId: 'ui-audit',
+    title: 'UI audit',
+    model: 'gpt-5-codex',
+    updatedAt: t0,
+    running: false,
+    turnCount: 2,
+    contextWindowTokens: limit,
+    ...(measured ? {} : { hasMeasuredContext: false }),
+    totals: { input: 1000, cached: used, cacheWrite: 0, output: 100, reasoning: 0, totalTokens: used + 1100, cachePct: 90 },
+    latestTurn: {
+      turnIndex: 2,
+      startedAt: t0 - 2000,
+      endedAt: t0,
+      input: 100,
+      cached: Math.max(0, used - 100),
+      cacheWrite: 0,
+      output: 50,
+      reasoning: 0,
+      ttftMs: 400,
+      genMs: 500,
+      durMs: 900,
+      tps: 80,
+      live: false,
+      endContextTokens: used
+    },
+    latestContext: { input: 100, cached: Math.max(0, used - 100), cacheWrite: 0, output: 50, reasoning: 0, totalTokens: used + 50, cachePct: 90 },
+    avgTps: 80,
+    avgTtftMs: 400,
+    turns: []
+  })
+  const baseSess = mkSession(80_000, 200_000)
+  const health = computeCacheHealth(baseSess, { nowMs: t0 + 60_000, cacheTtlMinutes: 5, compactRecommendK: 120 })
+  const mkState = (sess: SessionMetrics, omitCollapsed = false): MetricsStatePayload => ({
+    updatedAt: t0 + 60_000,
+    focusedWorkspace: null,
+    config: makeDefaultConfig(),
+    resolvedLanguage: 'en',
+    selectedKey: sess.key,
+    pinnedKey: null,
+    followMode: 'workspace-recent',
+    active: sess,
+    cacheHealth: health,
+    sessions: [sess],
+    ...(omitCollapsed ? {} : { collapsedSections: [...savedCols] as any }),
+    statusBarText: formatStatusBarText(sess, 'session', false, 'en', health),
+    statusBarTone: 'accent'
+  })
+
+  const { ui, getEl, ls } = createLivePanelHarness({
+    rpcHandler: async (name, input: any) => {
+      if (name === 'getState') return mkState(baseSess)
+      if (name === 'setCollapsedSections') {
+        if (rejectCollapseRpc) throw new Error('storage write error')
+        if (typeof input?.section === 'string' && typeof input?.collapsed === 'boolean') {
+          const set = new Set(savedCols)
+          if (input.collapsed) set.add(input.section)
+          else set.delete(input.section)
+          savedCols = normalizeCollapsedSections([...set])
+        }
+        return mkState(baseSess)
+      }
+      return { ok: true }
+    }
+  })
+
+  try {
+    await new Promise((r) => setTimeout(r, 20))
+
+    // #12 panel rollback & localized error notice on storage failure
+    rejectCollapseRpc = true
+    await getEl('turnsCollapseBtn').dispatch('click')
+    await new Promise((r) => setTimeout(r, 15))
+    assert.deepEqual([...ui.getCollapsedSections()], [], 'Failed collapse write must roll back UI state')
+    assert.equal(getEl('turnsSection').classList.contains('is-collapsed'), false)
+    assert.equal(getEl('settingsNotice').style.display, 'block')
+    assert.match(getEl('settingsNotice').textContent, /Failed to save section state/i)
+    assert.doesNotMatch(getEl('settingsNotice').textContent, CJK_RE)
+
+    // #12 panel preserves local fallback when state omits collapsedSections
+    rejectCollapseRpc = false
+    await getEl('controlsCollapseBtn').dispatch('click')
+    await new Promise((r) => setTimeout(r, 15))
+    assert.deepEqual([...ui.getCollapsedSections()], ['controls'])
+    ui.render(mkState(baseSess, true), { immediate: true })
+    assert.deepEqual([...ui.getCollapsedSections()], ['controls'], 'Omitted collapsedSections must preserve local state')
+
+    // #16: Open gear editor -> collapse cacheHealth (resets chConfigOpen & aria-expanded) -> click gear ONCE (expands & opens editor!)
+    await getEl('chConfigBtn').dispatch('click')
+    assert.equal(getEl('chConfigEditor').style.display, 'flex')
+    assert.equal(getEl('chConfigBtn').getAttribute('aria-expanded'), 'true')
+
+    await getEl('cacheHealthCollapseBtn').dispatch('click')
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(getEl('cacheHealthCard').classList.contains('is-collapsed'), true)
+    assert.equal(getEl('chConfigEditor').style.display, 'none', 'Collapsing cacheHealth must close gear editor')
+    assert.equal(getEl('chConfigBtn').getAttribute('aria-expanded'), 'false', 'Collapsing cacheHealth must reset gear aria-expanded')
+
+    await getEl('chConfigBtn').dispatch('click')
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(getEl('cacheHealthCard').classList.contains('is-collapsed'), false, 'Single gear click on collapsed card must expand it')
+    assert.equal(getEl('chConfigEditor').style.display, 'flex', 'Single gear click on collapsed card must open editor immediately')
+
+    // #17: Tiny usage (100 / 200k) -> consistent 1% bar & label (not 0% text + 1% bar)
+    ui.render(mkState(mkSession(100, 200_000)), { immediate: true })
+    assert.equal(getEl('contextWindowVal').textContent, '100 / 200.0k (1%)')
+    assert.equal(getEl('contextWindowFill').style.width, '1%')
+
+    // #17: Overage usage (240k / 200k) -> 100% bar, (100%+) label, raw 120% in tooltip
+    ui.render(mkState(mkSession(240_000, 200_000)), { immediate: true })
+    assert.equal(getEl('contextWindowVal').textContent, '240.0k / 200.0k (100%+)')
+    assert.equal(getEl('contextWindowFill').style.width, '100%')
+    assert.match(getEl('contextWindowRow').title, /120% raw/)
+
+    // #10: Synthetic/unmeasured session hides contextWindowRow even if contextWindowTokens were somehow set
+    ui.render(mkState(mkSession(80_000, 200_000, false)), { immediate: true })
+    assert.equal(getEl('contextWindowRow').style.display, 'none')
+  } finally {
+    ui.disposePanel()
   }
 })

@@ -209,7 +209,11 @@ export interface TurnMetric {
   entryInput?: number
   entryCached?: number
   entryCacheWrite?: number
-  /** Final model call context footprint at the end of this turn. */
+  /** Model reported on the first prompt-bearing call of this turn. */
+  entryModel?: string
+  /** Model reported on the final call of this turn. */
+  endModel?: string
+  /** Final model call context footprint at the end of this turn (omitted when final call lacks prompt usage). */
   endContextTokens?: number
   /** Net change in endContextTokens compared to the immediately preceding turn (omitted/null on first turn, synthetic turns, or cross-model transitions). */
   contextDeltaTokens?: number | null
@@ -249,8 +253,12 @@ export interface SessionMetrics {
   avgTtftMs: number | null
   /** Recent turns (newest first, up to 30). */
   turns: TurnMetric[]
+  /** Optional source-specific alternate session IDs (e.g. pi header UUID alongside filename stem). */
+  sessionIdAliases?: string[]
   /** Explicitly logged model context window limit (tokens), ONLY when reported in session logs; never guessed. */
   contextWindowTokens?: number
+  /** False when latestContext / endContextTokens come from synthetic weights or session-wide aggregates rather than real measured calls. */
+  hasMeasuredContext?: boolean
   /** Whether this session belongs to the currently focused workspace. */
   inFocusedWorkspace?: boolean
 }

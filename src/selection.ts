@@ -20,6 +20,8 @@ export interface PickSessionOptions {
   activeTabOrcaSessionId?: string | null
   /** Native session IDs belonging strictly to the active chat tab (empty array when the active tab is a brand-new empty chat). */
   activeTabNativeIds?: string[]
+  /** Provider name recorded on the active chat tab's domain record, when known. */
+  activeTabProvider?: string | null
   /** Ordered native session IDs belonging strictly to the focused workspaceId (active tab / newest first). */
   exactWorkspaceNativeIds?: string[]
   /** Native session IDs known to belong to OTHER workspaces (never match these via cwd fallback). */
@@ -106,15 +108,35 @@ export function extractFocusedSessionHint(ctx: unknown): FocusedSessionHint | nu
   return null
 }
 
-export function matchesSessionId(session: SessionMetrics, candidateId: string): boolean {
-  const sVariants = normalizeNativeIdVariants(session.sessionId)
+function sessionIdVariants(session: SessionMetrics): string[] {
+  const out = new Set<string>(normalizeNativeIdVariants(session.sessionId))
+  if (Array.isArray(session.sessionIdAliases)) {
+    for (const alias of session.sessionIdAliases) {
+      for (const v of normalizeNativeIdVariants(alias)) out.add(v)
+    }
+  }
+  return [...out]
+}
+
+export function matchesExactSessionId(session: SessionMetrics, candidateId: string): boolean {
+  const sVariants = sessionIdVariants(session)
   const cVariants = normalizeNativeIdVariants(candidateId)
   if (!sVariants.length || !cVariants.length) return false
-
   for (const a of sVariants) {
     for (const b of cVariants) {
       if (a === b) return true
-      // Only allow prefix matching when one ID is strictly a truncated prefix of the other
+    }
+  }
+  return false
+}
+
+export function matchesPrefixSessionId(session: SessionMetrics, candidateId: string): boolean {
+  const sVariants = sessionIdVariants(session)
+  const cVariants = normalizeNativeIdVariants(candidateId)
+  if (!sVariants.length || !cVariants.length) return false
+  for (const a of sVariants) {
+    for (const b of cVariants) {
+      if (a === b) return false
       if (a.length >= 8 && b.length > a.length && b.startsWith(a)) return true
       if (b.length >= 8 && a.length > b.length && a.startsWith(b)) return true
     }
@@ -122,9 +144,13 @@ export function matchesSessionId(session: SessionMetrics, candidateId: string): 
   return false
 }
 
+export function matchesSessionId(session: SessionMetrics, candidateId: string): boolean {
+  return matchesExactSessionId(session, candidateId) || matchesPrefixSessionId(session, candidateId)
+}
+
 export function matchesSessionIdSet(session: SessionMetrics, idSet?: Set<string>): boolean {
   if (!idSet || idSet.size === 0) return false
-  for (const v of normalizeNativeIdVariants(session.sessionId)) {
+  for (const v of sessionIdVariants(session)) {
     if (idSet.has(v)) return true
   }
   for (const candidate of idSet) {
@@ -138,7 +164,7 @@ function isOwnedByOtherWorkspace(
   otherWorkspaceNativeIds?: Set<string>
 ): boolean {
   if (!otherWorkspaceNativeIds || otherWorkspaceNativeIds.size === 0) return false
-  for (const v of normalizeNativeIdVariants(session.sessionId)) {
+  for (const v of sessionIdVariants(session)) {
     if (otherWorkspaceNativeIds.has(v)) return true
   }
   return false
@@ -171,14 +197,25 @@ function findByCandidateIds(
   candidateIds: string[],
   preferredSource: AgentSource | null
 ): SessionMetrics | null {
+  if (!candidateIds.length || !sessions.length) return null
+  // When the provider/source is explicitly known, strictly constrain matches to that source
+  // so an unresolved or ambiguous session never bleeds into another agent's metrics.
+  const pool = preferredSource ? sessions.filter((s) => s.source === preferredSource) : sessions
+  if (!pool.length) return null
+
+  // Pass 1: Global exact-equality match across all candidate IDs (beats any prefix hit).
   for (const id of candidateIds) {
-    if (preferredSource) {
-      const exactSource = sessions.find((s) => s.source === preferredSource && matchesSessionId(s, id))
-      if (exactSource) return exactSource
-    }
-    const anySource = sessions.find((s) => matchesSessionId(s, id))
-    if (anySource) return anySource
+    const exactMatches = pool.filter((s) => matchesExactSessionId(s, id))
+    if (exactMatches.length === 1) return exactMatches[0]
+    if (exactMatches.length > 1) return null
   }
+
+  // Pass 2: Unique abbreviated prefix match only (reject ambiguous multi-hit prefixes).
+  for (const id of candidateIds) {
+    const prefixMatches = pool.filter((s) => matchesPrefixSessionId(s, id))
+    if (prefixMatches.length === 1) return prefixMatches[0]
+  }
+
   return null
 }
 
@@ -213,18 +250,29 @@ export function pickActiveSession(
   // 1. Official focused-session hint (PR #56974 / #44955 / #32012)
   if (opts.focusedHint) {
     const candidateIds: string[] = []
-    if (opts.focusedHint.providerSessionId) candidateIds.push(opts.focusedHint.providerSessionId)
-    if (opts.focusedHint.terminalId && opts.terminalSessionMap) {
-      const mapped = opts.terminalSessionMap.get(opts.focusedHint.terminalId)
-      if (mapped) candidateIds.push(mapped)
+    const pushCand = (id?: string | null) => {
+      if (id && !candidateIds.includes(id)) candidateIds.push(id)
     }
-    if (opts.focusedHint.orcaSessionId) candidateIds.push(opts.focusedHint.orcaSessionId)
-
-    const matched = findByCandidateIds(
-      sessions,
-      candidateIds,
-      normalizeAgentHint(opts.focusedHint.agent)
+    pushCand(opts.focusedHint.providerSessionId)
+    if (opts.focusedHint.terminalId && opts.terminalSessionMap) {
+      pushCand(opts.terminalSessionMap.get(opts.focusedHint.terminalId))
+    }
+    const sameActiveTab = Boolean(
+      opts.focusedHint.orcaSessionId &&
+        opts.activeTabOrcaSessionId &&
+        opts.focusedHint.orcaSessionId.trim().toLowerCase() ===
+          opts.activeTabOrcaSessionId.trim().toLowerCase()
     )
+    if (sameActiveTab && opts.activeTabNativeIds?.length) {
+      for (const nid of opts.activeTabNativeIds) pushCand(nid)
+    }
+    pushCand(opts.focusedHint.orcaSessionId)
+
+    const hintSource =
+      normalizeAgentHint(opts.focusedHint.agent) ??
+      (sameActiveTab ? normalizeAgentHint(opts.activeTabProvider) : null)
+
+    const matched = findByCandidateIds(sessions, candidateIds, hintSource)
     if (matched) return { session: matched, followMode: 'focused-session' }
 
     // If the user is explicitly focused on an Orca chat tab that has no recorded turns yet,
@@ -245,13 +293,15 @@ export function pickActiveSession(
       ...(opts.activeTabNativeIds || []),
       opts.activeTabOrcaSessionId
     ]
-    for (const id of tabCandidates) {
-      const matched = sessions.find((s) => matchesSessionId(s, id))
-      if (matched) {
-        return {
-          session: matched,
-          followMode: matched.running ? 'workspace-active' : 'focused-session'
-        }
+    const matched = findByCandidateIds(
+      sessions,
+      tabCandidates,
+      normalizeAgentHint(opts.activeTabProvider)
+    )
+    if (matched) {
+      return {
+        session: matched,
+        followMode: matched.running ? 'workspace-active' : 'focused-session'
       }
     }
     return { session: null, followMode: 'empty-chat' }
@@ -259,13 +309,11 @@ export function pickActiveSession(
 
   // 3. Exact session mapped to this workspaceId in Orca's agent-session-domain.db (e.g. terminal tab or legacy Orca)
   if (opts.exactWorkspaceNativeIds?.length) {
-    for (const id of opts.exactWorkspaceNativeIds) {
-      const matched = sessions.find((s) => matchesSessionId(s, id))
-      if (matched) {
-        return {
-          session: matched,
-          followMode: matched.running ? 'workspace-active' : 'focused-session'
-        }
+    const matched = findByCandidateIds(sessions, opts.exactWorkspaceNativeIds, null)
+    if (matched) {
+      return {
+        session: matched,
+        followMode: matched.running ? 'workspace-active' : 'focused-session'
       }
     }
   }
@@ -274,8 +322,10 @@ export function pickActiveSession(
 
   // 4. Most recent agent.status.changed event inside the focused workspace
   if (opts.lastEventSessionId) {
-    const eventMatch = sessions.find(
-      (s) => matchesSessionId(s, opts.lastEventSessionId!) && matchesFocus(s)
+    const eventMatch = findByCandidateIds(
+      sessions.filter(matchesFocus),
+      [opts.lastEventSessionId],
+      null
     )
     if (eventMatch) return { session: eventMatch, followMode: 'workspace-active' }
   }

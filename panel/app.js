@@ -675,7 +675,7 @@ let chConfigOpen = false
 let panelDisposed = false
 let collapsedSections = new Set()
 let collapseMutationSeq = 0
-let pendingCollapseMutations = 0
+const pendingSectionCollapse = new Map()
 const cleanupCallbacks = []
 const pageMountedAt = Date.now()
 
@@ -2219,11 +2219,14 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
   return live
 }
 
-function showSettingsNotice(errOrMsg) {
+function showSettingsNotice(errOrMsg, noticeKeyOverride) {
   const d = I18N.dict(activeLang)
-  const key = isPartialSettingsWriteError(errOrMsg)
-    ? 'settingsSavePartialFailed'
-    : 'settingsSaveFailed'
+  const key =
+    typeof noticeKeyOverride === 'string' && typeof d[noticeKeyOverride] === 'string'
+      ? noticeKeyOverride
+      : isPartialSettingsWriteError(errOrMsg)
+        ? 'settingsSavePartialFailed'
+        : 'settingsSaveFailed'
   settingsNoticeKey = key
   const text =
     typeof errOrMsg === 'string' && !errOrMsg.includes('PARTIAL_SETTINGS_WRITE')
@@ -2718,8 +2721,24 @@ function loadCollapsedSectionsLocal() {
   }
 }
 
+function reconcileCollapsedSections(authoritativeList) {
+  const base = Array.isArray(authoritativeList)
+    ? normalizeCollapsedSectionsUi(authoritativeList)
+    : COLLAPSIBLE_SECTIONS.filter((s) => collapsedSections.has(s))
+  const next = new Set(base)
+  for (const [secId, entry] of pendingSectionCollapse.entries()) {
+    if (entry.collapsed) next.add(secId)
+    else next.delete(secId)
+  }
+  collapsedSections = next
+  persistCollapsedSectionsLocal(COLLAPSIBLE_SECTIONS.filter((s) => collapsedSections.has(s)))
+}
+
 function applyCollapsedSectionsUi() {
   const hint = I18N.dict(activeLang).collapseSectionHint
+  if (collapsedSections.has('cacheHealth') && chConfigOpen) {
+    setChConfigEditorOpen(false)
+  }
   for (const secId of COLLAPSIBLE_SECTIONS) {
     const meta = COLLAPSE_SECTION_DOM[secId]
     if (!meta) continue
@@ -2753,16 +2772,34 @@ async function toggleCollapsedSection(secId, forceCollapsed) {
 
   if (!bridge.canRequest()) return
   const seq = ++collapseMutationSeq
-  pendingCollapseMutations++
+  pendingSectionCollapse.set(secId, { collapsed: nextCollapsed, seq })
   try {
-    const updated = await bridge.request('setCollapsedSections', { collapsedSections: ordered })
-    if (seq === collapseMutationSeq && updated) {
+    const updated = await bridge.request('setCollapsedSections', {
+      section: secId,
+      collapsed: nextCollapsed
+    })
+    clearSettingsNotice()
+    const curPending = pendingSectionCollapse.get(secId)
+    if (curPending && curPending.seq === seq) {
+      pendingSectionCollapse.delete(secId)
+    }
+    if (updated) {
       render(updated, { immediate: true, preserveClockOffset: true })
     }
   } catch {
-    /* keep local UI collapse state even if host storage write failed transiently */
-  } finally {
-    pendingCollapseMutations = Math.max(0, pendingCollapseMutations - 1)
+    const curPending = pendingSectionCollapse.get(secId)
+    if (curPending && curPending.seq === seq) {
+      pendingSectionCollapse.delete(secId)
+      if (Array.isArray(lastState?.collapsedSections)) {
+        reconcileCollapsedSections(lastState.collapsedSections)
+      } else {
+        if (prevCollapsed) collapsedSections.add(secId)
+        else collapsedSections.delete(secId)
+        persistCollapsedSectionsLocal(COLLAPSIBLE_SECTIONS.filter((s) => collapsedSections.has(s)))
+      }
+      applyCollapsedSectionsUi()
+    }
+    showSettingsNotice(null, 'storageSaveFailed')
   }
 }
 
@@ -2777,24 +2814,25 @@ function renderContextWindowRow(session, lang) {
     session && typeof session.contextWindowTokens === 'number' && Number.isFinite(session.contextWindowTokens)
       ? session.contextWindowTokens
       : 0
-  const used = limit >= 1024 ? computeSessionUsedContextTokens(session) : 0
-  if (!session || limit < 1024 || used <= 0) {
+  const measured = session?.hasMeasuredContext !== false
+  const used = measured && limit >= 1024 ? computeSessionUsedContextTokens(session) : 0
+  if (!session || !measured || limit < 1024 || used <= 0) {
     setStylePropIfChanged(row, 'display', 'none')
     setClassIfChanged(row, 'ctx-window-row')
     setTitleIfChanged(row, '')
     return
   }
-  const pct = Math.round((used / limit) * 100)
-  const barPct = Math.min(100, Math.max(1, pct))
+  const rawPct = Math.round((used / limit) * 100)
+  const clampedPct = Math.min(100, Math.max(1, rawPct))
   const usedStr = fmtTokens(used)
   const limitStr = fmtTokens(limit)
   const cls =
-    pct >= 85 ? 'ctx-window-row is-danger' : pct >= 75 ? 'ctx-window-row is-warn' : 'ctx-window-row'
+    rawPct >= 85 ? 'ctx-window-row is-danger' : rawPct >= 75 ? 'ctx-window-row is-warn' : 'ctx-window-row'
   setStylePropIfChanged(row, 'display', 'flex')
   setClassIfChanged(row, cls)
-  setTitleIfChanged(row, I18N.formatContextWindowTitle(usedStr, limitStr, pct, lang))
-  setTextIfChanged(el('contextWindowVal'), I18N.formatContextWindowUsage(usedStr, limitStr, pct))
-  setStylePropIfChanged(el('contextWindowFill'), 'width', `${barPct}%`)
+  setTitleIfChanged(row, I18N.formatContextWindowTitle(usedStr, limitStr, clampedPct, lang, rawPct))
+  setTextIfChanged(el('contextWindowVal'), I18N.formatContextWindowUsage(usedStr, limitStr, clampedPct, rawPct))
+  setStylePropIfChanged(el('contextWindowFill'), 'width', `${clampedPct}%`)
 }
 
 function render(state, opts = {}) {
@@ -2842,10 +2880,8 @@ function render(state, opts = {}) {
   const d = I18N.dict(lang)
   syncModeButtons(state.config)
 
-  if (Array.isArray(state.collapsedSections) && pendingCollapseMutations === 0) {
-    const normalized = normalizeCollapsedSectionsUi(state.collapsedSections)
-    collapsedSections = new Set(normalized)
-    persistCollapsedSectionsLocal(normalized)
+  if (Array.isArray(state.collapsedSections)) {
+    reconcileCollapsedSections(state.collapsedSections)
   }
   applyCollapsedSectionsUi()
 
@@ -3608,8 +3644,9 @@ async function init() {
   const chConfigBtn = el('chConfigBtn')
   if (chConfigBtn) {
     chConfigBtn.addEventListener('click', () => {
-      const nextOpen = !chConfigOpen
-      if (nextOpen && collapsedSections.has('cacheHealth')) {
+      const wasCollapsed = collapsedSections.has('cacheHealth')
+      const nextOpen = wasCollapsed ? true : !chConfigOpen
+      if (wasCollapsed) {
         void toggleCollapsedSection('cacheHealth', false)
       }
       setChConfigEditorOpen(nextOpen)

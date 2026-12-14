@@ -2,30 +2,62 @@ import type { AgentSource, PluginConfig, SessionMetrics } from '../protocol.ts'
 import { scanAntigravitySessions } from './antigravity.ts'
 import { scanClaudeSessions } from './claude.ts'
 import { scanCodexSessions } from './codex.ts'
-import { defaultHomeDir } from './common.ts'
+import {
+  defaultHomeDir,
+  type AdapterPriorityInput,
+  type PriorityLookupInput
+} from './common.ts'
 import { scanGeminiSessions } from './gemini.ts'
 import { scanHermesSessions } from './hermes.ts'
 import { scanOpenCodeSessions } from './opencode.ts'
 import { scanPiSessions } from './pi.ts'
 
+function priorityForSource(
+  priorityInput: PriorityLookupInput,
+  source: AgentSource
+): AdapterPriorityInput {
+  if (Array.isArray(priorityInput)) return priorityInput
+  const ids = [...(priorityInput.bySource?.[source] || []), ...(priorityInput.any || [])]
+  const exactIds = priorityInput.exactOnlyBySource?.[source] || []
+  if (!ids.length && !exactIds.length) return []
+  return { ids, exactIds }
+}
+
 export function collectAllSessions(
   config: PluginConfig,
   homeDir = defaultHomeDir(),
   perSourceLimit = 24,
-  priorityIds: string[] = [],
+  priorityIds: PriorityLookupInput = [],
   maxAgeMs = 30 * 86_400_000
 ): SessionMetrics[] {
   const results: SessionMetrics[] = []
   const enabled: Partial<Record<AgentSource, () => SessionMetrics[]>> = {
-    antigravity: () => scanAntigravitySessions(homeDir, perSourceLimit, priorityIds, maxAgeMs),
-    claude: () => scanClaudeSessions(homeDir, perSourceLimit, maxAgeMs, priorityIds),
-    codex: () => scanCodexSessions(homeDir, perSourceLimit, maxAgeMs, priorityIds),
+    antigravity: () =>
+      scanAntigravitySessions(homeDir, perSourceLimit, priorityForSource(priorityIds, 'antigravity'), maxAgeMs),
+    claude: () =>
+      scanClaudeSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'claude')),
+    codex: () =>
+      scanCodexSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'codex')),
     opencode: () =>
-      scanOpenCodeSessions(homeDir, config.opencodeDbPath, perSourceLimit, maxAgeMs, priorityIds),
-    gemini: () => scanGeminiSessions(homeDir, perSourceLimit, maxAgeMs, priorityIds),
-    pi: () => scanPiSessions(homeDir, config.piSessionsPath, perSourceLimit, maxAgeMs, priorityIds),
+      scanOpenCodeSessions(
+        homeDir,
+        config.opencodeDbPath,
+        perSourceLimit,
+        maxAgeMs,
+        priorityForSource(priorityIds, 'opencode')
+      ),
+    gemini: () =>
+      scanGeminiSessions(homeDir, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'gemini')),
+    pi: () =>
+      scanPiSessions(homeDir, config.piSessionsPath, perSourceLimit, maxAgeMs, priorityForSource(priorityIds, 'pi')),
     hermes: () =>
-      scanHermesSessions(homeDir, config.hermesStatePath, perSourceLimit, maxAgeMs, priorityIds)
+      scanHermesSessions(
+        homeDir,
+        config.hermesStatePath,
+        perSourceLimit,
+        maxAgeMs,
+        priorityForSource(priorityIds, 'hermes')
+      )
   }
 
   for (const [source, fn] of Object.entries(enabled) as Array<[AgentSource, () => SessionMetrics[]]>) {

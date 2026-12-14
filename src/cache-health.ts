@@ -263,21 +263,34 @@ export function annotateCacheExpiryTurns(turnsChronological: TurnMetric[]): Turn
     const prev = turnsChronological[i - 1]
     const cur = turnsChronological[i]
 
+    // Require strictly consecutive turns (missing/unmeasured intervening turns invalidate comparison).
+    if (
+      typeof prev.turnIndex === 'number' &&
+      typeof cur.turnIndex === 'number' &&
+      cur.turnIndex !== prev.turnIndex + 1
+    ) {
+      delete cur.cacheExpiredTokens
+      continue
+    }
+
     // Switching models mid-session naturally resets provider prompt cache; never flag as TTL expiry.
-    const prevModel = normalizeModelName(prev.model)?.toLowerCase()
-    const curModel = normalizeModelName(cur.model)?.toLowerCase()
+    // Compare previous turn's final call model against current turn's entry call model (handles A -> B -> A multi-call turns).
+    const prevModel = normalizeModelName(prev.endModel ?? prev.model)?.toLowerCase()
+    const curModel = normalizeModelName(cur.entryModel ?? cur.model)?.toLowerCase()
     if (prevModel && curModel && prevModel !== curModel) {
       delete cur.cacheExpiredTokens
       continue
     }
 
-    const prevContext =
+    const prevPromptSum =
+      Math.max(0, prev.input) + Math.max(0, prev.cached) + Math.max(0, prev.cacheWrite)
+    const prevHasExplicitEnd =
       typeof prev.endContextTokens === 'number' && Number.isFinite(prev.endContextTokens)
-        ? Math.max(0, prev.endContextTokens)
-        : Math.max(0, prev.input) +
-          Math.max(0, prev.cached) +
-          Math.max(0, prev.cacheWrite) +
-          visibleCarryOverOutput(prev.output, prev.reasoning)
+    const prevContext = prevHasExplicitEnd
+      ? Math.max(0, prev.endContextTokens!)
+      : prevPromptSum > 0
+        ? prevPromptSum + visibleCarryOverOutput(prev.output, prev.reasoning)
+        : 0
 
     if (prevContext < CACHE_EXPIRY_MIN_PREV_CONTEXT) {
       delete cur.cacheExpiredTokens

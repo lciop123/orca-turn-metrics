@@ -1,20 +1,22 @@
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  DirectoryDiscoveryCache,
+  FILE_UUID_RE,
   IncrementalJsonlCache,
+  LruCache,
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
-  extractCleanSessionTitle,
-  listRecentFiles,
-  matchesPriorityFileName,
+  extractCleanTitleFromParts,
+  normFsPath,
   normalizeModelName,
-  normalizePriorityIds,
+  parseAdapterPriorityQuery,
   parseIsoMs,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
-  statSafe,
-  walkFiles,
+  selectPriorityFiles,
+  type AdapterPriorityInput,
   type RawStep
 } from './common.ts'
 
@@ -37,6 +39,7 @@ function firstText(content: unknown): string {
 
 interface PiParseState {
   sessionId: string
+  aliases: string[]
   cwd?: string
   title: string
   turnCount: number
@@ -47,8 +50,15 @@ interface PiParseState {
 }
 
 function createPiState(filePath: string): PiParseState {
+  const stem = path.basename(filePath, '.jsonl')
+  const aliases: string[] = []
+  const uuidMatch = stem.match(FILE_UUID_RE)
+  if (uuidMatch?.[1] && uuidMatch[1].toLowerCase() !== stem.toLowerCase()) {
+    aliases.push(uuidMatch[1])
+  }
   return {
-    sessionId: path.basename(filePath, '.jsonl'),
+    sessionId: stem,
+    aliases,
     title: '',
     turnCount: 0,
     lastEventTs: 0,
@@ -60,6 +70,7 @@ function createPiState(filePath: string): PiParseState {
 function clonePiState(state: PiParseState): PiParseState {
   return {
     ...state,
+    aliases: [...state.aliases],
     steps: [...state.steps]
   }
 }
@@ -76,8 +87,23 @@ function feedPiLine(state: PiParseState, line: string): void {
     return
   }
 
-  if (entry.type === 'session' && typeof entry.cwd === 'string' && entry.cwd) {
-    state.cwd = entry.cwd
+  if (entry.type === 'session') {
+    if (typeof entry.cwd === 'string' && entry.cwd) {
+      state.cwd = entry.cwd
+    }
+    const headerId =
+      typeof entry.id === 'string' && entry.id.trim()
+        ? entry.id.trim()
+        : typeof entry.sessionId === 'string' && entry.sessionId.trim()
+          ? entry.sessionId.trim()
+          : ''
+    if (
+      headerId &&
+      headerId.toLowerCase() !== state.sessionId.toLowerCase() &&
+      !state.aliases.some((a) => a.toLowerCase() === headerId.toLowerCase())
+    ) {
+      state.aliases.push(headerId)
+    }
     return
   }
   if (entry.type !== 'message') return
@@ -90,8 +116,7 @@ function feedPiLine(state: PiParseState, line: string): void {
   if (role === 'user' || role === 'synthetic') {
     state.turnCount++
     if (!state.title && role === 'user') {
-      const txt = firstText(msg.content)
-      const cleaned = extractCleanSessionTitle(txt)
+      const cleaned = extractCleanTitleFromParts(msg.content)
       if (cleaned) state.title = cleaned
     }
     if (at) state.prevUserTs = at
@@ -137,6 +162,7 @@ const piCache = new IncrementalJsonlCache<PiParseState, SessionMetrics | null>({
     return buildSessionMetrics({
       source: 'pi',
       sessionId: state.sessionId,
+      sessionIdAliases: state.aliases,
       title: resolveSessionTitle(state.title, state.cwd, `pi ${state.sessionId.slice(0, 8)}`),
       cwd: state.cwd,
       model: state.model,
@@ -150,8 +176,18 @@ const piCache = new IncrementalJsonlCache<PiParseState, SessionMetrics | null>({
     cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
 })
 
+const piDiscovery = new DirectoryDiscoveryCache(16, 10_000)
+const piInternalIdIndex = new LruCache<string, string>(512)
+
 export function parsePiFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  return piCache.parse(filePath, mtimeMs)
+  const session = piCache.parse(filePath, mtimeMs)
+  if (session) {
+    piInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
+    for (const alias of session.sessionIdAliases || []) {
+      piInternalIdIndex.set(alias.toLowerCase(), filePath)
+    }
+  }
+  return session
 }
 
 export function getPiCacheStats(filePath: string) {
@@ -160,6 +196,8 @@ export function getPiCacheStats(filePath: string) {
 
 export function clearPiCache(): void {
   piCache.clear()
+  piDiscovery.clear()
+  piInternalIdIndex.clear()
 }
 
 export function scanPiSessions(
@@ -167,24 +205,31 @@ export function scanPiSessions(
   rootOverride?: string,
   limit = 8,
   maxAgeMs = 30 * 86_400_000,
-  priorityIds: string[] = []
+  priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
   const root = defaultPiSessionsRoot(homeDir, rootOverride)
-  const files = walkFiles(root, (p) => p.endsWith('.jsonl'))
-  const recent = listRecentFiles(files, limit, maxAgeMs)
+  const cacheKey = `pi:${normFsPath(root)}`
+  const { allFiles, recent, dirSig } = piDiscovery.scan(
+    cacheKey,
+    [root],
+    (p) => p.endsWith('.jsonl'),
+    limit,
+    maxAgeMs
+  )
   const seenFiles = new Set(recent.map((r) => r.file))
-  const normPrio = normalizePriorityIds(priorityIds)
-  if (normPrio.length) {
-    for (const file of files) {
-      if (seenFiles.has(file)) continue
-      if (matchesPriorityFileName(file, normPrio)) {
-        const st = statSafe(file)
-        if (st && st.isFile() && st.size > 0) {
-          recent.push({ file, mtimeMs: st.mtimeMs, size: st.size })
-          seenFiles.add(file)
-        }
-      }
-    }
+  const query = parseAdapterPriorityQuery(priorityIds)
+  if (query.allLower.length) {
+    const extra = selectPriorityFiles({
+      allFiles,
+      seenFiles,
+      query,
+      discoveryCache: piDiscovery,
+      missScope: cacheKey,
+      dirSig,
+      internalIdIndex: piInternalIdIndex,
+      peekHeaderIds: true
+    })
+    recent.push(...extra)
   }
   const out: SessionMetrics[] = []
   for (const item of recent) {

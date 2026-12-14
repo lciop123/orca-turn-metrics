@@ -1,20 +1,21 @@
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
+  DirectoryDiscoveryCache,
   IncrementalJsonlCache,
+  LruCache,
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
-  extractCleanSessionTitle,
-  listRecentFiles,
-  matchesPriorityFileName,
+  extractCleanTitleFromParts,
+  normFsPath,
   normalizeModelName,
-  normalizePriorityIds,
+  parseAdapterPriorityQuery,
   parseIsoMs,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
-  statSafe,
-  walkFiles,
+  selectPriorityFiles,
+  type AdapterPriorityInput,
   type RawStep
 } from './common.ts'
 
@@ -126,7 +127,10 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
       if (userText) {
         state.turnCount++
         if (!state.title && userText !== '用户消息') {
-          const cleaned = extractCleanSessionTitle(userText)
+          const cleaned = extractCleanTitleFromParts(
+            msg?.content,
+            (s) => s.startsWith('<local-command') || s.startsWith('<command-name')
+          )
           if (cleaned) state.title = cleaned
         }
       }
@@ -246,8 +250,15 @@ const claudeCache = new IncrementalJsonlCache<ClaudeParseState, SessionMetrics |
     cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
 })
 
+const claudeDiscovery = new DirectoryDiscoveryCache(16, 10_000)
+const claudeInternalIdIndex = new LruCache<string, string>(512)
+
 export function parseClaudeFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  return claudeCache.parse(filePath, mtimeMs)
+  const session = claudeCache.parse(filePath, mtimeMs)
+  if (session?.sessionId) {
+    claudeInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
+  }
+  return session
 }
 
 export function getClaudeCacheStats(filePath: string) {
@@ -256,29 +267,37 @@ export function getClaudeCacheStats(filePath: string) {
 
 export function clearClaudeCache(): void {
   claudeCache.clear()
+  claudeDiscovery.clear()
+  claudeInternalIdIndex.clear()
 }
 
 export function scanClaudeSessions(
   homeDir = defaultHomeDir(),
   limit = 8,
   maxAgeMs = 30 * 86_400_000,
-  priorityIds: string[] = []
+  priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
-  const files = walkFiles(path.join(homeDir, '.claude', 'projects'), (p) => p.endsWith('.jsonl'))
-  const recent = listRecentFiles(files, limit, maxAgeMs)
+  const root = path.join(homeDir, '.claude', 'projects')
+  const { allFiles, recent, dirSig } = claudeDiscovery.scan(
+    `claude:${normFsPath(root)}`,
+    [root],
+    (p) => p.endsWith('.jsonl'),
+    limit,
+    maxAgeMs
+  )
   const seenFiles = new Set(recent.map((r) => r.file))
-  const normPrio = normalizePriorityIds(priorityIds)
-  if (normPrio.length) {
-    for (const file of files) {
-      if (seenFiles.has(file)) continue
-      if (matchesPriorityFileName(file, normPrio)) {
-        const st = statSafe(file)
-        if (st && st.isFile() && st.size > 0) {
-          recent.push({ file, mtimeMs: st.mtimeMs, size: st.size })
-          seenFiles.add(file)
-        }
-      }
-    }
+  const query = parseAdapterPriorityQuery(priorityIds)
+  if (query.allLower.length) {
+    const extra = selectPriorityFiles({
+      allFiles,
+      seenFiles,
+      query,
+      discoveryCache: claudeDiscovery,
+      missScope: `claude:${normFsPath(root)}`,
+      dirSig,
+      internalIdIndex: claudeInternalIdIndex
+    })
+    recent.push(...extra)
   }
   const out: SessionMetrics[] = []
   for (const item of recent) {

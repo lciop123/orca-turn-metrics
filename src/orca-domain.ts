@@ -35,6 +35,10 @@ export interface WorkspaceDomainMatch {
   activeTabOrcaSessionId: string | null
   /** Normalized native session IDs belonging strictly to the active chat tab (empty array when the active tab is a brand-new empty chat). */
   activeTabNativeIds: string[]
+  /** Provider name recorded on the active chat tab's domain record (e.g. 'codex', 'claude'), if known. */
+  activeTabProvider?: string | null
+  /** Native session IDs paired with their recorded domain provider for source-scoped discovery. */
+  nativeIdEntries?: Array<{ id: string; provider?: string }>
 }
 
 export function normalizeNativeIdVariants(raw?: string | null): string[] {
@@ -604,7 +608,9 @@ export function resolveWorkspaceDomainMatch(
       orcaSessionIds,
       otherWorkspaceNativeIds,
       activeTabOrcaSessionId: null,
-      activeTabNativeIds: []
+      activeTabNativeIds: [],
+      activeTabProvider: null,
+      nativeIdEntries: []
     }
   }
 
@@ -638,11 +644,13 @@ export function resolveWorkspaceDomainMatch(
       : null
 
   const activeTabNativeIds: string[] = []
+  let activeTabProvider: string | null = null
   if (activeTabOrcaSessionId) {
     const activeRec = matchedRecords.find(
       (r) => r.orcaSessionId.toLowerCase() === activeTabOrcaSessionId
     )
     if (activeRec) {
+      activeTabProvider = activeRec.provider || null
       const seenActive = new Set<string>()
       for (const nid of activeRec.nativeIds) {
         for (const variant of normalizeNativeIdVariants(nid)) {
@@ -656,6 +664,7 @@ export function resolveWorkspaceDomainMatch(
   }
 
   const ownNativeSet = new Set<string>()
+  const nativeIdEntries: Array<{ id: string; provider?: string }> = []
   for (const r of matchedRecords) {
     orcaSessionIds.push(r.orcaSessionId)
     for (const nid of r.nativeIds) {
@@ -663,6 +672,7 @@ export function resolveWorkspaceDomainMatch(
         if (!ownNativeSet.has(variant)) {
           ownNativeSet.add(variant)
           nativeIds.push(variant)
+          nativeIdEntries.push({ id: variant, provider: r.provider || undefined })
         }
       }
     }
@@ -680,6 +690,8 @@ export function resolveWorkspaceDomainMatch(
     orcaSessionIds,
     otherWorkspaceNativeIds,
     activeTabOrcaSessionId,
-    activeTabNativeIds
+    activeTabNativeIds,
+    activeTabProvider,
+    nativeIdEntries
   }
 }
