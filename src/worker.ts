@@ -36,11 +36,12 @@ import {
 import { createPopoverController } from './popover.ts'
 import {
   extractFocusedSessionHint,
-  matchesSessionIdSet,
+  matchesScopedSessionIdSet,
   normalizeAgentHint,
   orderSessionsForDisplay,
   pickActiveSession,
-  type FocusedSessionHint
+  type FocusedSessionHint,
+  type ScopedPrefixBucket
 } from './selection.ts'
 import {
   ALL_COLLAPSIBLE_SECTIONS,
@@ -405,14 +406,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       source: AgentSource,
       id: string
     ) => {
-      const low = id.toLowerCase()
       let set = seenMap.get(source)
       if (!set) {
         set = new Set<string>()
         seenMap.set(source, set)
       }
-      if (set.has(low)) return
-      set.add(low)
+      if (set.has(id)) return
+      set.add(id)
       if (!bucketMap[source]) bucketMap[source] = []
       bucketMap[source]!.push(id)
     }
@@ -444,9 +444,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
         return
       }
-      const low = id.toLowerCase()
-      if (!seenAny.has(low)) {
-        seenAny.add(low)
+      if (!seenAny.has(id)) {
+        seenAny.add(id)
         any.push(id)
       }
     }
@@ -516,12 +515,29 @@ export default function activate(orca: OrcaWorkerApi): void {
     return { any, bySource, exactOnlyBySource }
   }
 
+  const addToScopedBucket = (
+    bucket: ScopedPrefixBucket,
+    variant: string,
+    source: AgentSource | null
+  ) => {
+    if (source) {
+      let set = bucket.bySource[source]
+      if (!set) {
+        set = new Set<string>()
+        bucket.bySource[source] = set
+      }
+      set.add(variant)
+    } else {
+      bucket.any.add(variant)
+    }
+  }
+
   const resolveHostContext = async (): Promise<{
     focusedWorkspace: MetricsStatePayload['focusedWorkspace']
     focusedHint: FocusedSessionHint | null
-    workingPrefixes: Set<string>
-    runtimeSessionPrefixes: Set<string>
-    workspaceSessionPrefixes: Set<string>
+    workingPrefixes: ScopedPrefixBucket
+    runtimeSessionPrefixes: ScopedPrefixBucket
+    workspaceSessionPrefixes: ScopedPrefixBucket
     terminalSessionMap: Map<string, string>
     terminalProviderMap: Map<string, AgentSource>
     workingEntries: Array<{ id: string; source: AgentSource | null }>
@@ -529,9 +545,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   }> => {
     let focusedWorkspace: MetricsStatePayload['focusedWorkspace'] = null
     let focusedHint: FocusedSessionHint | null = null
-    const workingPrefixes = new Set<string>()
-    const runtimeSessionPrefixes = new Set<string>()
-    const workspaceSessionPrefixes = new Set<string>()
+    const workingPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
+    const runtimeSessionPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
+    const workspaceSessionPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
     const terminalSessionMap = new Map<string, string>()
     const terminalProviderMap = new Map<string, AgentSource>()
     const workingEntries: Array<{ id: string; source: AgentSource | null }> = []
@@ -541,7 +557,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       const trimmed = id.trim()
       if (!trimmed) return
       const source = normalizeAgentHint(rawAgent)
-      const dedupeKey = `${source || ''}:${trimmed.toLowerCase()}`
+      const dedupeKey = `${source || ''}:${trimmed}`
       if (seenWorkingEntry.has(dedupeKey)) return
       seenWorkingEntry.add(dedupeKey)
       workingEntries.push({ id: trimmed, source })
@@ -603,10 +619,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
           if (a.sessionId) {
             for (const v of normalizeNativeIdVariants(a.sessionId)) {
-              workspaceSessionPrefixes.add(v)
+              addToScopedBucket(workspaceSessionPrefixes, v, agentSource)
               // Only 'working' means actively generating a turn; 'waiting' and 'blocked' are idle/paused tabs.
               if (a.state === 'working') {
-                workingPrefixes.add(v)
+                addToScopedBucket(workingPrefixes, v, agentSource)
               }
             }
             if (a.state === 'working') {
@@ -634,11 +650,12 @@ export default function activate(orca: OrcaWorkerApi): void {
               : typeof (s as any).provider === 'string'
                 ? (s as any).provider
                 : undefined
+          const sessSource = normalizeAgentHint(sessAgentRaw)
           for (const v of normalizeNativeIdVariants(s.sessionId)) {
             if (focusedWorkspace?.id && s.workspaceId && sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)) {
-              workspaceSessionPrefixes.add(v)
+              addToScopedBucket(workspaceSessionPrefixes, v, sessSource)
             }
-            if (s.running && inFocused) runtimeSessionPrefixes.add(v)
+            if (s.running && inFocused) addToScopedBucket(runtimeSessionPrefixes, v, sessSource)
           }
           if (s.running && inFocused && s.sessionId) {
             addWorkingEntry(s.sessionId, sessAgentRaw)
@@ -880,9 +897,9 @@ export default function activate(orca: OrcaWorkerApi): void {
           )
           const ageMs = lastAct > 0 ? Math.max(0, scanNowMs - lastAct) : Number.POSITIVE_INFINITY
           const hostWorking =
-            ageMs < HOST_WORKING_MAX_STALE_MS && matchesSessionIdSet(s, workingPrefixes)
+            ageMs < HOST_WORKING_MAX_STALE_MS && matchesScopedSessionIdSet(s, workingPrefixes)
           const hostRuntimeActive =
-            ageMs < HOST_RUNTIME_MAX_STALE_MS && matchesSessionIdSet(s, runtimeSessionPrefixes)
+            ageMs < HOST_RUNTIME_MAX_STALE_MS && matchesScopedSessionIdSet(s, runtimeSessionPrefixes)
           return {
             ...s,
             running: s.running || hostWorking || hostRuntimeActive
@@ -895,8 +912,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
         const focusScopeOpts = {
           focusedPath: focusedWorkspace?.path,
-          workspaceSessionPrefixes,
+          workspaceSessionPrefixes: workspaceSessionPrefixes.any,
+          workspaceSessionPrefixesBySource: workspaceSessionPrefixes.bySource,
           exactWorkspaceNativeIds: domainMatch.nativeIds,
+          exactWorkspaceEntries: domainMatch.nativeIdEntries,
           otherWorkspaceNativeIds: domainMatch.otherWorkspaceNativeIds,
           strictWorkspaceIsolation
         }
@@ -909,7 +928,9 @@ export default function activate(orca: OrcaWorkerApi): void {
           activeTabProvider: domainMatch.activeTabProvider,
           focusedHint,
           terminalSessionMap,
-          lastEventSessionId
+          terminalProviderMap,
+          lastEventSessionId,
+          lastEventSource: lastEventEntry?.source ?? null
         })
         const orderedSessions = orderSessionsForDisplay(sessions, focusScopeOpts)
         let displaySessions = orderedSessions.slice(0, 24)
@@ -1349,6 +1370,13 @@ export default function activate(orca: OrcaWorkerApi): void {
             if (!collapsedSectionsLoaded) {
               await syncCollapsedSections()
               if (stopped) throw new Error('Plugin deactivated')
+              if (!collapsedSectionsLoaded) {
+                const readErr = new Error(
+                  'Storage unavailable: could not load existing collapsed sections before update'
+                )
+                orca.log('[storage] aborted collapsedSections write: initial storage read still failing')
+                throw readErr
+              }
             }
             let next: CollapsibleSectionId[]
             if (singleSection !== null) {

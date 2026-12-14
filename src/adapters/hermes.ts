@@ -5,13 +5,13 @@ import type { SessionMetrics } from '../protocol.ts'
 import {
   DirectoryDiscoveryCache,
   IncrementalJsonlCache,
+  InternalFileIdIndex,
   LruCache,
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
   extractCleanSessionTitle,
   extractCleanTitleFromParts,
-  listRecentFiles,
   matchesPriorityQueryId,
   normFsPath,
   normalizeModelName,
@@ -159,14 +159,26 @@ function dbSig(dbPath: string): string {
   return `${mainSt.size}:${Math.round(mainSt.mtimeMs)}:${walSt?.size || 0}:${Math.round(walSt?.mtimeMs || 0)}`
 }
 
-export function discoverHermesSources(
+function isHermesSessionFile(p: string): boolean {
+  const base = path.basename(p).toLowerCase()
+  if (base === '.sessions.json' || base === 'sessions.json' || base === 'config.json') return false
+  return /\.(jsonl|json)$/i.test(p)
+}
+
+/**
+ * Discovers Hermes DB files, session directories, and explicit single-file overrides
+ * in O(roots + profiles) without walking/statting all 1,000+ session files on every poll.
+ */
+function discoverHermesSourceLayout(
   homeDir = defaultHomeDir(),
   override?: string
-): { dbPaths: string[]; sessionFiles: string[] } {
+): { dbPaths: string[]; sessionDirs: string[]; singleSessionFiles: string[] } {
   const dbPaths: string[] = []
-  const sessionFiles: string[] = []
+  const sessionDirs: string[] = []
+  const singleSessionFiles: string[] = []
   const seenDb = new Set<string>()
-  const seenFiles = new Set<string>()
+  const seenDirs = new Set<string>()
+  const seenSingle = new Set<string>()
 
   const addDb = (p: string) => {
     const norm = normFsPath(p)
@@ -178,28 +190,30 @@ export function discoverHermesSources(
     }
   }
 
-  const addSessionFile = (p: string) => {
-    const base = path.basename(p).toLowerCase()
-    if (base === '.sessions.json' || base === 'sessions.json' || base === 'config.json') return
+  const addSessionDir = (d: string) => {
+    const norm = normFsPath(d)
+    if (!norm || seenDirs.has(norm)) return
+    if (statSafe(d)?.isDirectory()) {
+      seenDirs.add(norm)
+      sessionDirs.push(d)
+    }
+  }
+
+  const addSingleFile = (p: string) => {
+    if (!isHermesSessionFile(p)) return
     const norm = normFsPath(p)
-    if (!norm || seenFiles.has(norm)) return
+    if (!norm || seenSingle.has(norm)) return
     const st = statSafe(p)
     if (st?.isFile() && st.size > 0) {
-      seenFiles.add(norm)
-      sessionFiles.push(p)
+      seenSingle.add(norm)
+      singleSessionFiles.push(p)
     }
   }
 
   const scanRoot = (rootDir: string) => {
     if (!statSafe(rootDir)?.isDirectory()) return
     addDb(path.join(rootDir, 'state.db'))
-
-    const sessDir = path.join(rootDir, 'sessions')
-    if (statSafe(sessDir)?.isDirectory()) {
-      for (const f of walkFiles(sessDir, (p) => /\.(jsonl|json)$/i.test(p))) {
-        addSessionFile(f)
-      }
-    }
+    addSessionDir(path.join(rootDir, 'sessions'))
 
     const profilesDir = path.join(rootDir, 'profiles')
     if (statSafe(profilesDir)?.isDirectory()) {
@@ -213,12 +227,7 @@ export function discoverHermesSources(
         if (!ent.isDirectory()) continue
         const pRoot = path.join(profilesDir, ent.name)
         addDb(path.join(pRoot, 'state.db'))
-        const pSessDir = path.join(pRoot, 'sessions')
-        if (statSafe(pSessDir)?.isDirectory()) {
-          for (const f of walkFiles(pSessDir, (p) => /\.(jsonl|json)$/i.test(p))) {
-            addSessionFile(f)
-          }
-        }
+        addSessionDir(path.join(pRoot, 'sessions'))
       }
     }
   }
@@ -228,18 +237,16 @@ export function discoverHermesSources(
     const st = statSafe(target)
     if (st?.isFile()) {
       if (/\.(db|sqlite|sqlite3)$/i.test(target)) addDb(target)
-      else if (/\.(jsonl|json)$/i.test(target)) addSessionFile(target)
+      else if (/\.(jsonl|json)$/i.test(target)) addSingleFile(target)
       else addDb(target)
     } else if (st?.isDirectory()) {
       scanRoot(target)
-      // Only treat the override directory itself as a flat sessions directory when no standard Hermes layout was found
-      if (dbPaths.length === 0 && sessionFiles.length === 0) {
-        for (const f of walkFiles(target, (p) => /\.(jsonl|json)$/i.test(p))) {
-          addSessionFile(f)
-        }
+      // Treat the override directory itself as a flat sessions directory only when no standard layout exists.
+      if (dbPaths.length === 0 && sessionDirs.length === 0) {
+        addSessionDir(target)
       }
     }
-    return { dbPaths, sessionFiles }
+    return { dbPaths, sessionDirs, singleSessionFiles }
   }
 
   const roots: string[] = []
@@ -264,6 +271,27 @@ export function discoverHermesSources(
     scanRoot(r)
   }
 
+  return { dbPaths, sessionDirs, singleSessionFiles }
+}
+
+export function discoverHermesSources(
+  homeDir = defaultHomeDir(),
+  override?: string
+): { dbPaths: string[]; sessionFiles: string[] } {
+  const { dbPaths, sessionDirs, singleSessionFiles } = discoverHermesSourceLayout(homeDir, override)
+  const sessionFiles: string[] = [...singleSessionFiles]
+  const seenFiles = new Set<string>(singleSessionFiles.map(normFsPath))
+  for (const dir of sessionDirs) {
+    for (const f of walkFiles(dir, isHermesSessionFile)) {
+      const norm = normFsPath(f)
+      if (!norm || seenFiles.has(norm)) continue
+      const st = statSafe(f)
+      if (st?.isFile() && st.size > 0) {
+        seenFiles.add(norm)
+        sessionFiles.push(f)
+      }
+    }
+  }
   return { dbPaths, sessionFiles }
 }
 
@@ -968,7 +996,7 @@ const hermesJsonlCache = new IncrementalJsonlCache<HermesFileState, SessionMetri
 
 const hermesJsonCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
 const hermesDiscovery = new DirectoryDiscoveryCache(16, 10_000)
-const hermesInternalIdIndex = new LruCache<string, string>(512)
+const hermesInternalIdIndex = new InternalFileIdIndex(2048)
 
 export function getHermesJsonlCacheStats(filePath: string) {
   return hermesJsonlCache.getEntryStats(filePath)
@@ -1092,7 +1120,7 @@ export function scanHermesSessions(
   priorityIds: AdapterPriorityInput = []
 ): SessionMetrics[] {
   const query = parseAdapterPriorityQuery(priorityIds)
-  const { dbPaths, sessionFiles } = discoverHermesSources(homeDir, pathOverride)
+  const { dbPaths, sessionDirs, singleSessionFiles } = discoverHermesSourceLayout(homeDir, pathOverride)
   const byId = new Map<string, { session: SessionMetrics; fromDb: boolean }>()
 
   const upsert = (s: SessionMetrics, fromDb: boolean) => {
@@ -1138,45 +1166,48 @@ export function scanHermesSessions(
     }
   }
 
-  const isSingleFileOverride = Boolean(pathOverride?.trim() && statSafe(pathOverride.trim())?.isFile())
-  const recentFiles =
-    sessionFiles.length > 0
-      ? isSingleFileOverride
-        ? listRecentFiles(sessionFiles, limit, maxAgeMs)
-        : (() => {
-            const dirs = [...new Set(sessionFiles.map((f) => path.dirname(f)))]
-            const cacheKey = `hermes-files:${normFsPath(pathOverride || homeDir)}:${dirs.map(normFsPath).sort().join('|')}`
-            const scanned = hermesDiscovery.scan(
-              cacheKey,
-              dirs,
-              (p) => {
-                const base = path.basename(p).toLowerCase()
-                if (base === '.sessions.json' || base === 'sessions.json' || base === 'config.json') return false
-                return /\.(jsonl|json)$/i.test(p)
-              },
-              limit,
-              maxAgeMs
-            )
-            const seenFiles = new Set(scanned.recent.map((r) => r.file))
-            if (query.allLower.length) {
-              const extra = selectPriorityFiles({
-                allFiles: scanned.allFiles,
-                seenFiles,
-                query,
-                discoveryCache: hermesDiscovery,
-                missScope: cacheKey,
-                dirSig: scanned.dirSig,
-                internalIdIndex: hermesInternalIdIndex,
-                peekHeaderIds: true
-              })
-              scanned.recent.push(...extra)
-            }
-            return scanned.recent
-          })()
-      : []
-  for (const item of recentFiles) {
-    const s = parseHermesFile(item.file, item.mtimeMs)
-    if (s) upsert(s, false)
+  const cutoff = Date.now() - maxAgeMs
+
+  // Single-file override: honor priority/pinned IDs even when older than maxAgeMs
+  for (const file of singleSessionFiles) {
+    const st = statSafe(file)
+    if (!st || !st.isFile() || st.size <= 0) continue
+    const withinAge = st.mtimeMs >= cutoff
+    if (!withinAge && !query.allLower.length) continue
+    const s = parseHermesFile(file, st.mtimeMs)
+    if (!s) continue
+    if (withinAge || matchesPriorityQueryId(s.sessionId, query)) {
+      upsert(s, false)
+    }
+  }
+
+  if (sessionDirs.length > 0) {
+    const cacheKey = `hermes-files:${normFsPath(pathOverride || homeDir)}:${sessionDirs.map(normFsPath).sort().join('|')}`
+    const scanned = hermesDiscovery.scan(
+      cacheKey,
+      sessionDirs,
+      isHermesSessionFile,
+      limit,
+      maxAgeMs
+    )
+    const seenFiles = new Set(scanned.recent.map((r) => r.file))
+    if (query.allLower.length) {
+      const extra = selectPriorityFiles({
+        allFiles: scanned.allFiles,
+        seenFiles,
+        query,
+        discoveryCache: hermesDiscovery,
+        missScope: cacheKey,
+        dirSig: scanned.dirSig,
+        internalIdIndex: hermesInternalIdIndex,
+        peekHeaderIds: true
+      })
+      scanned.recent.push(...extra)
+    }
+    for (const item of scanned.recent) {
+      const s = parseHermesFile(item.file, item.mtimeMs)
+      if (s) upsert(s, false)
+    }
   }
 
   const out = [...byId.values()].map((e) => e.session)

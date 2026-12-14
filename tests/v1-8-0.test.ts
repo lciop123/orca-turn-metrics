@@ -25,9 +25,10 @@ import {
 import { clearGeminiCache, parseGeminiFile, scanGeminiSessions } from '../src/adapters/gemini.ts'
 import { clearHermesFileCaches, parseHermesFile, scanHermesSessions } from '../src/adapters/hermes.ts'
 import { collectAllSessions } from '../src/adapters/index.ts'
-import { scanOpenCodeSessions } from '../src/adapters/opencode.ts'
+import { clearOpenCodeCache, scanOpenCodeSessions } from '../src/adapters/opencode.ts'
 import { clearPiCache, parsePiFile, scanPiSessions } from '../src/adapters/pi.ts'
 import { annotateCacheExpiryTurns, computeCacheHealth } from '../src/cache-health.ts'
+import { loadOrcaDomainIndex, resolveWorkspaceDomainMatch } from '../src/orca-domain.ts'
 import {
   ALL_COLLAPSIBLE_SECTIONS,
   DEFAULT_STATUS_BAR_SECTIONS,
@@ -2530,5 +2531,592 @@ test('Medium #11, #12 & Low #16, #17: concurrent per-section collapse merge, sto
     assert.equal(getEl('contextWindowRow').style.display, 'none')
   } finally {
     ui.disposePanel()
+  }
+})
+
+// =========================================================================
+// Re-Audit Regression Tests (3 High + 6 Medium Edge Cases)
+// =========================================================================
+
+test('Re-audit High #1: Codex working/focused terminal with same ID as Gemini never selects or marks Gemini running', async () => {
+  await withTempDir(async (dir) => {
+    clearGeminiCache()
+    const now = Date.now()
+    const sharedId = 'shared-cross-agent-123456'
+    const chatsDir = path.join(dir, '.gemini', 'tmp', 'p', 'chats')
+    fs.mkdirSync(chatsDir, { recursive: true })
+    const gemFile = path.join(chatsDir, `session-2026-01-01T00-00-${sharedId}.json`)
+    const recentTs = now - 30_000 // within HOST_WORKING_MAX_STALE_MS (120s), not within 8s local running
+    fs.writeFileSync(
+      gemFile,
+      JSON.stringify({
+        sessionId: sharedId,
+        messages: [
+          { type: 'user', content: 'Gemini session', timestamp: new Date(recentTs - 1000).toISOString() },
+          { type: 'gemini', model: 'gemini-2.5-pro', timestamp: new Date(recentTs).toISOString(), tokens: { input: 500, output: 80 } }
+        ]
+      }),
+      'utf8'
+    )
+    fs.utimesSync(gemFile, recentTs / 1000, recentTs / 1000)
+
+    const prevHome = process.env.HOME
+    const prevUserProfile = process.env.USERPROFILE
+    process.env.HOME = dir
+    process.env.USERPROFILE = dir
+    const rpcHandlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+    try {
+      activate({
+        log: () => undefined,
+        settings: {
+          get: async () => ({
+            enableAntigravity: false,
+            enableClaude: false,
+            enableCodex: true,
+            enableOpenCode: false,
+            enableGemini: true,
+            enablePi: false,
+            enableHermes: false
+          }),
+          set: async () => undefined,
+          onDidChange: () => ({ dispose() {} })
+        },
+        storage: {
+          get: async () => [],
+          set: async () => undefined,
+          onDidChange: () => ({ dispose() {} })
+        },
+        panels: {
+          post: () => undefined,
+          handle: (name: string, fn: any) => {
+            rpcHandlers.set(name, fn)
+            return { dispose() {} }
+          }
+        },
+        commands: { register: () => ({ dispose() {} }) },
+        events: { on: () => ({ dispose() {} }) },
+        host: {
+          has: (m: string) =>
+            m === 'workspace.readContext' || m === 'workspace.list' || m === 'agents.list',
+          call: async (m: string) => {
+            if (m === 'workspace.readContext') {
+              return {
+                workspaceId: 'ws-codex',
+                displayName: 'CodexWS',
+                activeTerminalId: 'term-codex-1'
+              }
+            }
+            if (m === 'workspace.list') {
+              return { workspaces: [{ id: 'ws-codex', name: 'CodexWS', path: '/codex-ws' }] }
+            }
+            if (m === 'agents.list') {
+              return {
+                agents: [
+                  {
+                    workspaceId: 'ws-codex',
+                    terminalId: 'term-codex-1',
+                    sessionId: sharedId,
+                    agent: 'codex',
+                    state: 'working'
+                  }
+                ]
+              }
+            }
+            return null
+          }
+        }
+      } as any)
+
+      const state = (await rpcHandlers.get('getState')!()) as MetricsStatePayload
+      assert.equal(state.active, null, 'Focused Codex terminal must NOT select Gemini session sharing same ID')
+      assert.equal(state.followMode, 'empty-chat')
+      const gemInList = state.sessions.find((s) => s.source === 'gemini' && s.sessionId === sharedId)
+      assert.ok(gemInList)
+      assert.equal(gemInList.running, false, 'Codex working state must NOT mark Gemini session running=true')
+    } finally {
+      deactivate()
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = prevUserProfile
+    }
+  })
+})
+
+test('Re-audit High #2: mixed-case OpenCode IDs survive domain lookup, SQLite IN query, and cache key dedup', async () => {
+  const { DatabaseSync } = req('node:sqlite')
+  await withTempDir(async (dir) => {
+    clearOpenCodeCache()
+    const baseMs = Date.now() - 400_000
+    const mixedId = 'ses_AbCdEf987654'
+
+    // 1) OpenCode DB with 26 newer sessions + 1 older mixed-case session at rank #27
+    const ocDbPath = path.join(dir, 'opencode.db')
+    const ocDb = new DatabaseSync(ocDbPath)
+    ocDb.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, model TEXT, time_created INTEGER, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    `)
+    const insSess = ocDb.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    const insMsg = ocDb.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)')
+    const addOc = (id: string, ts: number) => {
+      insSess.run(id, '/repo', `Title ${id}`, 'gpt-5', ts, ts, null, ts + 200)
+      insMsg.run(
+        `m_${id}`,
+        id,
+        'assistant',
+        ts,
+        ts + 200,
+        JSON.stringify({
+          role: 'assistant',
+          modelID: 'gpt-5',
+          time: { created: ts, completed: ts + 200 },
+          tokens: { input: 600, output: 100, reasoning: 0, cache: { read: 400, write: 0 } }
+        })
+      )
+    }
+    addOc(mixedId, baseMs)
+    for (let i = 1; i <= 26; i++) {
+      addOc(`ses_newer_${String(i).padStart(3, '0')}`, baseMs + 100_000 + i * 1000)
+    }
+    ocDb.close()
+
+    // Earlier lowercased miss MUST NOT poison cache for mixed-case query!
+    const lowerMiss = scanOpenCodeSessions(dir, ocDbPath, 24, 30 * 86_400_000, [mixedId.toLowerCase()])
+    assert.equal(lowerMiss.some((s) => s.sessionId === mixedId), false)
+    const mixedHit = scanOpenCodeSessions(dir, ocDbPath, 24, 30 * 86_400_000, [mixedId])
+    assert.ok(mixedHit.some((s) => s.sessionId === mixedId), 'Mixed-case query must hit despite earlier lowercased miss')
+
+    // 2) Orca domain DB with active OpenCode tab holding mixed-case adopted_native_id
+    const orcaRoot =
+      process.platform === 'win32'
+        ? path.join(dir, 'AppData', 'Roaming', 'orca')
+        : process.platform === 'darwin'
+          ? path.join(dir, 'Library', 'Application Support', 'orca')
+          : path.join(dir, '.config', 'orca')
+    const profileDir = path.join(orcaRoot, 'profiles', 'local-default')
+    fs.mkdirSync(profileDir, { recursive: true })
+    const wsId = 'wt2:local:11111111-2222-3333-4444-555555555555'
+    const orcaSessId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+
+    const domDb = new DatabaseSync(path.join(orcaRoot, 'agent-session-domain.db'))
+    domDb.exec(`
+      CREATE TABLE agent_session_records (session_id TEXT PRIMARY KEY, adopted_native_id TEXT, record_json TEXT NOT NULL);
+      CREATE TABLE journal_chat_state (session_id TEXT PRIMARY KEY, workspace_id TEXT, last_activity_at INTEGER);
+      CREATE TABLE agent_session_tabs (tab_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, position INTEGER NOT NULL);
+    `)
+    domDb
+      .prepare('INSERT INTO agent_session_records VALUES (?, ?, ?)')
+      .run(orcaSessId, mixedId, JSON.stringify({ provider: 'opencode', updatedAt: baseMs, location: { workspaceId: wsId } }))
+    domDb.prepare('INSERT INTO journal_chat_state VALUES (?, ?, ?)').run(orcaSessId, wsId, baseMs)
+    domDb
+      .prepare('INSERT INTO agent_session_tabs VALUES (?, ?, ?)')
+      .run(`structured-agent-session-${orcaSessId}`, orcaSessId, 1)
+    domDb.close()
+
+    const psDb = new DatabaseSync(path.join(profileDir, 'profile-state.db'))
+    psDb.exec('CREATE TABLE profile_state_documents (domain TEXT PRIMARY KEY, payload TEXT NOT NULL)')
+    psDb.prepare('INSERT INTO profile_state_documents VALUES (?, ?)').run(
+      'workspaceSession',
+      JSON.stringify({
+        tabGroups: { [wsId]: [{ id: `g:${wsId}`, activeTabId: `structured-agent-session-${orcaSessId}` }] },
+        activeGroupIdByWorktree: { [wsId]: `g:${wsId}` }
+      })
+    )
+    psDb.close()
+
+    const domIndex = loadOrcaDomainIndex(dir)
+    const domMatch = resolveWorkspaceDomainMatch(wsId, domIndex)
+    assert.ok(domMatch.activeTabNativeIds.includes(mixedId), 'activeTabNativeIds must retain original case')
+    assert.ok(
+      domMatch.nativeIdEntries?.some((e) => e.id === mixedId && e.provider === 'opencode'),
+      'nativeIdEntries must retain original case'
+    )
+    const ocFromDomain = scanOpenCodeSessions(dir, ocDbPath, 24, 30 * 86_400_000, domMatch.activeTabNativeIds)
+    const picked = pickActiveSession(ocFromDomain, {
+      pinnedKey: null,
+      hasFocusedWorkspace: true,
+      workspaceSessionPrefixes: new Set(),
+      activeTabOrcaSessionId: domMatch.activeTabOrcaSessionId,
+      activeTabNativeIds: domMatch.activeTabNativeIds,
+      activeTabProvider: domMatch.activeTabProvider
+    })
+    assert.equal(picked.session?.sessionId, mixedId)
+    assert.equal(picked.followMode, 'focused-session')
+  })
+})
+
+test('Re-audit High #3: switching Hermes root/override never leaks cached files from previous root', async () => {
+  await withTempDir((dir) => {
+    clearHermesFileCaches()
+    const rootA = path.join(dir, 'rootA')
+    const rootB = path.join(dir, 'rootB')
+    fs.mkdirSync(rootA, { recursive: true })
+    fs.mkdirSync(rootB, { recursive: true })
+    const nowSec = Math.floor(Date.now() / 1000)
+
+    fs.writeFileSync(
+      path.join(rootA, 'export.json'),
+      JSON.stringify({
+        session_id: 'hermes-root-a-only',
+        model: 'gpt-5',
+        messages: [
+          { role: 'user', content: 'From root A', timestamp: nowSec - 10 },
+          { role: 'assistant', content: 'Ok', timestamp: nowSec - 5, usage: { input_tokens: 500, output_tokens: 50 } }
+        ]
+      }),
+      'utf8'
+    )
+    fs.writeFileSync(
+      path.join(rootB, 'other.json'),
+      JSON.stringify({
+        session_id: 'hermes-root-b-session',
+        model: 'gpt-5',
+        messages: [
+          { role: 'user', content: 'From root B', timestamp: nowSec - 8 },
+          { role: 'assistant', content: 'Ok', timestamp: nowSec - 4, usage: { input_tokens: 300, output_tokens: 40 } }
+        ]
+      }),
+      'utf8'
+    )
+
+    // Populate index from root A
+    const resA = scanHermesSessions(dir, rootA, 24, 30 * 86_400_000, ['hermes-root-a-only'])
+    assert.ok(resA.some((s) => s.sessionId === 'hermes-root-a-only'))
+
+    // Switch override to root B and query root A's ID -> MUST NOT leak root A's file!
+    const resB = scanHermesSessions(dir, rootB, 24, 30 * 86_400_000, ['hermes-root-a-only'])
+    assert.equal(
+      resB.some((s) => s.sessionId === 'hermes-root-a-only'),
+      false,
+      'Switching Hermes root must never return cached file from previous root'
+    )
+  })
+})
+
+test('Re-audit Medium #4: monotonic header scan reaches file #1200 across refreshes and exact vs flexible misses stay separated', async () => {
+  await withTempDir((dir) => {
+    clearGeminiCache()
+    const chatsDir = path.join(dir, '.gemini', 'tmp', 'huge', 'chats')
+    fs.mkdirSync(chatsDir, { recursive: true })
+    const now = Date.now()
+    const oldMs = now - 600_000
+
+    // Create 1,199 numbered files + zz-export.json at the end (rank #1200)
+    const contentTpl = (id: string) =>
+      JSON.stringify({
+        sessionId: id,
+        messages: [
+          { type: 'user', content: `Msg ${id}`, timestamp: new Date(oldMs).toISOString() },
+          { type: 'gemini', model: 'gemini-2.5-pro', timestamp: new Date(oldMs + 1000).toISOString(), tokens: { input: 100, output: 20 } }
+        ]
+      })
+
+    for (let i = 1; i <= 1199; i++) {
+      const f = path.join(chatsDir, `a${String(i).padStart(4, '0')}.json`)
+      fs.writeFileSync(f, contentTpl(`gem-bulk-${i}`), 'utf8')
+      const ts = (i <= 24 ? now - i * 1000 : oldMs) / 1000
+      fs.utimesSync(f, ts, ts)
+    }
+    const targetId = 'gem-target-1200-last'
+    const zzFile = path.join(chatsDir, 'zz-export.json')
+    fs.writeFileSync(zzFile, contentTpl(targetId), 'utf8')
+    fs.utimesSync(zzFile, oldMs / 1000, oldMs / 1000)
+
+    // Monotonic scan over 1,200 files must reach zz-export.json within 60 refreshes (< 100)
+    let foundOnTick = -1
+    for (let tick = 1; tick <= 60; tick++) {
+      const res = scanGeminiSessions(dir, 24, 30 * 86_400_000, [targetId])
+      if (res.some((s) => s.sessionId === targetId)) {
+        foundOnTick = tick
+        break
+      }
+    }
+    assert.ok(foundOnTick > 0 && foundOnTick <= 60, `Expected zz-export.json to be reached monotonically (got tick=${foundOnTick})`)
+
+    // Exact-only miss for prefix 'pref1234' MUST NOT poison a subsequent flexible prefix query!
+    clearGeminiCache()
+    const prefDir = path.join(dir, '.gemini', 'tmp', 'pref', 'chats')
+    fs.mkdirSync(prefDir, { recursive: true })
+    const fullFile = path.join(prefDir, 'session-2026-01-01T00-00-pref1234-full-uuid.json')
+    fs.writeFileSync(fullFile, contentTpl('pref1234-full-uuid'), 'utf8')
+    fs.utimesSync(fullFile, oldMs / 1000, oldMs / 1000)
+    // Add 25 newer files so fullFile is outside top-24
+    for (let i = 1; i <= 25; i++) {
+      const f = path.join(prefDir, `session-2026-01-02T00-00-new${String(i).padStart(2, '0')}.json`)
+      fs.writeFileSync(f, contentTpl(`new${i}`), 'utf8')
+      const ts = (now - i * 1000) / 1000
+      fs.utimesSync(f, ts, ts)
+    }
+    // Use isolated home for prefDir test
+    const prefHome = path.join(dir, 'prefHome')
+    const pChats = path.join(prefHome, '.gemini', 'tmp', 'p', 'chats')
+    fs.mkdirSync(pChats, { recursive: true })
+    fs.copyFileSync(fullFile, path.join(pChats, path.basename(fullFile)))
+    fs.utimesSync(path.join(pChats, path.basename(fullFile)), oldMs / 1000, oldMs / 1000)
+    for (let i = 1; i <= 25; i++) {
+      const f = path.join(pChats, `session-2026-01-02T00-00-new${String(i).padStart(2, '0')}.json`)
+      fs.writeFileSync(f, contentTpl(`new${i}`), 'utf8')
+      const ts = (now - i * 1000) / 1000
+      fs.utimesSync(f, ts, ts)
+    }
+    // Exact-only query misses 'pref1234' (only 'pref1234-full-uuid' exists)
+    const exactMiss = scanGeminiSessions(prefHome, 24, 30 * 86_400_000, { exactIds: ['pref1234'] })
+    assert.equal(exactMiss.some((s) => s.sessionId === 'pref1234-full-uuid'), false)
+    // Subsequent flexible prefix query for 'pref1234' MUST SUCCEED!
+    const flexHit = scanGeminiSessions(prefHome, 24, 30 * 86_400_000, ['pref1234'])
+    assert.ok(flexHit.some((s) => s.sessionId === 'pref1234-full-uuid'), 'Exact-only miss must not block flexible prefix query')
+  })
+})
+
+test('Re-audit Medium #5: warm refreshes over 1,000+ old files and Hermes legacy files bound stat calls', async () => {
+  await withTempDir((dir) => {
+    clearGeminiCache()
+    clearHermesFileCaches()
+    const oldSec = Math.floor((Date.now() - 45 * 86_400_000) / 1000) // > 30d old!
+    const nowSec = Math.floor(Date.now() / 1000)
+
+    // 1) 1,050 old Gemini files (> maxAgeMs)
+    const gemDir = path.join(dir, '.gemini', 'tmp', 'old', 'chats')
+    fs.mkdirSync(gemDir, { recursive: true })
+    const gemBody = JSON.stringify({
+      sessionId: 'old-gem',
+      messages: [
+        { type: 'user', content: 'Old', timestamp: new Date(oldSec * 1000).toISOString() },
+        { type: 'gemini', model: 'gemini-2.5-pro', timestamp: new Date((oldSec + 1) * 1000).toISOString(), tokens: { input: 50, output: 10 } }
+      ]
+    })
+    for (let i = 1; i <= 1050; i++) {
+      const f = path.join(gemDir, `session-2025-01-01T00-00-old${String(i).padStart(4, '0')}.json`)
+      fs.writeFileSync(f, gemBody, 'utf8')
+      fs.utimesSync(f, oldSec, oldSec)
+    }
+
+    // 2) 1,050 Hermes legacy files in sessions/
+    const hmSessionsDir = path.join(dir, '.hermes', 'sessions')
+    fs.mkdirSync(hmSessionsDir, { recursive: true })
+    const hmBody = JSON.stringify({
+      session_id: 'hm-bulk',
+      model: 'gpt-5',
+      messages: [
+        { role: 'user', content: 'Hi', timestamp: nowSec - 10 },
+        { role: 'assistant', content: 'Hello', timestamp: nowSec - 5, usage: { input_tokens: 100, output_tokens: 20 } }
+      ]
+    })
+    for (let i = 1; i <= 1050; i++) {
+      const f = path.join(hmSessionsDir, `session_${String(i).padStart(4, '0')}.json`)
+      fs.writeFileSync(f, hmBody, 'utf8')
+    }
+
+    // Cold scans
+    scanGeminiSessions(dir, 24, 30 * 86_400_000)
+    scanHermesSessions(dir, undefined, 24, 30 * 86_400_000)
+
+    // Measure warm-poll statSync counts for BOTH
+    let gemStats = 0
+    let hmStats = 0
+    const origStatSync = fs.statSync
+    ;(fs as any).statSync = function (...args: any[]) {
+      gemStats++
+      return (origStatSync as any).apply(fs, args)
+    }
+    try {
+      scanGeminiSessions(dir, 24, 30 * 86_400_000)
+    } finally {
+      ;(fs as any).statSync = origStatSync
+    }
+
+    ;(fs as any).statSync = function (...args: any[]) {
+      hmStats++
+      return (origStatSync as any).apply(fs, args)
+    }
+    try {
+      scanHermesSessions(dir, undefined, 24, 30 * 86_400_000)
+    } finally {
+      ;(fs as any).statSync = origStatSync
+    }
+
+    assert.ok(gemStats < 80, `Warm Gemini poll over 1,050 old files must be bounded (got ${gemStats})`)
+    assert.ok(hmStats < 120, `Warm Hermes poll over 1,050 legacy files must be bounded (got ${hmStats})`)
+  })
+})
+
+test('Re-audit Medium #6: Hermes single-file override honors pins older than maxAgeMs', async () => {
+  await withTempDir((dir) => {
+    clearHermesFileCaches()
+    const oldSec = Math.floor((Date.now() - 45 * 86_400_000) / 1000) // 45 days old (> 30d maxAgeMs)
+    const singleFile = path.join(dir, 'ancient-hermes.json')
+    fs.writeFileSync(
+      singleFile,
+      JSON.stringify({
+        session_id: 'hermes-ancient-pin-45d',
+        model: 'gpt-5',
+        messages: [
+          { role: 'user', content: 'Old single file chat', timestamp: oldSec - 5 },
+          { role: 'assistant', content: 'Old answer', timestamp: oldSec, usage: { input_tokens: 1000, output_tokens: 150 } }
+        ]
+      }),
+      'utf8'
+    )
+    fs.utimesSync(singleFile, oldSec, oldSec)
+
+    // Without priority/pin: filtered out by 30d maxAgeMs
+    const unpinned = scanHermesSessions(dir, singleFile, 24, 30 * 86_400_000)
+    assert.equal(unpinned.length, 0)
+
+    // With priority/pin: honored despite mtime > 30d!
+    const pinned = scanHermesSessions(dir, singleFile, 24, 30 * 86_400_000, {
+      exactIds: ['hermes-ancient-pin-45d']
+    })
+    assert.equal(pinned.length, 1)
+    assert.equal(pinned[0].sessionId, 'hermes-ancient-pin-45d')
+  })
+})
+
+test('Re-audit Medium #7: malformed unclosed XML tags in title denoiser execute in linear time', () => {
+  const evilTag = '<tag' + ' '.repeat(8000) + 'x'
+  const evilBlock = '<CONTEXT_SUMMARY' + ' '.repeat(8000) + 'y'
+
+  const t0 = performance.now()
+  isNoiseTitleCandidate(evilTag)
+  extractCleanSessionTitle(evilTag)
+  extractCleanSessionTitle(evilBlock)
+  const elapsedMs = performance.now() - t0
+  assert.ok(elapsedMs < 50, `Linear-time XML denoiser should take <50ms (took ${elapsedMs.toFixed(1)}ms)`)
+
+  // Valid standalone XML tags are still classified as noise
+  assert.equal(isNoiseTitleCandidate('<USER_REQUEST>'), true)
+  assert.equal(isNoiseTitleCandidate('</SYSTEM_MESSAGE>'), true)
+  assert.equal(isNoiseTitleCandidate('<br/>'), true)
+})
+
+test('Re-audit Medium #8: output-only final call does not trigger false cacheExpiredTokens or output-only context bar', async () => {
+  const t0 = Date.now() - 60_000
+  // Multi-call Turn 1: call 1 had 60,000 prompt tokens, final call 2 was output-only (0 prompt tokens, 500 output)
+  const sess = buildSessionMetrics({
+    source: 'claude',
+    sessionId: 'out-only-final',
+    title: 'Output-only final call',
+    model: 'claude-sonnet-4-6',
+    contextWindowTokens: 200_000,
+    updatedAt: t0 + 10_000,
+    running: false,
+    turnCount: 2,
+    steps: [
+      { turnIndex: 1, startedAt: t0, endedAt: t0 + 1000, model: 'claude-sonnet-4-6', input: 60_000, cached: 0, cacheWrite: 0, output: 100, reasoning: 0 },
+      { turnIndex: 1, startedAt: t0 + 1500, endedAt: t0 + 2000, model: 'claude-sonnet-4-6', input: 0, cached: 0, cacheWrite: 0, output: 500, reasoning: 0 },
+      { turnIndex: 2, startedAt: t0 + 5000, endedAt: t0 + 6000, model: 'claude-sonnet-4-6', input: 62_000, cached: 0, cacheWrite: 0, output: 200, reasoning: 0 }
+    ]
+  })
+  const turn1 = sess.turns.find((t) => t.turnIndex === 1)!
+  const turn2 = sess.turns.find((t) => t.turnIndex === 2)!
+  assert.equal(turn1.endContextTokens, undefined)
+  assert.equal(turn1.endContextMeasured, false)
+  assert.equal(
+    turn2.cacheExpiredTokens,
+    undefined,
+    'Output-only final call on turn 1 must NOT trigger false 60,500-token cacheExpiredTokens on turn 2'
+  )
+
+  // Session whose latestTurn ended on an output-only call (latestContext has 0 prompt tokens, 500 output)
+  const outOnlyLatest = buildSessionMetrics({
+    source: 'codex',
+    sessionId: 'out-only-bar',
+    title: 'Output-only bar',
+    model: 'gpt-5-codex',
+    contextWindowTokens: 200_000,
+    updatedAt: t0 + 4000,
+    running: false,
+    turnCount: 1,
+    steps: [
+      { turnIndex: 1, startedAt: t0, endedAt: t0 + 1000, model: 'gpt-5-codex', input: 50_000, cached: 0, cacheWrite: 0, output: 100, reasoning: 0 },
+      { turnIndex: 1, startedAt: t0 + 1500, endedAt: t0 + 2000, model: 'gpt-5-codex', input: 0, cached: 0, cacheWrite: 0, output: 500, reasoning: 0 }
+    ]
+  })
+  const state: MetricsStatePayload = {
+    updatedAt: t0 + 5000,
+    focusedWorkspace: null,
+    config: makeDefaultConfig(),
+    resolvedLanguage: 'en',
+    selectedKey: outOnlyLatest.key,
+    pinnedKey: null,
+    followMode: 'workspace-recent',
+    active: outOnlyLatest,
+    cacheHealth: null,
+    sessions: [outOnlyLatest],
+    collapsedSections: [],
+    statusBarText: '50.6k tokens',
+    statusBarTone: 'accent'
+  }
+  const { ui, getEl } = createLivePanelHarness({
+    rpcHandler: async (name) => (name === 'getState' ? state : { ok: true })
+  })
+  try {
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(
+      getEl('contextWindowRow').style.display,
+      'none',
+      'Context window bar must be hidden when latest turn final call is output-only'
+    )
+  } finally {
+    ui.disposePanel()
+  }
+})
+
+test('Re-audit Medium #9: collapse write rejects instead of wiping saved sections when storage read repeatedly fails', async () => {
+  let setCalled = false
+  const broadcasts: any[] = []
+  const rpcHandlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+  try {
+    activate({
+      log: () => undefined,
+      settings: {
+        get: async () => ({
+          enableAntigravity: false,
+          enableClaude: false,
+          enableCodex: false,
+          enableOpenCode: false,
+          enableGemini: false,
+          enablePi: false,
+          enableHermes: false
+        }),
+        set: async () => undefined,
+        onDidChange: () => ({ dispose() {} })
+      },
+      storage: {
+        get: async () => {
+          throw new Error('storage read offline')
+        },
+        set: async () => {
+          setCalled = true
+        },
+        onDidChange: () => ({ dispose() {} })
+      },
+      panels: {
+        post: (ev: string, payload: any) => {
+          if (ev === 'metrics.updated') broadcasts.push(payload)
+        },
+        handle: (name: string, fn: any) => {
+          rpcHandlers.set(name, fn)
+          return { dispose() {} }
+        }
+      },
+      commands: { register: () => ({ dispose() {} }) },
+      events: { on: () => ({ dispose() {} }) },
+      host: { has: () => false, call: async () => null }
+    } as any)
+
+    const initial = (await rpcHandlers.get('getState')!()) as MetricsStatePayload
+    assert.equal(initial.collapsedSections, undefined)
+
+    const beforeBroadcasts = broadcasts.length
+    await assert.rejects(
+      () => rpcHandlers.get('setCollapsedSections')!({ section: 'controls', collapsed: true }),
+      /Storage unavailable/i
+    )
+    assert.equal(setCalled, false, 'Must NOT call storage.set when initial storage read still fails')
+    assert.equal(broadcasts.length, beforeBroadcasts, 'Must NOT broadcast on rejected collapse write')
+  } finally {
+    deactivate()
   }
 })

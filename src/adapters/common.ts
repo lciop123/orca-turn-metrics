@@ -154,26 +154,41 @@ interface DiscoveryCacheEntry {
 export class DirectoryDiscoveryCache {
   private readonly cache: LruCache<string, DiscoveryCacheEntry>
   private readonly missCache: LruCache<string, { dirSig: string; ts: number }>
+  private readonly headerScanProgress: LruCache<string, { dirSig: string; cursor: number; complete: boolean }>
   private readonly ttlMs: number
 
   constructor(maxEntries = 32, ttlMs = 10_000) {
     this.cache = new LruCache(maxEntries)
     this.missCache = new LruCache(256)
+    this.headerScanProgress = new LruCache(64)
     this.ttlMs = ttlMs
   }
 
   clear(): void {
     this.cache.clear()
     this.missCache.clear()
+    this.headerScanProgress.clear()
   }
 
-  isRecentMiss(cacheScope: string, dirSig: string, id: string, nowMs = Date.now()): boolean {
-    const hit = this.missCache.get(`${cacheScope}|${id}`)
+  isRecentMiss(cacheScope: string, dirSig: string, idKey: string, nowMs = Date.now()): boolean {
+    const hit = this.missCache.get(`${cacheScope}|${idKey}`)
     return Boolean(hit && hit.dirSig === dirSig && nowMs - hit.ts < this.ttlMs)
   }
 
-  recordMiss(cacheScope: string, dirSig: string, id: string, nowMs = Date.now()): void {
-    this.missCache.set(`${cacheScope}|${id}`, { dirSig, ts: nowMs })
+  recordMiss(cacheScope: string, dirSig: string, idKey: string, nowMs = Date.now()): void {
+    this.missCache.set(`${cacheScope}|${idKey}`, { dirSig, ts: nowMs })
+  }
+
+  getHeaderScanProgress(cacheScope: string, dirSig: string): { cursor: number; complete: boolean } {
+    const hit = this.headerScanProgress.get(cacheScope)
+    if (hit && hit.dirSig === dirSig) {
+      return { cursor: hit.cursor, complete: hit.complete }
+    }
+    return { cursor: 0, complete: false }
+  }
+
+  setHeaderScanProgress(cacheScope: string, dirSig: string, cursor: number, complete: boolean): void {
+    this.headerScanProgress.set(cacheScope, { dirSig, cursor, complete })
   }
 
   scan(
@@ -198,15 +213,18 @@ export class DirectoryDiscoveryCache {
         }
       }
       if (dirsUnchanged) {
-        // Re-stat only the top recent slice to catch active writes without statting all old files.
+        // Re-stat ONLY a small bounded hot slice (at most max(limit, 24)) on warm ticks
+        // so large directories (1,000+ files, even if all older than cutoff) never incur 1,000+ stats.
+        const hotCap = Math.min(hit.sortedItems.length, Math.max(limit, 24))
         const recent: DiscoveredFileItem[] = []
-        for (const item of hit.sortedItems) {
+        for (let i = 0; i < hotCap; i++) {
           if (recent.length >= limit) break
+          const item = hit.sortedItems[i]
           const st = statSafe(item.file)
           if (!st || !st.isFile() || st.size <= 0) continue
-          if (st.mtimeMs < cutoff) continue
           item.mtimeMs = st.mtimeMs
           item.size = st.size
+          if (st.mtimeMs < cutoff) continue
           recent.push({ file: item.file, mtimeMs: st.mtimeMs, size: st.size })
         }
         recent.sort((a, b) => b.mtimeMs - a.mtimeMs)
@@ -353,11 +371,13 @@ export function parseAdapterPriorityQuery(
   const rawFlex = Array.isArray(input) ? input : input?.ids || []
 
   const exactOnlyLower: string[] = []
+  const exactOnlyRaw: string[] = []
   const flexibleLower: string[] = []
   const allLower: string[] = []
   const allRaw: string[] = []
   const flexibleRaw: string[] = []
   const seenExact = new Set<string>()
+  const seenExactRaw = new Set<string>()
   const seenFlex = new Set<string>()
   const seenAllLower = new Set<string>()
   const seenAllRaw = new Set<string>()
@@ -370,6 +390,10 @@ export function parseAdapterPriorityQuery(
       if (!seenAllRaw.has(v) && allRaw.length < maxIds * 2) {
         seenAllRaw.add(v)
         allRaw.push(v)
+      }
+      if (!seenExactRaw.has(v) && exactOnlyRaw.length < maxIds * 2) {
+        seenExactRaw.add(v)
+        exactOnlyRaw.push(v)
       }
       if (!seenExact.has(low) && exactOnlyLower.length < maxIds) {
         seenExact.add(low)
@@ -412,8 +436,10 @@ export function parseAdapterPriorityQuery(
     if (typeof r === 'string') pushFlex(r)
   }
 
-  const keyExact = [...exactOnlyLower].sort().join(',')
-  const keyFlex = [...flexibleLower].sort().join(',')
+  // Preserve original casing in cacheKey so case-sensitive DB queries (e.g. OpenCode ses_AbCdEf)
+  // never collide with an earlier lowercased miss.
+  const keyExact = [...exactOnlyRaw].sort().join(',')
+  const keyFlex = [...flexibleRaw].sort().join(',')
   const cacheKey = keyExact || keyFlex ? `e:${keyExact}|f:${keyFlex}` : ''
   return { exactOnlyLower, flexibleLower, allLower, allRaw, flexibleRaw, cacheKey }
 }
@@ -507,7 +533,69 @@ export function matchesPriorityFileName(
 }
 
 const HEADER_SESSION_ID_RE = /"(?:sessionId|session_id|id)"\s*:\s*"([^"\r\n]{4,128})"/g
-const peekedFileSigCache = new Map<string, string>()
+
+/**
+ * Bounded multi-path internal-ID-to-file index so switching adapter roots never
+ * clobbers or leaks cached files from another root directory.
+ */
+export class InternalFileIdIndex {
+  private readonly map = new Map<string, string[]>()
+  private readonly maxEntries: number
+
+  constructor(maxEntries = 2048) {
+    this.maxEntries = Math.max(64, maxEntries)
+  }
+
+  set(id: string, filePath: string): void {
+    const key = id.trim().toLowerCase()
+    if (!key || !filePath) return
+    const existing = this.map.get(key)
+    if (existing) {
+      if (!existing.includes(filePath)) {
+        existing.unshift(filePath)
+        if (existing.length > 8) existing.length = 8
+      }
+      this.map.delete(key)
+      this.map.set(key, existing)
+      return
+    }
+    if (this.map.size >= this.maxEntries) {
+      const oldest = this.map.keys().next().value
+      if (oldest !== undefined) this.map.delete(oldest)
+    }
+    this.map.set(key, [filePath])
+  }
+
+  getAll(id: string): string[] {
+    const key = id.trim().toLowerCase()
+    const vals = this.map.get(key)
+    if (!vals) return []
+    this.map.delete(key)
+    this.map.set(key, vals)
+    return vals
+  }
+
+  peekAll(id: string): string[] {
+    return this.map.get(id.trim().toLowerCase()) || []
+  }
+
+  prune(id: string, filePath: string): void {
+    const key = id.trim().toLowerCase()
+    const vals = this.map.get(key)
+    if (!vals) return
+    const next = vals.filter((p) => p !== filePath)
+    if (next.length) this.map.set(key, next)
+    else this.map.delete(key)
+  }
+
+  keys(): IterableIterator<string> {
+    return this.map.keys()
+  }
+
+  clear(): void {
+    this.map.clear()
+  }
+}
 
 function peekFileHeaderSessionIds(filePath: string): string[] {
   let fd: number | null = null
@@ -541,8 +629,8 @@ function peekFileHeaderSessionIds(filePath: string): string[] {
 
 /**
  * Selects additional files matching a parsed priority query, prioritizing exact
- * equality globally before unique/bounded prefix matches, consulting an optional
- * internal-ID-to-file index and short-lived miss cache to avoid repeated full scans.
+ * equality globally before unique/bounded prefix matches, consulting a root-scoped
+ * internal-ID-to-file index, monotonic header scan cursor, and mode-separated miss cache.
  */
 export function selectPriorityFiles(params: {
   allFiles: readonly string[]
@@ -551,7 +639,7 @@ export function selectPriorityFiles(params: {
   discoveryCache?: DirectoryDiscoveryCache
   missScope?: string
   dirSig?: string
-  internalIdIndex?: LruCache<string, string>
+  internalIdIndex?: InternalFileIdIndex
   fileIdExtractor?: (filePath: string) => string[]
   peekHeaderIds?: boolean
 }): DiscoveredFileItem[] {
@@ -566,10 +654,16 @@ export function selectPriorityFiles(params: {
     fileIdExtractor,
     peekHeaderIds
   } = params
-  if (!query.allLower.length) return []
+  if (!query.allLower.length || !allFiles.length) return []
+
+  // Strictly constrain any cached internal-ID lookup to files discovered under the active root(s).
+  const allowedFiles = new Set<string>(allFiles)
+  const flexSet = new Set(query.flexibleLower)
+  const missKeyFor = (pid: string): string => (flexSet.has(pid) ? `f:${pid}` : `e:${pid}`)
 
   const added: DiscoveredFileItem[] = []
   const addFile = (file: string): boolean => {
+    if (!allowedFiles.has(file)) return false
     if (seenFiles.has(file)) return true
     const st = statSafe(file)
     if (!st || !st.isFile() || st.size <= 0) return false
@@ -582,17 +676,27 @@ export function selectPriorityFiles(params: {
   const matchedExactTargets = new Set<string>()
   const uncachedTargets: string[] = []
 
-  // Fast path: check internalIdIndex & skip recently-cached misses
+  // Fast path: check root-constrained internalIdIndex & skip recently-cached misses (separated by exact vs flex mode)
   for (const pid of query.allLower) {
-    const indexedFile = internalIdIndex?.get(pid)
-    if (indexedFile) {
-      if (addFile(indexedFile)) {
-        matchedExactTargets.add(pid)
-        continue
+    let hitIndexed = false
+    if (internalIdIndex) {
+      for (const indexedFile of internalIdIndex.getAll(pid)) {
+        if (!allowedFiles.has(indexedFile)) continue
+        if (addFile(indexedFile)) {
+          matchedExactTargets.add(pid)
+          hitIndexed = true
+          break
+        }
+        internalIdIndex.prune(pid, indexedFile)
       }
-      internalIdIndex?.delete(pid)
     }
-    if (discoveryCache && missScope && dirSig && discoveryCache.isRecentMiss(missScope, dirSig, pid)) {
+    if (hitIndexed) continue
+    if (
+      discoveryCache &&
+      missScope &&
+      dirSig &&
+      discoveryCache.isRecentMiss(missScope, dirSig, missKeyFor(pid))
+    ) {
       continue
     }
     uncachedTargets.push(pid)
@@ -602,7 +706,6 @@ export function selectPriorityFiles(params: {
 
   // Pass 1: Exact equality check over filenames (never suppressed by a prefix hit)
   const remainingForPrefix: string[] = []
-  const flexSet = new Set(query.flexibleLower)
   const fileCandsCache = new Map<string, string[]>()
   const getCachedCands = (f: string): string[] => {
     let c = fileCandsCache.get(f)
@@ -631,21 +734,24 @@ export function selectPriorityFiles(params: {
     }
   }
 
-  // Optional bounded header-ID peek for cold-start noncanonical filenames (e.g. export.json)
-  // that were not matched by filename or warm internalIdIndex.
+  // Optional bounded monotonic header-ID scan for cold-start noncanonical filenames (e.g. export.json)
+  // Retains cursor progress across TTL refreshes so even 1,200+ file directories converge monotonically.
+  let headerScanComplete = !peekHeaderIds
   if (peekHeaderIds && internalIdIndex) {
     const stillUnmatched = uncachedTargets.filter((pid) => !matchedExactTargets.has(pid))
-    if (stillUnmatched.length) {
+    const progress =
+      discoveryCache && missScope && dirSig
+        ? discoveryCache.getHeaderScanProgress(missScope, dirSig)
+        : { cursor: 0, complete: false }
+    headerScanComplete = progress.complete
+    if (stillUnmatched.length && !progress.complete) {
       const peekBudget = 24
       let peeked = 0
+      let cursor = progress.cursor
       const targetSet = new Set(stillUnmatched)
-      for (const file of allFiles) {
-        if (peeked >= peekBudget) break
+      while (cursor < allFiles.length && peeked < peekBudget) {
+        const file = allFiles[cursor++]
         if (seenFiles.has(file)) continue
-        const sigKey = dirSig ? `${file}|${dirSig}` : file
-        if (peekedFileSigCache.get(file) === sigKey) continue
-        if (peekedFileSigCache.size >= 1024) peekedFileSigCache.clear()
-        peekedFileSigCache.set(file, sigKey)
         peeked++
         const ids = peekFileHeaderSessionIds(file)
         for (const id of ids) {
@@ -657,6 +763,10 @@ export function selectPriorityFiles(params: {
         }
         if (stillUnmatched.every((pid) => matchedExactTargets.has(pid))) break
       }
+      headerScanComplete = cursor >= allFiles.length
+      if (discoveryCache && missScope && dirSig) {
+        discoveryCache.setHeaderScanProgress(missScope, dirSig, cursor, headerScanComplete)
+      }
       // Remove any newly exact-matched targets from remainingForPrefix
       for (let i = remainingForPrefix.length - 1; i >= 0; i--) {
         if (matchedExactTargets.has(remainingForPrefix[i])) {
@@ -666,12 +776,12 @@ export function selectPriorityFiles(params: {
     }
   }
 
-  // Record exact-only misses only after optional cold header peek had a chance to find them
-  if (discoveryCache && missScope && dirSig) {
+  // Record exact-only misses only after header scan (if enabled) has completed the directory
+  if (headerScanComplete && discoveryCache && missScope && dirSig) {
     for (const pid of uncachedTargets) {
       if (matchedExactTargets.has(pid)) continue
       if (!(flexSet.has(pid) && pid.length >= 8)) {
-        discoveryCache.recordMiss(missScope, dirSig, pid)
+        discoveryCache.recordMiss(missScope, dirSig, missKeyFor(pid))
       }
     }
   }
@@ -682,11 +792,13 @@ export function selectPriorityFiles(params: {
     if (internalIdIndex) {
       for (const k of internalIdIndex.keys()) {
         if (matchesStrictPrefixId(k, pid)) {
-          const f = internalIdIndex.peek(k)
-          if (f && !hits.includes(f)) {
-            hits.push(f)
-            if (hits.length >= 2) break
+          for (const f of internalIdIndex.peekAll(k)) {
+            if (allowedFiles.has(f) && !hits.includes(f)) {
+              hits.push(f)
+              if (hits.length >= 2) break
+            }
           }
+          if (hits.length >= 2) break
         }
       }
     }
@@ -703,8 +815,8 @@ export function selectPriorityFiles(params: {
     for (const f of hits) {
       if (addFile(f)) addedAny = true
     }
-    if (!addedAny && discoveryCache && missScope && dirSig) {
-      discoveryCache.recordMiss(missScope, dirSig, pid)
+    if (!addedAny && headerScanComplete && discoveryCache && missScope && dirSig) {
+      discoveryCache.recordMiss(missScope, dirSig, missKeyFor(pid))
     }
   }
 
@@ -748,9 +860,32 @@ export function cleanTitle(raw?: string | null, fallback = '未命名会话'): s
 }
 
 const PURE_SYMBOL_LINE_RE = /^[\p{P}\p{S}\s]+$/u
-const PURE_XML_TAG_LINE_RE = /^<\/?[A-Za-z_][A-Za-z0-9_:-]*(?:\s+[^>]*)?\/?>$/
+const XML_TAG_NAME_RE = /^[A-Za-z_][A-Za-z0-9_:-]*$/
 const MAIL_HEADER_DIVIDER_RE = /^[─━\-=]{2,}\s*From:/i
 const MAX_WRAPPER_SCAN_LEN = 320
+
+/**
+ * Strictly linear-time O(n) check for a standalone XML/HTML tag line (e.g. `<USER_REQUEST>` or `</tag>`).
+ * Rejects unclosed `<tag ...` in O(1) without regex backtracking.
+ */
+function isPureXmlTagLine(line: string): boolean {
+  if (line.length < 3 || line.length > 256) return false
+  if (line.charCodeAt(0) !== 0x3c /* '<' */ || line.charCodeAt(line.length - 1) !== 0x3e /* '>' */) {
+    return false
+  }
+  let inner = line.slice(1, -1)
+  if (!inner || inner.includes('<') || inner.includes('>')) return false
+  if (inner.charCodeAt(0) === 0x2f /* '/' */) inner = inner.slice(1)
+  if (inner.endsWith('/')) inner = inner.slice(0, -1).trimEnd()
+  if (!inner) return false
+  let nameEnd = 0
+  while (nameEnd < inner.length) {
+    const code = inner.charCodeAt(nameEnd)
+    if (code <= 0x20) break
+    nameEnd++
+  }
+  return XML_TAG_NAME_RE.test(inner.slice(0, nameEnd))
+}
 
 const STRIP_XML_BLOCK_RES: readonly RegExp[] = [
   /<CONTEXT_SUMMARY\b[^>]*>[\s\S]*?(?:<\/CONTEXT_SUMMARY>|$)/gi,
@@ -845,7 +980,7 @@ export function isNoiseTitleCandidate(text: string): boolean {
   const s = text.trim()
   if (!s) return true
   if (PURE_SYMBOL_LINE_RE.test(s)) return true
-  if (PURE_XML_TAG_LINE_RE.test(s)) return true
+  if (isPureXmlTagLine(s)) return true
   if (s.startsWith('```')) return true
   if (MAIL_HEADER_DIVIDER_RE.test(s)) return true
   for (const re of BOOTSTRAP_NOISE_PREFIX_RES) {
@@ -1470,11 +1605,12 @@ export function buildSessionMetrics(params: {
       ? Math.max(0, lastCall.input) + Math.max(0, lastCall.cached) + Math.max(0, lastCall.cacheWrite)
       : 0
     // Only record endContextTokens when the final call actually reported prompt usage;
-    // output-only rows must not masquerade as a shrunk full context footprint.
-    const endContextTokens =
-      lastCall && lastCallPromptTokens > 0
-        ? lastCallPromptTokens + visibleOutputTokens(lastCall.output, lastCall.reasoning)
-        : undefined
+    // output-only rows must not masquerade as a shrunk full context footprint or trigger
+    // summed-prompt fallback in cache-health detection.
+    const endContextMeasured = Boolean(lastCall && lastCallPromptTokens > 0)
+    const endContextTokens = endContextMeasured
+      ? lastCallPromptTokens + visibleOutputTokens(lastCall!.output, lastCall!.reasoning)
+      : undefined
 
     const tps = computeReliableTps(timedOut, timedGenMs)
     if (tps != null) {
@@ -1501,7 +1637,7 @@ export function buildSessionMetrics(params: {
       entryInput,
       entryCached,
       entryCacheWrite,
-      ...(endContextTokens !== undefined ? { endContextTokens } : {})
+      ...(endContextTokens !== undefined ? { endContextTokens } : { endContextMeasured: false })
     })
   }
 

@@ -3,7 +3,7 @@ import type { SessionMetrics } from '../protocol.ts'
 import {
   DirectoryDiscoveryCache,
   IncrementalJsonlCache,
-  LruCache,
+  InternalFileIdIndex,
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
@@ -251,7 +251,7 @@ const claudeCache = new IncrementalJsonlCache<ClaudeParseState, SessionMetrics |
 })
 
 const claudeDiscovery = new DirectoryDiscoveryCache(16, 10_000)
-const claudeInternalIdIndex = new LruCache<string, string>(512)
+const claudeInternalIdIndex = new InternalFileIdIndex(2048)
 
 export function parseClaudeFile(filePath: string, mtimeMs: number): SessionMetrics | null {
   const session = claudeCache.parse(filePath, mtimeMs)

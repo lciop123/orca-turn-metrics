@@ -56,6 +56,31 @@ export function normalizeNativeIdVariants(raw?: string | null): string[] {
 }
 
 /**
+ * Like `normalizeNativeIdVariants`, but preserves original letter casing (critical for
+ * case-sensitive indexed SQLite lookups like OpenCode `ses_AbCdEf...`) while deduplicating
+ * case-insensitively.
+ */
+export function preserveNativeIdVariants(raw?: string | null): string[] {
+  if (!raw || typeof raw !== 'string') return []
+  const trimmed = raw.trim()
+  if (!trimmed) return []
+  const out: string[] = []
+  const seenLower = new Set<string>()
+  const push = (val: string) => {
+    const low = val.toLowerCase()
+    if (!low || seenLower.has(low)) return
+    seenLower.add(low)
+    out.push(val)
+  }
+  push(trimmed)
+  if (/\.jsonl$/i.test(trimmed)) {
+    const base = path.basename(trimmed).replace(/\.jsonl$/i, '').trim()
+    if (base) push(base)
+  }
+  return out
+}
+
+/**
  * Generates canonical lookup keys for an Orca workspaceId so that
  * `repoId::path::workspace:<uuid>`, `wt2:local:<uuid>`, and `folder:<uuid>`
  * all resolve to the same workspace cleanly.
@@ -653,9 +678,10 @@ export function resolveWorkspaceDomainMatch(
       activeTabProvider = activeRec.provider || null
       const seenActive = new Set<string>()
       for (const nid of activeRec.nativeIds) {
-        for (const variant of normalizeNativeIdVariants(nid)) {
-          if (!seenActive.has(variant)) {
-            seenActive.add(variant)
+        for (const variant of preserveNativeIdVariants(nid)) {
+          const low = variant.toLowerCase()
+          if (!seenActive.has(low)) {
+            seenActive.add(low)
             activeTabNativeIds.push(variant)
           }
         }
@@ -668,10 +694,11 @@ export function resolveWorkspaceDomainMatch(
   for (const r of matchedRecords) {
     orcaSessionIds.push(r.orcaSessionId)
     for (const nid of r.nativeIds) {
-      for (const variant of normalizeNativeIdVariants(nid)) {
-        if (!ownNativeSet.has(variant)) {
-          ownNativeSet.add(variant)
-          nativeIds.push(variant)
+      for (const variant of preserveNativeIdVariants(nid)) {
+        const low = variant.toLowerCase()
+        if (!ownNativeSet.has(low)) {
+          ownNativeSet.add(low)
+          nativeIds.push(low)
           nativeIdEntries.push({ id: variant, provider: r.provider || undefined })
         }
       }

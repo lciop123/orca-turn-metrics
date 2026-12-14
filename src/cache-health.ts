@@ -282,6 +282,13 @@ export function annotateCacheExpiryTurns(turnsChronological: TurnMetric[]): Turn
       continue
     }
 
+    // If the previous turn's final call was output-only (no measured prompt tokens),
+    // never fall back to summed multi-call prompt totals as a fake end context.
+    if (prev.endContextMeasured === false) {
+      delete cur.cacheExpiredTokens
+      continue
+    }
+
     const prevPromptSum =
       Math.max(0, prev.input) + Math.max(0, prev.cached) + Math.max(0, prev.cacheWrite)
     const prevHasExplicitEnd =

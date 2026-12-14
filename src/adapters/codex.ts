@@ -3,7 +3,7 @@ import type { SessionMetrics } from '../protocol.ts'
 import {
   DirectoryDiscoveryCache,
   IncrementalJsonlCache,
-  LruCache,
+  InternalFileIdIndex,
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
@@ -366,7 +366,7 @@ const codexCache = new IncrementalJsonlCache<CodexParseState, SessionMetrics | n
 })
 
 const codexDiscovery = new DirectoryDiscoveryCache(16, 10_000)
-const codexInternalIdIndex = new LruCache<string, string>(512)
+const codexInternalIdIndex = new InternalFileIdIndex(2048)
 
 export function parseCodexFile(filePath: string, mtimeMs: number): SessionMetrics | null {
   const session = codexCache.parse(filePath, mtimeMs)

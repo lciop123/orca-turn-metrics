@@ -210,20 +210,23 @@ function fmtSignedTokens(delta) {
 
 function computeSessionUsedContextTokens(session) {
   if (!session) return 0
+  if (session.hasMeasuredContext === false) return 0
+  if (session.latestTurn?.endContextMeasured === false) return 0
   if (typeof session.latestTurn?.endContextTokens === 'number' && session.latestTurn.endContextTokens > 0) {
     return Math.round(session.latestTurn.endContextTokens)
   }
   const ctx = session.latestContext
   if (!ctx) return 0
+  const promptTokens =
+    Math.max(0, Number(ctx.input || 0)) +
+    Math.max(0, Number(ctx.cached || 0)) +
+    Math.max(0, Number(ctx.cacheWrite || 0))
+  // Require real measured prompt tokens; never render an output-only row as full context usage.
+  if (promptTokens <= 0) return 0
   const out = Math.max(0, Number(ctx.output || 0))
   const reas = Math.max(0, Number(ctx.reasoning || 0))
   const visibleOut = Math.max(0, out - Math.min(out, reas))
-  return Math.round(
-    Math.max(0, Number(ctx.input || 0)) +
-      Math.max(0, Number(ctx.cached || 0)) +
-      Math.max(0, Number(ctx.cacheWrite || 0)) +
-      visibleOut
-  )
+  return Math.round(promptTokens + visibleOut)
 }
 
 function fmtCost(usd) {

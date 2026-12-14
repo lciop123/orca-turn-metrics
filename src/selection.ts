@@ -10,12 +10,19 @@ export interface FocusedSessionHint {
   agent?: string | null
 }
 
+export interface ScopedPrefixBucket {
+  any: Set<string>
+  bySource: Partial<Record<AgentSource, Set<string>>>
+}
+
 export interface PickSessionOptions {
   pinnedKey: string | null
   focusedPath?: string
   /** True when Orca currently has a focused workspace (prevents falling back to unrelated workspaces). */
   hasFocusedWorkspace?: boolean
   workspaceSessionPrefixes: Set<string>
+  /** Optional source-scoped workspace session prefixes (prevents cross-agent matching when provider is known). */
+  workspaceSessionPrefixesBySource?: Partial<Record<AgentSource, Set<string>>>
   /** Currently active open Orca structured chat tab's session ID in the focused workspace (null if terminal/file tab or none). */
   activeTabOrcaSessionId?: string | null
   /** Native session IDs belonging strictly to the active chat tab (empty array when the active tab is a brand-new empty chat). */
@@ -24,6 +31,8 @@ export interface PickSessionOptions {
   activeTabProvider?: string | null
   /** Ordered native session IDs belonging strictly to the focused workspaceId (active tab / newest first). */
   exactWorkspaceNativeIds?: string[]
+  /** Optional provider-tagged workspace native entries for source-scoped matching. */
+  exactWorkspaceEntries?: Array<{ id: string; provider?: string }>
   /** Native session IDs known to belong to OTHER workspaces (never match these via cwd fallback). */
   otherWorkspaceNativeIds?: Set<string>
   /**
@@ -33,7 +42,11 @@ export interface PickSessionOptions {
   strictWorkspaceIsolation?: boolean
   focusedHint?: FocusedSessionHint | null
   terminalSessionMap?: Map<string, string>
+  /** Optional provider recorded per terminalId from `agents.list`. */
+  terminalProviderMap?: Map<string, AgentSource>
   lastEventSessionId?: string | null
+  /** Optional provider recorded on `agent.status.changed` for `lastEventSessionId`. */
+  lastEventSource?: AgentSource | null
 }
 
 export interface PickSessionResult {
@@ -159,6 +172,17 @@ export function matchesSessionIdSet(session: SessionMetrics, idSet?: Set<string>
   return false
 }
 
+export function matchesScopedSessionIdSet(
+  session: SessionMetrics,
+  bucket?: ScopedPrefixBucket | null
+): boolean {
+  if (!bucket) return false
+  if (matchesSessionIdSet(session, bucket.any)) return true
+  const scoped = bucket.bySource[session.source]
+  if (scoped && matchesSessionIdSet(session, scoped)) return true
+  return false
+}
+
 function isOwnedByOtherWorkspace(
   session: SessionMetrics,
   otherWorkspaceNativeIds?: Set<string>
@@ -175,21 +199,58 @@ export function isSessionInFocusedWorkspace(
   opts: {
     focusedPath?: string
     workspaceSessionPrefixes: Set<string>
+    workspaceSessionPrefixesBySource?: Partial<Record<AgentSource, Set<string>>>
     exactWorkspaceNativeIds?: string[]
+    exactWorkspaceEntries?: Array<{ id: string; provider?: string }>
     otherWorkspaceNativeIds?: Set<string>
     strictWorkspaceIsolation?: boolean
   }
 ): boolean {
-  if (opts.exactWorkspaceNativeIds?.length) {
+  if (opts.exactWorkspaceEntries?.length) {
+    if (
+      opts.exactWorkspaceEntries.some((entry) => {
+        const prov = normalizeAgentHint(entry.provider)
+        if (prov && prov !== session.source) return false
+        return matchesSessionId(session, entry.id)
+      })
+    ) {
+      return true
+    }
+  } else if (opts.exactWorkspaceNativeIds?.length) {
     if (opts.exactWorkspaceNativeIds.some((id) => matchesSessionId(session, id))) return true
   }
   if (matchesSessionIdSet(session, opts.workspaceSessionPrefixes)) return true
+  const scopedWs = opts.workspaceSessionPrefixesBySource?.[session.source]
+  if (scopedWs && matchesSessionIdSet(session, scopedWs)) return true
   if (opts.strictWorkspaceIsolation) return false
   if (isOwnedByOtherWorkspace(session, opts.otherWorkspaceNativeIds)) return false
   if (opts.focusedPath && session.cwd) {
     return isPathInside(session.cwd, opts.focusedPath) || isPathInside(opts.focusedPath, session.cwd)
   }
   return false
+}
+
+function findByScopedEntries(
+  sessions: SessionMetrics[],
+  entries: Array<{ id: string; provider?: string }>
+): SessionMetrics | null {
+  if (!entries.length || !sessions.length) return null
+  // Pass 1: Global exact equality across provider-scoped entries
+  for (const entry of entries) {
+    const prov = normalizeAgentHint(entry.provider)
+    const pool = prov ? sessions.filter((s) => s.source === prov) : sessions
+    const exact = pool.filter((s) => matchesExactSessionId(s, entry.id))
+    if (exact.length === 1) return exact[0]
+    if (exact.length > 1) return null
+  }
+  // Pass 2: Unique abbreviated prefix match within entry's provider scope
+  for (const entry of entries) {
+    const prov = normalizeAgentHint(entry.provider)
+    const pool = prov ? sessions.filter((s) => s.source === prov) : sessions
+    const pref = pool.filter((s) => matchesPrefixSessionId(s, entry.id))
+    if (pref.length === 1) return pref[0]
+  }
+  return null
 }
 
 function findByCandidateIds(
@@ -268,18 +329,25 @@ export function pickActiveSession(
     }
     pushCand(opts.focusedHint.orcaSessionId)
 
+    const termProvider =
+      opts.focusedHint.terminalId && opts.terminalProviderMap
+        ? opts.terminalProviderMap.get(opts.focusedHint.terminalId) ?? null
+        : null
     const hintSource =
       normalizeAgentHint(opts.focusedHint.agent) ??
+      termProvider ??
       (sameActiveTab ? normalizeAgentHint(opts.activeTabProvider) : null)
 
     const matched = findByCandidateIds(sessions, candidateIds, hintSource)
     if (matched) return { session: matched, followMode: 'focused-session' }
 
-    // If the user is explicitly focused on an Orca chat tab that has no recorded turns yet,
-    // show Empty/New Chat instead of borrowing a sibling tab or another workspace.
+    // If the user is explicitly focused on an Orca chat tab (or a known-provider session/terminal
+    // with an explicit session ID) that has no recorded turns yet, show Empty/New Chat instead of
+    // borrowing a sibling tab or another agent's session.
     if (
-      opts.focusedHint.surface === 'chat' &&
-      (opts.focusedHint.orcaSessionId || opts.focusedHint.providerSessionId)
+      (opts.focusedHint.surface === 'chat' &&
+        (opts.focusedHint.orcaSessionId || opts.focusedHint.providerSessionId)) ||
+      (hintSource !== null && candidateIds.length > 0)
     ) {
       return { session: null, followMode: 'empty-chat' }
     }
@@ -308,7 +376,15 @@ export function pickActiveSession(
   }
 
   // 3. Exact session mapped to this workspaceId in Orca's agent-session-domain.db (e.g. terminal tab or legacy Orca)
-  if (opts.exactWorkspaceNativeIds?.length) {
+  if (opts.exactWorkspaceEntries?.length) {
+    const matched = findByScopedEntries(sessions, opts.exactWorkspaceEntries)
+    if (matched) {
+      return {
+        session: matched,
+        followMode: matched.running ? 'workspace-active' : 'focused-session'
+      }
+    }
+  } else if (opts.exactWorkspaceNativeIds?.length) {
     const matched = findByCandidateIds(sessions, opts.exactWorkspaceNativeIds, null)
     if (matched) {
       return {
@@ -325,7 +401,7 @@ export function pickActiveSession(
     const eventMatch = findByCandidateIds(
       sessions.filter(matchesFocus),
       [opts.lastEventSessionId],
-      null
+      normalizeAgentHint(opts.lastEventSource)
     )
     if (eventMatch) return { session: eventMatch, followMode: 'workspace-active' }
   }
@@ -360,7 +436,9 @@ export function orderSessionsForDisplay(
   opts: {
     focusedPath?: string
     workspaceSessionPrefixes: Set<string>
+    workspaceSessionPrefixesBySource?: Partial<Record<AgentSource, Set<string>>>
     exactWorkspaceNativeIds?: string[]
+    exactWorkspaceEntries?: Array<{ id: string; provider?: string }>
     otherWorkspaceNativeIds?: Set<string>
     strictWorkspaceIsolation?: boolean
   }

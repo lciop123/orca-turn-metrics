@@ -4,7 +4,7 @@ import {
   DirectoryDiscoveryCache,
   FILE_UUID_RE,
   IncrementalJsonlCache,
-  LruCache,
+  InternalFileIdIndex,
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
@@ -177,7 +177,7 @@ const piCache = new IncrementalJsonlCache<PiParseState, SessionMetrics | null>({
 })
 
 const piDiscovery = new DirectoryDiscoveryCache(16, 10_000)
-const piInternalIdIndex = new LruCache<string, string>(512)
+const piInternalIdIndex = new InternalFileIdIndex(2048)
 
 export function parsePiFile(filePath: string, mtimeMs: number): SessionMetrics | null {
   const session = piCache.parse(filePath, mtimeMs)

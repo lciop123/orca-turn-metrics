@@ -3,6 +3,7 @@ import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
 import {
   DirectoryDiscoveryCache,
+  InternalFileIdIndex,
   LruCache,
   buildSessionMetrics,
   cloneSessionMetrics,
@@ -22,7 +23,7 @@ import {
 
 const geminiCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
 const geminiDiscovery = new DirectoryDiscoveryCache(16, 10_000)
-const geminiInternalIdIndex = new LruCache<string, string>(512)
+const geminiInternalIdIndex = new InternalFileIdIndex(2048)
 
 export function clearGeminiCache(): void {
   geminiCache.clear()

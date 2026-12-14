@@ -215,6 +215,8 @@ export interface TurnMetric {
   endModel?: string
   /** Final model call context footprint at the end of this turn (omitted when final call lacks prompt usage). */
   endContextTokens?: number
+  /** False when the turn's final call had no measured prompt tokens (output-only), suppressing fallback heuristics. */
+  endContextMeasured?: boolean
   /** Net change in endContextTokens compared to the immediately preceding turn (omitted/null on first turn, synthetic turns, or cross-model transitions). */
   contextDeltaTokens?: number | null
   /** Estimated tokens recomputed uncached due to prompt cache expiry (>= 2000). */
