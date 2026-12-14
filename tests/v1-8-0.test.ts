@@ -3432,3 +3432,216 @@ test('Final Medium #6: computeColdResendTokens returns 0 for output-only turns w
   assert.equal(health.coldResendTokens, 0)
   assert.equal(health.status, 'disabled')
 })
+
+// =========================================================================
+// Polish Regression Tests (3 Tiny Remaining Edge Cases)
+// =========================================================================
+
+test('Polish High #1: foreign-workspace runtime rows are filtered, untagged focused chat reconciles provider, and ambiguous IDs stay out of unrestricted fallback', async () => {
+  await withTempDir(async (dir) => {
+    clearGeminiCache()
+    const now = Date.now()
+    const sharedId = 'polish-reconcile-8899'
+    const chatsDir = path.join(dir, '.gemini', 'tmp', 'p', 'chats')
+    fs.mkdirSync(chatsDir, { recursive: true })
+    const gemFile = path.join(chatsDir, `session-2026-01-01T00-00-${sharedId}.json`)
+    const recentTs = now - 11_000
+    fs.writeFileSync(
+      gemFile,
+      JSON.stringify({
+        sessionId: sharedId,
+        messages: [
+          { type: 'user', content: 'Gemini session', timestamp: new Date(recentTs - 1000).toISOString() },
+          { type: 'gemini', model: 'gemini-2.5-pro', timestamp: new Date(recentTs).toISOString(), tokens: { input: 500, output: 80 } }
+        ]
+      }),
+      'utf8'
+    )
+    fs.utimesSync(gemFile, recentTs / 1000, recentTs / 1000)
+
+    const prevHome = process.env.HOME
+    const prevUserProfile = process.env.USERPROFILE
+    process.env.HOME = dir
+    process.env.USERPROFILE = dir
+
+    // Case A: Foreign workspace runtime row (gemini in ws-other) must NOT pollute focused ws-mine (codex)
+    // and untagged focused chat (agent: null) whose ID is Codex in ws-mine must NOT select Gemini!
+    let hostScenario: 'foreign-and-chat' | 'ambiguous-in-ws' = 'foreign-and-chat'
+    const rpcHandlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+    try {
+      activate({
+        log: () => undefined,
+        settings: {
+          get: async () => ({
+            enableAntigravity: false,
+            enableClaude: false,
+            enableCodex: true,
+            enableOpenCode: false,
+            enableGemini: true,
+            enablePi: false,
+            enableHermes: false
+          }),
+          set: async () => undefined,
+          onDidChange: () => ({ dispose() {} })
+        },
+        storage: {
+          get: async () => [],
+          set: async () => undefined,
+          onDidChange: () => ({ dispose() {} })
+        },
+        panels: {
+          post: () => undefined,
+          handle: (name: string, fn: any) => {
+            rpcHandlers.set(name, fn)
+            return { dispose() {} }
+          }
+        },
+        commands: { register: () => ({ dispose() {} }) },
+        events: { on: () => ({ dispose() {} }) },
+        host: {
+          has: (m: string) =>
+            m === 'workspace.readContext' ||
+            m === 'workspace.list' ||
+            m === 'agents.list' ||
+            m === 'agent.listSessions',
+          call: async (m: string) => {
+            if (m === 'workspace.readContext') {
+              return hostScenario === 'foreign-and-chat'
+                ? {
+                    workspaceId: 'ws-mine',
+                    displayName: 'Mine',
+                    activeAgent: { surface: 'chat', providerSessionId: sharedId, agent: null }
+                  }
+                : {
+                    workspaceId: 'ws-mine',
+                    displayName: 'Mine',
+                    activeTerminalId: 'term-ambig'
+                  }
+            }
+            if (m === 'workspace.list') {
+              return { workspaces: [{ id: 'ws-mine', name: 'Mine', path: '/mine' }] }
+            }
+            if (m === 'agents.list') {
+              return hostScenario === 'foreign-and-chat'
+                ? {
+                    agents: [
+                      { workspaceId: 'ws-mine', terminalId: 'term-1', sessionId: sharedId, agent: null, state: 'working' }
+                    ]
+                  }
+                : {
+                    agents: [
+                      { workspaceId: 'ws-mine', terminalId: 'term-ambig', sessionId: sharedId, agent: null, state: 'working' }
+                    ]
+                  }
+            }
+            if (m === 'agent.listSessions') {
+              return hostScenario === 'foreign-and-chat'
+                ? {
+                    sessions: [
+                      { workspaceId: 'ws-mine', sessionId: sharedId, agent: 'codex', running: true },
+                      // Conflicting foreign-workspace row MUST be filtered out!
+                      { workspaceId: 'ws-foreign', sessionId: sharedId, agent: 'gemini', running: true }
+                    ]
+                  }
+                : {
+                    // Genuinely ambiguous in ws-mine (both codex and claude claim sharedId)
+                    sessions: [
+                      { workspaceId: 'ws-mine', sessionId: sharedId, agent: 'codex', running: true },
+                      { workspaceId: 'ws-mine', sessionId: sharedId, agent: 'claude', running: true }
+                    ]
+                  }
+            }
+            return null
+          }
+        }
+      } as any)
+
+      const s1 = (await rpcHandlers.get('refresh')!()) as MetricsStatePayload
+      assert.equal(s1.active, null, 'Untagged focused chat reconciled as Codex must NOT select Gemini')
+      assert.equal(s1.followMode, 'empty-chat')
+      const gem1 = s1.sessions.find((s) => s.source === 'gemini' && s.sessionId === sharedId)
+      assert.ok(gem1)
+      assert.equal(gem1.running, false, 'Foreign-workspace row must NOT pollute reconciliation or mark Gemini running')
+
+      // Case B: Genuinely ambiguous untagged ID in focused workspace must stay out of unrestricted fallback
+      hostScenario = 'ambiguous-in-ws'
+      const s2 = (await rpcHandlers.get('refresh')!()) as MetricsStatePayload
+      assert.equal(s2.active, null, 'Ambiguous untagged terminal ID must return empty-chat, not Gemini')
+      assert.equal(s2.followMode, 'empty-chat')
+      const gem2 = s2.sessions.find((s) => s.source === 'gemini' && s.sessionId === sharedId)
+      assert.ok(gem2)
+      assert.equal(gem2.running, false, 'Ambiguous untagged working terminal must NOT mark Gemini running')
+    } finally {
+      deactivate()
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = prevUserProfile
+    }
+  })
+})
+
+test('Polish Medium #2: Hermes SQLite DB cache key uses exactFsKey so equal-signature Project A and Project%20A DBs never collide', async () => {
+  const { DatabaseSync } = req('node:sqlite')
+  await withTempDir((dir) => {
+    clearHermesFileCaches()
+    const dirA = path.join(dir, 'Project A')
+    const dirB = path.join(dir, 'Project%20A')
+    fs.mkdirSync(dirA, { recursive: true })
+    fs.mkdirSync(dirB, { recursive: true })
+    const dbA = path.join(dirA, 'state.db')
+    const dbB = path.join(dirB, 'state.db')
+    const nowSec = Math.floor(Date.now() / 1000)
+
+    const seedDb = (dbPath: string, sessId: string) => {
+      const db = new DatabaseSync(dbPath)
+      db.exec(`
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY, source TEXT, model TEXT, title TEXT,
+          started_at REAL, ended_at REAL, message_count INTEGER,
+          input_tokens INTEGER, output_tokens INTEGER, cache_read_tokens INTEGER, cache_write_tokens INTEGER
+        );
+        CREATE TABLE messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, role TEXT, content TEXT,
+          timestamp REAL, token_count INTEGER, finish_reason TEXT
+        );
+      `)
+      db.prepare('INSERT INTO sessions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+        sessId, 'cli', 'gpt-5', sessId, nowSec - 10, nowSec - 5, 2, 500, 100, 200, 0
+      )
+      db.prepare('INSERT INTO messages (session_id, role, content, timestamp, token_count, finish_reason) VALUES (?, ?, ?, ?, ?, ?)').run(
+        sessId, 'user', sessId, nowSec - 10, 0, null
+      )
+      db.prepare('INSERT INTO messages (session_id, role, content, timestamp, token_count, finish_reason) VALUES (?, ?, ?, ?, ?, ?)').run(
+        sessId, 'assistant', 'Done', nowSec - 5, 100, 'stop'
+      )
+      db.close()
+    }
+
+    // Equal-length IDs and identical mtime so dbSig(dbA) === dbSig(dbB)!
+    seedDb(dbA, 'hermes_db_aaaa')
+    seedDb(dbB, 'hermes_db_bbbb')
+    fs.utimesSync(dbA, nowSec, nowSec)
+    fs.utimesSync(dbB, nowSec, nowSec)
+
+    const resA = scanHermesSessions(dir, dbA, 24, 30 * 86_400_000)
+    const resB = scanHermesSessions(dir, dbB, 24, 30 * 86_400_000)
+    assert.deepEqual(resA.map((s) => s.sessionId), ['hermes_db_aaaa'])
+    assert.deepEqual(resB.map((s) => s.sessionId), ['hermes_db_bbbb'])
+  })
+})
+
+test('Polish Medium #3: single-pass <USER_REQUEST> scan handles Turkish İ UTF-16 length change and 4k repeated unclosed tags in linear time', () => {
+  // 1) UTF-16 length-changing Turkish İ ('\u0130'.toLowerCase().length === 2) before <USER_REQUEST> must NOT shift slice indices!
+  const turkishPrefix = 'İ'.repeat(25)
+  const turkishPrompt = `${turkishPrefix}\n<USER_REQUEST>\nFix Turkish encoding bug\n</USER_REQUEST>\nTrailing`
+  assert.equal(extractCleanSessionTitle(turkishPrompt), 'Fix Turkish encoding bug')
+
+  // 2) 4,000 repeated unclosed inline <USER_REQUEST> tags must stay strictly linear (<50ms)!
+  const repeated4k = 'note <USER_REQUEST> '.repeat(4000) + 'end'
+  const t0 = performance.now()
+  const out = extractCleanSessionTitle(repeated4k)
+  const elapsedMs = performance.now() - t0
+  assert.ok(out && out.startsWith('note <USER_REQUEST>'))
+  assert.ok(elapsedMs < 50, `4k repeated unclosed <USER_REQUEST> must run in <50ms (took ${elapsedMs.toFixed(1)}ms)`)
+})

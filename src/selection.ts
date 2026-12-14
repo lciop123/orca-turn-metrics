@@ -44,6 +44,8 @@ export interface PickSessionOptions {
   terminalSessionMap?: Map<string, string>
   /** Optional provider recorded per terminalId from `agents.list`. */
   terminalProviderMap?: Map<string, AgentSource>
+  /** Optional reconciled provider map keyed by lowercased native ID variant (or 'ambiguous' when multiple providers conflict in scope). */
+  knownProviderByVariant?: Map<string, AgentSource | 'ambiguous'>
   lastEventSessionId?: string | null
   /** Optional provider recorded on `agent.status.changed` for `lastEventSessionId`. */
   lastEventSource?: AgentSource | null
@@ -308,6 +310,24 @@ export function pickActiveSession(
     if (pinned) return { session: pinned, followMode: 'pinned' }
   }
 
+  const resolveKnownProviders = (
+    ids: readonly string[]
+  ): AgentSource | 'ambiguous' | null => {
+    if (!opts.knownProviderByVariant || opts.knownProviderByVariant.size === 0) return null
+    let found: AgentSource | null = null
+    for (const id of ids) {
+      for (const v of normalizeNativeIdVariants(id)) {
+        const prov = opts.knownProviderByVariant.get(v)
+        if (prov === 'ambiguous') return 'ambiguous'
+        if (prov) {
+          if (found && found !== prov) return 'ambiguous'
+          found = prov
+        }
+      }
+    }
+    return found
+  }
+
   // 1. Official focused-session hint (PR #56974 / #44955 / #32012)
   if (opts.focusedHint) {
     const candidateIds: string[] = []
@@ -333,10 +353,19 @@ export function pickActiveSession(
       opts.focusedHint.terminalId && opts.terminalProviderMap
         ? opts.terminalProviderMap.get(opts.focusedHint.terminalId) ?? null
         : null
-    const hintSource =
+    const reconciledHint = resolveKnownProviders(candidateIds)
+    const explicitOrTermSource =
       normalizeAgentHint(opts.focusedHint.agent) ??
       termProvider ??
       (sameActiveTab ? normalizeAgentHint(opts.activeTabProvider) : null)
+
+    // Keep genuinely ambiguous untagged IDs out of unrestricted fallback matching.
+    if (explicitOrTermSource === null && reconciledHint === 'ambiguous') {
+      return { session: null, followMode: 'empty-chat' }
+    }
+
+    const hintSource: AgentSource | null =
+      explicitOrTermSource ?? (reconciledHint !== 'ambiguous' ? reconciledHint : null)
 
     const matched = findByCandidateIds(sessions, candidateIds, hintSource)
     if (matched) return { session: matched, followMode: 'focused-session' }
@@ -361,11 +390,14 @@ export function pickActiveSession(
       ...(opts.activeTabNativeIds || []),
       opts.activeTabOrcaSessionId
     ]
-    const matched = findByCandidateIds(
-      sessions,
-      tabCandidates,
-      normalizeAgentHint(opts.activeTabProvider)
-    )
+    const explicitTabSource = normalizeAgentHint(opts.activeTabProvider)
+    const reconciledTabSource = explicitTabSource ? null : resolveKnownProviders(tabCandidates)
+    if (explicitTabSource === null && reconciledTabSource === 'ambiguous') {
+      return { session: null, followMode: 'empty-chat' }
+    }
+    const tabSource: AgentSource | null =
+      explicitTabSource ?? (reconciledTabSource !== 'ambiguous' ? reconciledTabSource : null)
+    const matched = findByCandidateIds(sessions, tabCandidates, tabSource)
     if (matched) {
       return {
         session: matched,
@@ -398,12 +430,18 @@ export function pickActiveSession(
 
   // 4. Most recent agent.status.changed event inside the focused workspace
   if (opts.lastEventSessionId) {
-    const eventMatch = findByCandidateIds(
-      sessions.filter(matchesFocus),
-      [opts.lastEventSessionId],
-      normalizeAgentHint(opts.lastEventSource)
-    )
-    if (eventMatch) return { session: eventMatch, followMode: 'workspace-active' }
+    const explicitEvSource = normalizeAgentHint(opts.lastEventSource)
+    const reconciledEvSource = explicitEvSource ? null : resolveKnownProviders([opts.lastEventSessionId])
+    if (explicitEvSource !== null || reconciledEvSource !== 'ambiguous') {
+      const evSource: AgentSource | null =
+        explicitEvSource ?? (reconciledEvSource !== 'ambiguous' ? reconciledEvSource : null)
+      const eventMatch = findByCandidateIds(
+        sessions.filter(matchesFocus),
+        [opts.lastEventSessionId],
+        evSource
+      )
+      if (eventMatch) return { session: eventMatch, followMode: 'workspace-active' }
+    }
   }
 
   // 5. Running session in the focused workspace

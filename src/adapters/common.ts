@@ -993,42 +993,64 @@ function stripLeadingWrapperPrefixes(input: string): string {
   return s.trim()
 }
 
+function matchesAsciiTagAt(text: string, idx: number, lowerAsciiTag: string): boolean {
+  if (idx < 0 || idx + lowerAsciiTag.length > text.length) return false
+  for (let i = 0; i < lowerAsciiTag.length; i++) {
+    let c = text.charCodeAt(idx + i)
+    if (c >= 0x41 && c <= 0x5a) c += 0x20 // ASCII A-Z -> a-z only (preserves 1:1 UTF-16 indices)
+    if (c !== lowerAsciiTag.charCodeAt(i)) return false
+  }
+  return true
+}
+
 function unwrapUserRequestEnvelope(text: string): string {
-  const lower = text.toLowerCase()
   const openTag = '<user_request'
-  let pos = 0
-  while (pos < lower.length) {
-    const start = lower.indexOf(openTag, pos)
-    if (start < 0) break
-    const afterName = start + openTag.length
-    const nextCh = afterName < lower.length ? lower.charCodeAt(afterName) : 0
-    // Require tag-name boundary ('>', '/', or whitespace)
-    if (nextCh !== 0x3e && nextCh !== 0x2f && nextCh > 0x20) {
-      pos = afterName
-      continue
-    }
-    const openEnd = text.indexOf('>', afterName)
-    if (openEnd < 0) break
+  const closeTag = '</user_request>'
+  let firstLineStartOpenEnd = -1
+  let firstPairedOpenEnd = -1
+  let firstPairedCloseIdx = -1
 
-    // 1. Explicit paired <USER_REQUEST>...</USER_REQUEST> envelope
-    const closeIdx = lower.indexOf('</user_request>', openEnd + 1)
-    if (closeIdx >= 0) {
-      return text.slice(openEnd + 1, closeIdx).trim()
+  // Single linear O(n) pass over original UTF-16 string (no .toLowerCase() length drift, no repeated scans).
+  for (let i = 0; i < text.length; i++) {
+    if (text.charCodeAt(i) !== 0x3c /* '<' */) continue
+
+    if (firstPairedOpenEnd >= 0 && matchesAsciiTagAt(text, i, closeTag)) {
+      firstPairedCloseIdx = i
+      break
     }
 
-    // 2. Unclosed envelope ONLY when <USER_REQUEST> begins a line (linear-time scan, never inline mentions)
-    const lineStart = text.lastIndexOf('\n', start - 1) + 1
-    let onlyWsBefore = true
-    for (let i = lineStart; i < start; i++) {
-      if (text.charCodeAt(i) > 0x20) {
-        onlyWsBefore = false
-        break
+    if (matchesAsciiTagAt(text, i, openTag)) {
+      const afterName = i + openTag.length
+      const nextCh = afterName < text.length ? text.charCodeAt(afterName) : 0
+      if (nextCh !== 0x3e && nextCh !== 0x2f && nextCh > 0x20) continue
+      const openEnd = text.indexOf('>', afterName)
+      if (openEnd < 0) break
+      if (firstPairedOpenEnd < 0) {
+        firstPairedOpenEnd = openEnd
       }
+      if (firstLineStartOpenEnd < 0) {
+        let j = i - 1
+        let onlyWsBefore = true
+        while (j >= 0 && text.charCodeAt(j) !== 0x0a /* '\n' */) {
+          if (text.charCodeAt(j) > 0x20) {
+            onlyWsBefore = false
+            break
+          }
+          j--
+        }
+        if (onlyWsBefore) {
+          firstLineStartOpenEnd = openEnd
+        }
+      }
+      i = openEnd
     }
-    if (onlyWsBefore) {
-      return text.slice(openEnd + 1).trim()
-    }
-    pos = openEnd + 1
+  }
+
+  if (firstPairedOpenEnd >= 0 && firstPairedCloseIdx >= 0) {
+    return text.slice(firstPairedOpenEnd + 1, firstPairedCloseIdx).trim()
+  }
+  if (firstLineStartOpenEnd >= 0) {
+    return text.slice(firstLineStartOpenEnd + 1).trim()
   }
   return text
 }

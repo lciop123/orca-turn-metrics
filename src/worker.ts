@@ -386,6 +386,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     focusedHint: FocusedSessionHint | null
     terminalSessionMap: Map<string, string>
     terminalProviderMap: Map<string, AgentSource>
+    knownProviderByVariant?: Map<string, AgentSource | 'ambiguous'>
     activeTabNativeIds: string[]
     activeTabOrcaSessionId: string | null
     activeTabProvider?: string | null
@@ -399,6 +400,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     const seenAny = new Set<string>()
     const seenBySource = new Map<string, Set<string>>()
     const seenExactBySource = new Map<string, Set<string>>()
+
+    const lookupKnownProvider = (id?: string | null): AgentSource | 'ambiguous' | null => {
+      if (!id || !params.knownProviderByVariant) return null
+      let found: AgentSource | null = null
+      for (const v of normalizeNativeIdVariants(id)) {
+        const prov = params.knownProviderByVariant.get(v)
+        if (prov === 'ambiguous') return 'ambiguous'
+        if (prov) {
+          if (found && found !== prov) return 'ambiguous'
+          found = prov
+        }
+      }
+      return found
+    }
 
     const addBucket = (
       bucketMap: Partial<Record<AgentSource, string[]>>,
@@ -419,13 +434,13 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     const addScoped = (
       raw?: string | null,
-      explicitSource?: AgentSource | null,
+      explicitSource?: AgentSource | 'ambiguous' | null,
       exactOnly = false
     ) => {
       if (!raw || typeof raw !== 'string') return
       const trimmed = raw.trim()
       if (!trimmed) return
-      let source = explicitSource ?? null
+      let source: AgentSource | 'ambiguous' | null = explicitSource ?? null
       let id = trimmed
       const colonIdx = trimmed.indexOf(':')
       if (colonIdx > 0) {
@@ -436,6 +451,11 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
       if (!id) return
+      if (!source) {
+        source = lookupKnownProvider(id)
+      }
+      // Keep genuinely ambiguous IDs out of unscoped `any` broadcasts
+      if (source === 'ambiguous') return
       if (source) {
         if (exactOnly) {
           addBucket(exactOnlyBySource, seenExactBySource, source, id)
@@ -455,28 +475,47 @@ export default function activate(orca: OrcaWorkerApi): void {
       addScoped(params.pinnedKey, null, true)
     }
 
-    const activeTabSource = normalizeAgentHint(params.activeTabProvider)
+    const resolveIdsProvider = (ids: Array<string | null | undefined>): AgentSource | 'ambiguous' | null => {
+      let found: AgentSource | null = null
+      for (const id of ids) {
+        const prov = lookupKnownProvider(id)
+        if (prov === 'ambiguous') return 'ambiguous'
+        if (prov) {
+          if (found && found !== prov) return 'ambiguous'
+          found = prov
+        }
+      }
+      return found
+    }
 
-    // 2. Focused session hint (provider-scoped when known).
+    const activeTabSource: AgentSource | 'ambiguous' | null =
+      normalizeAgentHint(params.activeTabProvider) ??
+      resolveIdsProvider([...params.activeTabNativeIds, params.activeTabOrcaSessionId])
+
+    // 2. Focused session hint (provider-scoped when known across focusedHint, terminal, tab, or host feeds).
     if (params.focusedHint) {
       const termId = params.focusedHint.terminalId
-      const hintSource =
+      const termSessId = termId ? params.terminalSessionMap.get(termId) : undefined
+      const sameActiveTab = Boolean(
+        params.focusedHint.orcaSessionId &&
+          params.activeTabOrcaSessionId &&
+          params.focusedHint.orcaSessionId.trim().toLowerCase() ===
+            params.activeTabOrcaSessionId.trim().toLowerCase()
+      )
+      const hintSource: AgentSource | 'ambiguous' | null =
         normalizeAgentHint(params.focusedHint.agent) ??
         (termId ? params.terminalProviderMap.get(termId) ?? null : null) ??
-        (params.focusedHint.orcaSessionId &&
-        params.activeTabOrcaSessionId &&
-        params.focusedHint.orcaSessionId === params.activeTabOrcaSessionId
-          ? activeTabSource
-          : null)
+        (sameActiveTab ? activeTabSource : null) ??
+        resolveIdsProvider([
+          params.focusedHint.providerSessionId,
+          termSessId,
+          params.focusedHint.orcaSessionId
+        ])
       addScoped(params.focusedHint.providerSessionId, hintSource)
-      if (termId) {
-        addScoped(params.terminalSessionMap.get(termId), hintSource)
+      if (termSessId) {
+        addScoped(termSessId, hintSource)
       }
-      if (
-        params.focusedHint.orcaSessionId &&
-        params.activeTabOrcaSessionId &&
-        params.focusedHint.orcaSessionId === params.activeTabOrcaSessionId
-      ) {
+      if (sameActiveTab) {
         for (const id of params.activeTabNativeIds) {
           addScoped(id, hintSource ?? activeTabSource)
         }
@@ -542,6 +581,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     workspaceSessionPrefixes: ScopedPrefixBucket
     terminalSessionMap: Map<string, string>
     terminalProviderMap: Map<string, AgentSource>
+    knownProviderByVariant: Map<string, AgentSource | 'ambiguous'>
     workingEntries: Array<{ id: string; source: AgentSource | null }>
     isSharedPathWorkspace: boolean
   }> => {
@@ -690,7 +730,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     }
     for (const a of rawAgents) recordKnownProvider(a.sessionId, a.source)
-    for (const s of rawRuntimeSessions) recordKnownProvider(s.sessionId, s.source)
+    // Filter out foreign-workspace runtime rows so another workspace's provider cannot pollute or create false conflicts here.
+    for (const s of rawRuntimeSessions) {
+      if (s.inFocused) recordKnownProvider(s.sessionId, s.source)
+    }
     if (domainIndex && focusedWorkspace?.id) {
       const dm = resolveWorkspaceDomainMatch(focusedWorkspace.id, domainIndex)
       for (const e of dm.nativeIdEntries || []) {
@@ -701,15 +744,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     const resolveReconciledSource = (
       explicit: AgentSource | null,
       id?: string | null
-    ): AgentSource | null => {
+    ): AgentSource | 'ambiguous' | null => {
       if (explicit) return explicit
       if (!id) return null
       let found: AgentSource | null = null
       for (const v of normalizeNativeIdVariants(id)) {
         const prov = knownProviderByVariant.get(v)
-        if (prov === 'ambiguous') return null
+        if (prov === 'ambiguous') return 'ambiguous'
         if (prov) {
-          if (found && found !== prov) return null
+          if (found && found !== prov) return 'ambiguous'
           found = prov
         }
       }
@@ -720,8 +763,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       const resolvedSource = resolveReconciledSource(a.source, a.sessionId)
       if (a.terminalId && a.sessionId) {
         terminalSessionMap.set(a.terminalId, a.sessionId)
-        if (resolvedSource) terminalProviderMap.set(a.terminalId, resolvedSource)
+        if (resolvedSource && resolvedSource !== 'ambiguous') {
+          terminalProviderMap.set(a.terminalId, resolvedSource)
+        }
       }
+      // Keep genuinely ambiguous untagged entries out of unrestricted fallback buckets.
+      if (resolvedSource === 'ambiguous') continue
       if (a.sessionId) {
         for (const v of normalizeNativeIdVariants(a.sessionId)) {
           addToScopedBucket(workspaceSessionPrefixes, v, resolvedSource)
@@ -738,6 +785,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
     for (const s of rawRuntimeSessions) {
       const resolvedSource = resolveReconciledSource(s.source, s.sessionId)
+      if (resolvedSource === 'ambiguous') continue
       if (s.sessionId) {
         for (const v of normalizeNativeIdVariants(s.sessionId)) {
           if (s.inExplicitFocusedWs) {
@@ -761,6 +809,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       workspaceSessionPrefixes,
       terminalSessionMap,
       terminalProviderMap,
+      knownProviderByVariant,
       workingEntries,
       isSharedPathWorkspace
     }
@@ -951,6 +1000,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           workspaceSessionPrefixes,
           terminalSessionMap,
           terminalProviderMap,
+          knownProviderByVariant,
           workingEntries,
           isSharedPathWorkspace
         } = await resolveHostContext(domainIndex)
@@ -967,6 +1017,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           focusedHint,
           terminalSessionMap,
           terminalProviderMap,
+          knownProviderByVariant,
           activeTabNativeIds: domainMatch.activeTabNativeIds,
           activeTabOrcaSessionId: domainMatch.activeTabOrcaSessionId,
           activeTabProvider: domainMatch.activeTabProvider,
@@ -1016,6 +1067,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           focusedHint,
           terminalSessionMap,
           terminalProviderMap,
+          knownProviderByVariant,
           lastEventSessionId,
           lastEventSource: lastEventEntry?.source ?? null
         })
