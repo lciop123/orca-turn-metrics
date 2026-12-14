@@ -6,10 +6,14 @@ import {
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
+  extractCleanSessionTitle,
   listRecentFiles,
+  matchesPriorityFileName,
   normalizeModelName,
+  normalizePriorityIds,
   parseIsoMs,
   resolveEffectiveUpdatedAt,
+  resolveSessionTitle,
   statSafe,
   walkFiles,
   type RawStep
@@ -64,8 +68,23 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
     const mType = String(m.type || m.role || '')
     if (mType === 'user') {
       turnCount++
-      if (!title && typeof m.content === 'string' && m.content.trim()) {
-        title = m.content.trim()
+      if (!title) {
+        const rawText =
+          typeof m.content === 'string'
+            ? m.content
+            : Array.isArray(m.content)
+              ? m.content
+                  .map((p) =>
+                    typeof p === 'string'
+                      ? p
+                      : p && typeof p === 'object' && typeof (p as Record<string, unknown>).text === 'string'
+                        ? String((p as Record<string, unknown>).text)
+                        : ''
+                  )
+                  .find((s) => s.trim())
+              : ''
+        const cleaned = extractCleanSessionTitle(rawText)
+        if (cleaned) title = cleaned
       }
       if (ts) prevTs = ts
       continue
@@ -106,7 +125,7 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
   const session = buildSessionMetrics({
     source: 'gemini',
     sessionId,
-    title: title || `Gemini ${sessionId.slice(0, 8)}`,
+    title: resolveSessionTitle(title, cwd, `Gemini ${sessionId.slice(0, 8)}`),
     cwd,
     model,
     updatedAt,
@@ -122,13 +141,28 @@ export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetri
 export function scanGeminiSessions(
   homeDir = defaultHomeDir(),
   limit = 8,
-  maxAgeMs = 30 * 86_400_000
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: string[] = []
 ): SessionMetrics[] {
   const files = walkFiles(
     path.join(homeDir, '.gemini', 'tmp'),
     (p) => p.replace(/\\/g, '/').includes('/chats/') && p.endsWith('.json')
   )
   const recent = listRecentFiles(files, limit, maxAgeMs)
+  const seenFiles = new Set(recent.map((r) => r.file))
+  const normPrio = normalizePriorityIds(priorityIds)
+  if (normPrio.length) {
+    for (const file of files) {
+      if (seenFiles.has(file)) continue
+      if (matchesPriorityFileName(file, normPrio)) {
+        const st = statSafe(file)
+        if (st && st.isFile() && st.size > 0) {
+          recent.push({ file, mtimeMs: st.mtimeMs, size: st.size })
+          seenFiles.add(file)
+        }
+      }
+    }
+  }
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parseGeminiFile(item.file, item.mtimeMs)

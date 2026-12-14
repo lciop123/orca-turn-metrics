@@ -5,10 +5,15 @@ import {
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
+  extractCleanSessionTitle,
   listRecentFiles,
+  matchesPriorityFileName,
   normalizeModelName,
+  normalizePriorityIds,
   parseIsoMs,
   resolveEffectiveUpdatedAt,
+  resolveSessionTitle,
+  statSafe,
   walkFiles,
   type RawStep
 } from './common.ts'
@@ -120,7 +125,10 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
       const userText = extractUserText(msg?.content)
       if (userText) {
         state.turnCount++
-        if (!state.title) state.title = userText
+        if (!state.title && userText !== '用户消息') {
+          const cleaned = extractCleanSessionTitle(userText)
+          if (cleaned) state.title = cleaned
+        }
       }
       if (ts) state.lastReqTs = ts
     }
@@ -225,7 +233,7 @@ const claudeCache = new IncrementalJsonlCache<ClaudeParseState, SessionMetrics |
     return buildSessionMetrics({
       source: 'claude',
       sessionId: state.sessionId,
-      title: state.title || `Claude ${state.sessionId.slice(0, 8)}`,
+      title: resolveSessionTitle(state.title, state.cwd, `Claude ${state.sessionId.slice(0, 8)}`),
       cwd: state.cwd,
       branch: state.branch,
       updatedAt,
@@ -253,10 +261,25 @@ export function clearClaudeCache(): void {
 export function scanClaudeSessions(
   homeDir = defaultHomeDir(),
   limit = 8,
-  maxAgeMs = 30 * 86_400_000
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: string[] = []
 ): SessionMetrics[] {
   const files = walkFiles(path.join(homeDir, '.claude', 'projects'), (p) => p.endsWith('.jsonl'))
   const recent = listRecentFiles(files, limit, maxAgeMs)
+  const seenFiles = new Set(recent.map((r) => r.file))
+  const normPrio = normalizePriorityIds(priorityIds)
+  if (normPrio.length) {
+    for (const file of files) {
+      if (seenFiles.has(file)) continue
+      if (matchesPriorityFileName(file, normPrio)) {
+        const st = statSafe(file)
+        if (st && st.isFile() && st.size > 0) {
+          recent.push({ file, mtimeMs: st.mtimeMs, size: st.size })
+          seenFiles.add(file)
+        }
+      }
+    }
+  }
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parseClaudeFile(item.file, item.mtimeMs)

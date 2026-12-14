@@ -124,6 +124,9 @@
       scopeSession: '会话累计',
       scopeTurn: '最近回合',
       scopeContext: '当前上下文',
+      controlsSectionTitle: '状态栏与口径',
+      collapseSectionHint: '点击折叠或展开此区块',
+      contextWindowLabel: '上下文窗口',
       presetTitle: '状态栏显示档位（极简 / 日常 / 完整 / 自定义）',
       presetMinimal: '极简',
       presetStandard: '日常',
@@ -265,6 +268,9 @@
       scopeSession: 'Session',
       scopeTurn: 'Last Turn',
       scopeContext: 'Context',
+      controlsSectionTitle: 'Status Bar & Scope',
+      collapseSectionHint: 'Click to collapse or expand section',
+      contextWindowLabel: 'Context Window',
       presetTitle: 'Status bar display preset (Minimal / Standard / Full / Custom)',
       presetMinimal: 'Minimal',
       presetStandard: 'Standard',
@@ -589,25 +595,60 @@
   }
 
   function formatTurnColdBadge(tokensStr, lang) {
-    return lang === 'en' ? `Cache miss ${tokensStr}` : `缓存失效重算 ${tokensStr}`
+    return lang === 'en' ? `Likely miss ${tokensStr}` : `疑似未命中 ${tokensStr}`
   }
 
   function formatTurnColdTitle(tokensStr, lang) {
     return lang === 'en'
-      ? `Prompt cache miss on this turn: ~${tokensStr} tokens recomputed uncached`
-      : `本轮触发了缓存失效重算，约 ${tokensStr} tokens 未命中缓存`
+      ? `Inferred from a sharp drop in cache hit rate (~${tokensStr} uncached tokens; may reflect cache expiry or prompt prefix change)`
+      : `根据缓存命中率骤降与未缓存输入激增推断，约 ${tokensStr} tokens 未命中缓存（可能因缓存过期或前缀变化）`
   }
 
   function formatTurnMissSummary(count, totalTokensStr, lang) {
     return lang === 'en'
-      ? `⚠ ${count} cache ${plural(count, 'miss', 'misses')} · ${totalTokensStr}`
-      : `⚠ ${count}次缓存失效 · ${totalTokensStr}`
+      ? `⚠ ${count} likely ${plural(count, 'miss', 'misses')} · ${totalTokensStr}`
+      : `⚠ ${count}次疑似未命中 · ${totalTokensStr}`
   }
 
   function formatTurnMissSummaryTitle(count, totalTokensStr, lang) {
     return lang === 'en'
-      ? `${count} prompt cache ${plural(count, 'miss', 'misses')} detected in recent turns (~${totalTokensStr} tokens recomputed)`
-      : `近期回合中发生了 ${count} 次缓存失效，累计重算约 ${totalTokensStr} tokens`
+      ? `${count} likely cache ${plural(count, 'miss', 'misses')} inferred in recent turns (~${totalTokensStr} uncached tokens)`
+      : `近期回合中推断发生 ${count} 次疑似缓存未命中，约 ${totalTokensStr} tokens 未命中缓存`
+  }
+
+  function formatTurnDeltaTitle(deltaTokens, signedTokensStr, lang) {
+    if (lang === 'en') {
+      return `Net context change ${signedTokensStr} tokens vs previous turn`
+    }
+    return deltaTokens >= 0
+      ? `本轮上下文净增 ${signedTokensStr} tokens（相比上一轮）`
+      : `本轮上下文净减 ${signedTokensStr} tokens（相比上一轮）`
+  }
+
+  function formatContextWindowUsage(usedStr, limitStr, pct) {
+    return `${usedStr} / ${limitStr} (${pct}%)`
+  }
+
+  function formatContextWindowTitle(usedStr, limitStr, pct, lang) {
+    if (lang === 'en') {
+      return `Logged context usage: ${usedStr} / ${limitStr} (${pct}%) — limit reported directly by session log`
+    }
+    return `当前上下文占用：${usedStr} / ${limitStr}（${pct}%）— 模型窗口上限来自会话日志上报`
+  }
+
+  function formatControlsSummary(scope, preset, lang) {
+    const d = dict(lang)
+    const scopeLabel =
+      scope === 'turn' ? d.scopeTurn : scope === 'context' ? d.scopeContext : d.scopeSession
+    const presetLabel =
+      preset === 'minimal'
+        ? d.presetMinimal
+        : preset === 'standard'
+          ? d.presetStandard
+          : preset === 'custom'
+            ? d.presetCustom
+            : d.presetFull
+    return `${scopeLabel} · ${presetLabel}`
   }
 
   function formatReasoningSummary(tokensStr, pct, lang) {
@@ -684,6 +725,10 @@
     formatTurnColdTitle,
     formatTurnMissSummary,
     formatTurnMissSummaryTitle,
+    formatTurnDeltaTitle,
+    formatContextWindowUsage,
+    formatContextWindowTitle,
+    formatControlsSummary,
     formatReasoningSummary,
     formatReasoningSummaryTitle,
     formatTurnReasoningBadge,

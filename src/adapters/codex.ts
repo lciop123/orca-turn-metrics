@@ -5,11 +5,15 @@ import {
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
+  extractCleanSessionTitle,
   listRecentFiles,
+  matchesPriorityFileName,
   normalizeModelName,
+  normalizePriorityIds,
   orcaAppDataRoots,
   parseIsoMs,
   resolveEffectiveUpdatedAt,
+  resolveSessionTitle,
   statSafe,
   walkFiles,
   type RawStep
@@ -81,6 +85,7 @@ interface CodexParseState {
   cwd?: string
   branch?: string
   model?: string
+  contextWindowTokens?: number
   title: string
   turnCount: number
   sawTaskStarted: boolean
@@ -158,7 +163,8 @@ function feedCodexLine(state: CodexParseState, line: string): void {
     markEventTs()
     if (!state.sawTaskStarted) state.turnCount++
     if (!state.title && typeof payload.message === 'string' && payload.message.trim()) {
-      state.title = payload.message.trim()
+      const cleaned = extractCleanSessionTitle(payload.message)
+      if (cleaned) state.title = cleaned
     }
     if (ts) state.lastCallStartTs = ts
     state.firstActivityTs = 0
@@ -207,7 +213,10 @@ function feedCodexLine(state: CodexParseState, line: string): void {
     if (role === 'user') {
       markEventTs()
       const txt = extractCodexText(payload.content)
-      if (txt && !state.title) state.title = txt
+      if (txt && !state.title) {
+        const cleaned = extractCleanSessionTitle(txt)
+        if (cleaned) state.title = cleaned
+      }
       if (!state.sawTaskStarted && txt) state.turnCount++
       if (ts) state.lastCallStartTs = ts
       state.firstActivityTs = 0
@@ -232,15 +241,21 @@ function feedCodexLine(state: CodexParseState, line: string): void {
 
   let usage: Record<string, unknown> | undefined
   let cumTotal = 0
+  let loggedCtxWindow = 0
   if (row.type === 'token_usage_record') {
     usage = payload.usage as Record<string, unknown> | undefined
     const threadUsage = payload.thread_token_usage as Record<string, unknown> | undefined
     cumTotal = Number(threadUsage?.total_tokens || 0)
+    loggedCtxWindow = Number(payload.model_context_window || payload.context_window || 0)
   } else if (row.type === 'event_msg' && payload.type === 'token_count') {
     const info = payload.info as Record<string, unknown> | undefined
     usage = info?.last_token_usage as Record<string, unknown> | undefined
     const totUsage = info?.total_token_usage as Record<string, unknown> | undefined
     cumTotal = Number(totUsage?.total_tokens || 0)
+    loggedCtxWindow = Number(info?.model_context_window || 0)
+  }
+  if (Number.isFinite(loggedCtxWindow) && loggedCtxWindow >= 1024) {
+    state.contextWindowTokens = Math.round(loggedCtxWindow)
   }
   if (!usage) return
   if (cumTotal > 0 && (state.seenTotals.has(cumTotal) || state.lastTotalTokens === cumTotal)) return
@@ -309,10 +324,11 @@ const codexCache = new IncrementalJsonlCache<CodexParseState, SessionMetrics | n
     return buildSessionMetrics({
       source: 'codex',
       sessionId: state.sessionId,
-      title: state.title || `Codex ${state.sessionId.slice(0, 8)}`,
+      title: resolveSessionTitle(state.title, state.cwd, `Codex ${state.sessionId.slice(0, 8)}`),
       cwd: state.cwd,
       branch: state.branch,
       model: state.model,
+      contextWindowTokens: state.contextWindowTokens,
       updatedAt,
       running: Date.now() - updatedAt < 8000,
       turnCount: state.turnCount,
@@ -338,7 +354,8 @@ export function clearCodexCache(): void {
 export function scanCodexSessions(
   homeDir = defaultHomeDir(),
   limit = 8,
-  maxAgeMs = 30 * 86_400_000
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: string[] = []
 ): SessionMetrics[] {
   const allFiles: string[] = []
   for (const root of codexSessionRoots(homeDir)) {
@@ -346,6 +363,20 @@ export function scanCodexSessions(
   }
   const deduped = dedupeCodexFiles(allFiles)
   const recent = listRecentFiles(deduped, limit, maxAgeMs)
+  const seenFiles = new Set(recent.map((r) => r.file))
+  const normPrio = normalizePriorityIds(priorityIds)
+  if (normPrio.length) {
+    for (const file of deduped) {
+      if (seenFiles.has(file)) continue
+      if (matchesPriorityFileName(file, normPrio)) {
+        const st = statSafe(file)
+        if (st && st.isFile() && st.size > 0) {
+          recent.push({ file, mtimeMs: st.mtimeMs, size: st.size })
+          seenFiles.add(file)
+        }
+      }
+    }
+  }
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parseCodexFile(item.file, item.mtimeMs)

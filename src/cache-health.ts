@@ -1,11 +1,12 @@
 import { estimateColdVsWarmCost, estimateCostUsd, lookupModelPrice } from './pricing.ts'
-import type {
-  AgentSource,
-  CacheFreshnessStatus,
-  CacheHealthInfo,
-  ResolvedLanguage,
-  SessionMetrics,
-  TurnMetric
+import {
+  normalizeModelName,
+  type AgentSource,
+  type CacheFreshnessStatus,
+  type CacheHealthInfo,
+  type ResolvedLanguage,
+  type SessionMetrics,
+  type TurnMetric
 } from './protocol.ts'
 
 export { estimateColdVsWarmCost, estimateCostUsd, lookupModelPrice }
@@ -261,6 +262,14 @@ export function annotateCacheExpiryTurns(turnsChronological: TurnMetric[]): Turn
   for (let i = 1; i < turnsChronological.length; i++) {
     const prev = turnsChronological[i - 1]
     const cur = turnsChronological[i]
+
+    // Switching models mid-session naturally resets provider prompt cache; never flag as TTL expiry.
+    const prevModel = normalizeModelName(prev.model)?.toLowerCase()
+    const curModel = normalizeModelName(cur.model)?.toLowerCase()
+    if (prevModel && curModel && prevModel !== curModel) {
+      delete cur.cacheExpiredTokens
+      continue
+    }
 
     const prevContext =
       typeof prev.endContextTokens === 'number' && Number.isFinite(prev.endContextTokens)

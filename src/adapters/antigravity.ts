@@ -7,11 +7,15 @@ import {
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
+  extractCleanSessionTitle,
   listRecentFiles,
+  matchesPriorityId,
   normalizeModelName,
+  normalizePriorityIds,
   orcaAppDataRoots,
   parseIsoMs,
   resolveEffectiveUpdatedAt,
+  resolveSessionTitle,
   statSafe,
   type RawStep
 } from './common.ts'
@@ -167,18 +171,20 @@ function extractWorkspaceFromText(text: string): string | undefined {
   return mCmd?.[1]?.trim()
 }
 
-function extractRequestTitle(text: string): string | undefined {
-  const unescaped = text.replace(/\\r/g, '').replace(/\\n/g, '\n').replace(/\\"/g, '"')
-  const m = unescaped.match(/<USER_REQUEST>\s*([\s\S]*?)(?:<\/USER_REQUEST>|$)/)
-  if (m?.[1]) {
-    const lines = m[1]
-      .split('\n')
-      .map((l) => l.trim())
-      .filter((l) => l && !l.startsWith('The saved chat history') && !l.startsWith('```'))
-    const candidate = lines[lines.length - 1] || lines[0]
-    if (candidate) return candidate
+function extractRequestTitle(row: Record<string, unknown>, rawLine: string): string | null {
+  for (const field of ['content', 'text', 'message', 'prompt', 'user_input']) {
+    const val = row[field]
+    if (typeof val === 'string' && val.trim()) {
+      const cleaned = extractCleanSessionTitle(val)
+      if (cleaned) return cleaned
+    }
   }
-  return undefined
+  const unescaped = rawLine.replace(/\\r/g, '').replace(/\\n/g, '\n').replace(/\\"/g, '"')
+  const m = unescaped.match(/<USER_REQUEST\b[^>]*>\s*([\s\S]*?)(?:<\/USER_REQUEST>|$)/i)
+  if (m?.[1]) {
+    return extractCleanSessionTitle(m[1])
+  }
+  return null
 }
 
 function discoverBrainDirs(homeDir: string): string[] {
@@ -312,7 +318,7 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     if (row.type === 'USER_INPUT') {
       turnCount++
       if (!title) {
-        const t = extractRequestTitle(trimmed)
+        const t = extractRequestTitle(row, trimmed)
         if (t) title = t
       }
       if (ts) prevStepTs = ts
@@ -367,7 +373,7 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   const session = buildSessionMetrics({
     source: 'antigravity',
     sessionId: convId,
-    title: title || `Antigravity ${convId.slice(0, 8)}`,
+    title: resolveSessionTitle(title, cwd, `Antigravity ${convId.slice(0, 8)}`),
     cwd,
     model,
     updatedAt: effectiveUpdatedAt,
@@ -406,12 +412,14 @@ export function scanAntigravitySessions(
 
   const recent = listRecentFiles(candidates, limit, maxAgeMs)
   const seenFiles = new Set(recent.map((r) => r.file))
-  if (priorityIds.length) {
-    const lowPrio = priorityIds.map((p) => p.toLowerCase()).filter(Boolean)
+  const normPrio = normalizePriorityIds(priorityIds)
+  if (normPrio.length) {
     for (const file of candidates) {
       if (seenFiles.has(file)) continue
-      const lowFile = file.replace(/\\/g, '/').toLowerCase()
-      if (lowPrio.some((id) => lowFile.includes(`/brain/${id}/`))) {
+      const normFile = file.replace(/\\/g, '/')
+      const m = normFile.match(/\/brain\/([^/]+)\/\.system_generated\//i)
+      const convId = m?.[1] || path.basename(path.dirname(file))
+      if (matchesPriorityId(convId, normPrio)) {
         const st = statSafe(file)
         if (st && st.size > 0) {
           recent.push({ file, mtimeMs: st.mtimeMs, size: st.size })

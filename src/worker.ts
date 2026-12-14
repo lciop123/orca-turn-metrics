@@ -41,11 +41,13 @@ import {
   DEFAULT_STATUS_BAR_SECTIONS,
   clampStatusBarText,
   formatStatusBarText,
+  normalizeCollapsedSections,
   normalizeStatusBarPreset,
   normalizeStatusBarSections,
   serializeStatusBarSections,
   type CacheHealthInfo,
   type ClickOpenMode,
+  type CollapsibleSectionId,
   type HistoryRange,
   type MetricsStatePayload,
   type PanelTab,
@@ -60,6 +62,7 @@ import {
 
 const ITEM_ID = 'metrics'
 const PANEL_ID = 'turn-metrics'
+const COLLAPSED_SECTIONS_STORAGE_KEY = 'ui.collapsedSections'
 const PANEL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'panel')
 const ACTIVE_LIVE_POLL_MS = 1000
 const HOST_WORKING_MAX_STALE_MS = 120_000
@@ -275,6 +278,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const homeDir = defaultHomeDir()
   let config = defaultConfig()
+  let collapsedSections: CollapsibleSectionId[] = []
+  let collapsedWriteChain: Promise<void> = Promise.resolve()
+  let pendingCollapsedWrites = 0
+  let collapsedEpoch = 0
   let pinnedKey: string | null = null
   let lastState: MetricsStatePayload | null = null
   let historyCache: { fetchedAt: number; sessions: SessionMetrics[] } | null = null
@@ -345,6 +352,63 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
   const initialSettingsReady = syncSettings()
+
+  const syncCollapsedSections = async (): Promise<boolean> => {
+    if (stopped || !orca.storage || typeof orca.storage.get !== 'function') return false
+    const myEpoch = ++collapsedEpoch
+    try {
+      const stored = await orca.storage.get(COLLAPSED_SECTIONS_STORAGE_KEY)
+      if (stopped || myEpoch !== collapsedEpoch) return false
+      collapsedSections = normalizeCollapsedSections(stored)
+      return true
+    } catch {
+      return false
+    }
+  }
+  const initialStorageReady = syncCollapsedSections()
+
+  const collectPriorityLookupIds = (params: {
+    pinnedKey: string | null
+    focusedHint: FocusedSessionHint | null
+    terminalSessionMap: Map<string, string>
+    activeTabNativeIds: string[]
+    activeTabOrcaSessionId: string | null
+    lastEventSessionId: string | null
+    workspaceNativeIds: string[]
+  }): string[] => {
+    const out: string[] = []
+    const seen = new Set<string>()
+    const add = (raw?: string | null) => {
+      if (!raw || typeof raw !== 'string') return
+      const trimmed = raw.trim()
+      if (!trimmed) return
+      const colonIdx = trimmed.indexOf(':')
+      const candidates =
+        colonIdx > 0 && /^(?:antigravity|claude|codex|opencode|gemini|pi|hermes)$/i.test(trimmed.slice(0, colonIdx))
+          ? [trimmed.slice(colonIdx + 1)]
+          : [trimmed]
+      for (const c of candidates) {
+        const low = c.toLowerCase()
+        if (low && !seen.has(low)) {
+          seen.add(low)
+          out.push(c)
+        }
+      }
+    }
+    add(params.pinnedKey)
+    if (params.focusedHint) {
+      add(params.focusedHint.providerSessionId)
+      if (params.focusedHint.terminalId) {
+        add(params.terminalSessionMap.get(params.focusedHint.terminalId))
+      }
+      add(params.focusedHint.orcaSessionId)
+    }
+    for (const id of params.activeTabNativeIds) add(id)
+    add(params.activeTabOrcaSessionId)
+    add(params.lastEventSessionId)
+    for (const id of params.workspaceNativeIds.slice(0, 16)) add(id)
+    return out
+  }
 
   const resolveHostContext = async (): Promise<{
     focusedWorkspace: MetricsStatePayload['focusedWorkspace']
@@ -607,6 +671,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       resolvedLanguage,
       pinnedKey,
       cacheHealth,
+      collapsedSections: [...collapsedSections],
       statusBarText,
       statusBarTone
     }
@@ -625,7 +690,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     refreshing = true
     const run = (async (): Promise<MetricsStatePayload> => {
       try {
-        await initialSettingsReady
+        await Promise.all([initialSettingsReady, initialStorageReady])
         const {
           focusedWorkspace,
           focusedHint,
@@ -640,9 +705,21 @@ export default function activate(orca: OrcaWorkerApi): void {
         const domainMatch = resolveWorkspaceDomainMatch(focusedWorkspace?.id, domainIndex)
         const strictWorkspaceIsolation =
           Boolean(focusedWorkspace?.id) && (domainMatch.hasWorkspaceRecord || isSharedPathWorkspace)
+        const lastEventSessionId = focusedWorkspace?.id
+          ? lastEventSessionByWorkspace.get(focusedWorkspace.id) || null
+          : null
+        const priorityIds = collectPriorityLookupIds({
+          pinnedKey,
+          focusedHint,
+          terminalSessionMap,
+          activeTabNativeIds: domainMatch.activeTabNativeIds,
+          activeTabOrcaSessionId: domainMatch.activeTabOrcaSessionId,
+          lastEventSessionId,
+          workspaceNativeIds: domainMatch.nativeIds
+        })
 
         const scanNowMs = Date.now()
-        const sessions = collectAllSessions(config, homeDir, 24, domainMatch.nativeIds).map((s) => {
+        const sessions = collectAllSessions(config, homeDir, 24, priorityIds).map((s) => {
           const lastAct = Math.max(
             s.updatedAt || 0,
             s.latestTurn?.endedAt || 0,
@@ -663,9 +740,6 @@ export default function activate(orca: OrcaWorkerApi): void {
           return b.updatedAt - a.updatedAt
         })
 
-        const lastEventSessionId = focusedWorkspace?.id
-          ? lastEventSessionByWorkspace.get(focusedWorkspace.id) || null
-          : null
         const focusScopeOpts = {
           focusedPath: focusedWorkspace?.path,
           workspaceSessionPrefixes,
@@ -684,6 +758,11 @@ export default function activate(orca: OrcaWorkerApi): void {
           lastEventSessionId
         })
         const orderedSessions = orderSessionsForDisplay(sessions, focusScopeOpts)
+        let displaySessions = orderedSessions.slice(0, 24)
+        if (active && !displaySessions.some((s) => s.key === active.key)) {
+          const activeTagged = orderedSessions.find((s) => s.key === active.key) || active
+          displaySessions = [activeTagged, ...displaySessions.slice(0, 23)]
+        }
         const liveConfig: PluginConfig = cloneConfig(config)
         const nowMs = Date.now()
         const resolvedLanguage = getResolvedLanguage()
@@ -715,7 +794,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           followMode,
           active,
           cacheHealth,
-          sessions: orderedSessions.slice(0, 24),
+          sessions: displaySessions,
+          collapsedSections: [...collapsedSections],
           statusBarText,
           statusBarTone
         }
@@ -1100,6 +1180,36 @@ export default function activate(orca: OrcaWorkerApi): void {
           return { patch, writes }
         })
       }
+      case 'setCollapsedSections': {
+        const rawList =
+          rec.collapsedSections !== undefined ? rec.collapsedSections : rec.sections
+        const next = normalizeCollapsedSections(rawList)
+        pendingCollapsedWrites++
+        const run = async (): Promise<MetricsStatePayload> => {
+          try {
+            if (stopped) throw new Error('Plugin deactivated')
+            await Promise.all([initialSettingsReady, initialStorageReady])
+            if (stopped) throw new Error('Plugin deactivated')
+            collapsedEpoch++
+            collapsedSections = next
+            applyConfigToLastState()
+            if (orca.storage && typeof orca.storage.set === 'function') {
+              await orca.storage.set(COLLAPSED_SECTIONS_STORAGE_KEY, next)
+            }
+            if (stopped) throw new Error('Plugin deactivated')
+            const latest = applyConfigToLastState() || (await refresh())
+            return cleanJson(latest)
+          } finally {
+            pendingCollapsedWrites = Math.max(0, pendingCollapsedWrites - 1)
+          }
+        }
+        const task = collapsedWriteChain.then(run, run)
+        collapsedWriteChain = task.then(
+          () => undefined,
+          () => undefined
+        )
+        return task
+      }
       case 'togglePopover':
         return popover.toggle()
       case 'panelPong': {
@@ -1171,6 +1281,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     'setClickOpenMode',
     'setCacheExpiryWarningEnabled',
     'setCacheExpiryConfig',
+    'setCollapsedSections',
     'togglePopover',
     'panelPong',
     'reportHostTheme',
@@ -1248,7 +1359,37 @@ export default function activate(orca: OrcaWorkerApi): void {
     })
   )
 
-  void initialSettingsReady.then(() => {
+  if (orca.storage && typeof orca.storage.onDidChange === 'function') {
+    subs.push(
+      orca.storage.onDidChange((change) => {
+        if (change?.key !== COLLAPSED_SECTIONS_STORAGE_KEY) return
+        const runSync = () =>
+          syncCollapsedSections().then((applied) => {
+            if (!applied || stopped) return
+            applyConfigToLastState()
+          })
+        if (pendingCollapsedWrites > 0) {
+          const waitAndSync = (): void => {
+            void collapsedWriteChain
+              .catch(() => undefined)
+              .then(() => {
+                if (stopped) return
+                if (pendingCollapsedWrites > 0) {
+                  waitAndSync()
+                  return
+                }
+                return runSync()
+              })
+          }
+          waitAndSync()
+        } else {
+          void runSync()
+        }
+      })
+    )
+  }
+
+  void Promise.all([initialSettingsReady, initialStorageReady]).then(() => {
     if (stopped) return
     restartPollTimer()
     void refresh()

@@ -13,6 +13,43 @@ export type StatusBarPreset = 'minimal' | 'standard' | 'full' | 'custom'
 
 export type StatusBarSection = 'tokens' | 'cache' | 'reasoning' | 'turns' | 'ttft' | 'speed'
 
+export type CollapsibleSectionId = 'controls' | 'cacheHealth' | 'turns' | 'sessions'
+
+export const ALL_COLLAPSIBLE_SECTIONS: readonly CollapsibleSectionId[] = [
+  'controls',
+  'cacheHealth',
+  'turns',
+  'sessions'
+] as const
+
+const VALID_COLLAPSIBLE_SECTION_SET = new Set<string>(ALL_COLLAPSIBLE_SECTIONS)
+
+export function normalizeCollapsedSections(v: unknown): CollapsibleSectionId[] {
+  if (!Array.isArray(v)) return []
+  const picked = new Set<CollapsibleSectionId>()
+  for (const item of v) {
+    if (typeof item === 'string' && VALID_COLLAPSIBLE_SECTION_SET.has(item)) {
+      picked.add(item as CollapsibleSectionId)
+    }
+  }
+  return ALL_COLLAPSIBLE_SECTIONS.filter((s) => picked.has(s))
+}
+
+export function normalizeModelName(raw?: string | null): string | undefined {
+  let m = String(raw || '').trim()
+  if (!m || m === '<synthetic>' || m === 'unknown') return undefined
+  m = m
+    .replace(/\[\d+[km]\]$/i, '')
+    .replace(/:(free|beta|latest)$/i, '')
+    .replace(/@[a-z0-9-]+$/i, '')
+  if (m.includes('/')) {
+    const parts = m.split('/').filter(Boolean)
+    m = parts[parts.length - 1] || m
+  }
+  m = m.replace(/-\d{4}-\d{2}-\d{2}$/, '').replace(/-20\d{6}$/, '')
+  return m
+}
+
 export const ALL_STATUS_BAR_SECTIONS: readonly StatusBarSection[] = [
   'tokens',
   'cache',
@@ -174,6 +211,8 @@ export interface TurnMetric {
   entryCacheWrite?: number
   /** Final model call context footprint at the end of this turn. */
   endContextTokens?: number
+  /** Net change in endContextTokens compared to the immediately preceding turn (omitted/null on first turn, synthetic turns, or cross-model transitions). */
+  contextDeltaTokens?: number | null
   /** Estimated tokens recomputed uncached due to prompt cache expiry (>= 2000). */
   cacheExpiredTokens?: number
 }
@@ -210,6 +249,8 @@ export interface SessionMetrics {
   avgTtftMs: number | null
   /** Recent turns (newest first, up to 30). */
   turns: TurnMetric[]
+  /** Explicitly logged model context window limit (tokens), ONLY when reported in session logs; never guessed. */
+  contextWindowTokens?: number
   /** Whether this session belongs to the currently focused workspace. */
   inFocusedWorkspace?: boolean
 }
@@ -252,6 +293,8 @@ export interface MetricsStatePayload {
   active: SessionMetrics | null
   cacheHealth: CacheHealthInfo
   sessions: SessionMetrics[]
+  /** Persisted collapsed section IDs in Live Session view (stored via plugin storage:own). */
+  collapsedSections?: CollapsibleSectionId[]
   statusBarText: string
   statusBarTone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger'
 }

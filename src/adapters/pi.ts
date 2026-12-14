@@ -5,10 +5,15 @@ import {
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
+  extractCleanSessionTitle,
   listRecentFiles,
+  matchesPriorityFileName,
   normalizeModelName,
+  normalizePriorityIds,
   parseIsoMs,
   resolveEffectiveUpdatedAt,
+  resolveSessionTitle,
+  statSafe,
   walkFiles,
   type RawStep
 } from './common.ts'
@@ -84,9 +89,10 @@ function feedPiLine(state: PiParseState, line: string): void {
 
   if (role === 'user' || role === 'synthetic') {
     state.turnCount++
-    if (!state.title) {
+    if (!state.title && role === 'user') {
       const txt = firstText(msg.content)
-      if (txt) state.title = txt
+      const cleaned = extractCleanSessionTitle(txt)
+      if (cleaned) state.title = cleaned
     }
     if (at) state.prevUserTs = at
     return
@@ -131,7 +137,7 @@ const piCache = new IncrementalJsonlCache<PiParseState, SessionMetrics | null>({
     return buildSessionMetrics({
       source: 'pi',
       sessionId: state.sessionId,
-      title: state.title || `pi ${state.sessionId.slice(0, 8)}`,
+      title: resolveSessionTitle(state.title, state.cwd, `pi ${state.sessionId.slice(0, 8)}`),
       cwd: state.cwd,
       model: state.model,
       updatedAt,
@@ -160,11 +166,26 @@ export function scanPiSessions(
   homeDir = defaultHomeDir(),
   rootOverride?: string,
   limit = 8,
-  maxAgeMs = 30 * 86_400_000
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: string[] = []
 ): SessionMetrics[] {
   const root = defaultPiSessionsRoot(homeDir, rootOverride)
   const files = walkFiles(root, (p) => p.endsWith('.jsonl'))
   const recent = listRecentFiles(files, limit, maxAgeMs)
+  const seenFiles = new Set(recent.map((r) => r.file))
+  const normPrio = normalizePriorityIds(priorityIds)
+  if (normPrio.length) {
+    for (const file of files) {
+      if (seenFiles.has(file)) continue
+      if (matchesPriorityFileName(file, normPrio)) {
+        const st = statSafe(file)
+        if (st && st.isFile() && st.size > 0) {
+          recent.push({ file, mtimeMs: st.mtimeMs, size: st.size })
+          seenFiles.add(file)
+        }
+      }
+    }
+  }
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parsePiFile(item.file, item.mtimeMs)

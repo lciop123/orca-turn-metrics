@@ -18,12 +18,14 @@ export function collectAllSessions(
   const results: SessionMetrics[] = []
   const enabled: Partial<Record<AgentSource, () => SessionMetrics[]>> = {
     antigravity: () => scanAntigravitySessions(homeDir, perSourceLimit, priorityIds, maxAgeMs),
-    claude: () => scanClaudeSessions(homeDir, perSourceLimit, maxAgeMs),
-    codex: () => scanCodexSessions(homeDir, perSourceLimit, maxAgeMs),
-    opencode: () => scanOpenCodeSessions(homeDir, config.opencodeDbPath, perSourceLimit, maxAgeMs),
-    gemini: () => scanGeminiSessions(homeDir, perSourceLimit, maxAgeMs),
-    pi: () => scanPiSessions(homeDir, config.piSessionsPath, perSourceLimit, maxAgeMs),
-    hermes: () => scanHermesSessions(homeDir, config.hermesStatePath, perSourceLimit, maxAgeMs)
+    claude: () => scanClaudeSessions(homeDir, perSourceLimit, maxAgeMs, priorityIds),
+    codex: () => scanCodexSessions(homeDir, perSourceLimit, maxAgeMs, priorityIds),
+    opencode: () =>
+      scanOpenCodeSessions(homeDir, config.opencodeDbPath, perSourceLimit, maxAgeMs, priorityIds),
+    gemini: () => scanGeminiSessions(homeDir, perSourceLimit, maxAgeMs, priorityIds),
+    pi: () => scanPiSessions(homeDir, config.piSessionsPath, perSourceLimit, maxAgeMs, priorityIds),
+    hermes: () =>
+      scanHermesSessions(homeDir, config.hermesStatePath, perSourceLimit, maxAgeMs, priorityIds)
   }
 
   for (const [source, fn] of Object.entries(enabled) as Array<[AgentSource, () => SessionMetrics[]]>) {

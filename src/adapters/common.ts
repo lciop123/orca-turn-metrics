@@ -5,11 +5,14 @@ import path from 'node:path'
 import { annotateCacheExpiryTurns } from '../cache-health.ts'
 import {
   calcCachePct,
+  normalizeModelName,
   type AgentSource,
   type ContextSnapshot,
   type SessionMetrics,
   type TurnMetric
 } from '../protocol.ts'
+
+export { normalizeModelName }
 
 export interface RawStep {
   turnIndex: number
@@ -155,19 +158,79 @@ export function isPathInside(target?: string | null, root?: string | null): bool
   return t === r || t.startsWith(`${r}/`)
 }
 
-export function normalizeModelName(raw?: string | null): string | undefined {
-  let m = String(raw || '').trim()
-  if (!m || m === '<synthetic>' || m === 'unknown') return undefined
-  m = m
-    .replace(/\[\d+[km]\]$/i, '')
-    .replace(/:(free|beta|latest)$/i, '')
-    .replace(/@[a-z0-9-]+$/i, '')
-  if (m.includes('/')) {
-    const parts = m.split('/').filter(Boolean)
-    m = parts[parts.length - 1] || m
+const KNOWN_SOURCE_PREFIX_RE = /^(?:antigravity|claude|codex|opencode|gemini|pi|hermes):(.+)$/i
+const FILE_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+
+export function normalizePriorityIds(
+  priorityIds?: readonly string[],
+  maxIds = 32
+): string[] {
+  if (!priorityIds || !priorityIds.length) return []
+  const out: string[] = []
+  const seen = new Set<string>()
+  const push = (raw: string) => {
+    const v = raw.trim().toLowerCase()
+    if (!v || seen.has(v) || out.length >= maxIds) return
+    seen.add(v)
+    out.push(v)
   }
-  m = m.replace(/-\d{4}-\d{2}-\d{2}$/, '').replace(/-20\d{6}$/, '')
-  return m
+  for (const raw of priorityIds) {
+    if (typeof raw !== 'string') continue
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    push(trimmed)
+    const srcMatch = trimmed.match(KNOWN_SOURCE_PREFIX_RE)
+    if (srcMatch?.[1]) push(srcMatch[1])
+    if (/\.(jsonl|json)$/i.test(trimmed)) {
+      const base = path.basename(trimmed).replace(/\.(jsonl|json)$/i, '')
+      if (base) push(base)
+    }
+  }
+  return out
+}
+
+export function matchesPriorityId(
+  candidateId: string,
+  normalizedPriorityIds: readonly string[]
+): boolean {
+  if (!normalizedPriorityIds.length) return false
+  const cand = candidateId.trim().toLowerCase()
+  if (!cand) return false
+  for (const pid of normalizedPriorityIds) {
+    if (cand === pid) return true
+    if (cand.length >= 8 && pid.length > cand.length && pid.startsWith(cand)) return true
+    if (pid.length >= 8 && cand.length > pid.length && cand.startsWith(pid)) return true
+  }
+  return false
+}
+
+export function matchesPriorityFileName(
+  filePath: string,
+  normalizedPriorityIds: readonly string[]
+): boolean {
+  if (!normalizedPriorityIds.length) return false
+  const base = path.basename(filePath).replace(/\.(jsonl|json)$/i, '').toLowerCase()
+  if (!base) return false
+  if (matchesPriorityId(base, normalizedPriorityIds)) return true
+  const uuidMatch = base.match(FILE_UUID_RE)
+  if (uuidMatch?.[1] && matchesPriorityId(uuidMatch[1], normalizedPriorityIds)) return true
+  const underIdx = base.lastIndexOf('_')
+  if (underIdx >= 0) {
+    const tail = base.slice(underIdx + 1)
+    if (tail.length >= 8 && matchesPriorityId(tail, normalizedPriorityIds)) return true
+  }
+  const dashIdx = base.lastIndexOf('-')
+  if (dashIdx >= 0) {
+    const tail = base.slice(dashIdx + 1)
+    if (tail.length >= 8 && matchesPriorityId(tail, normalizedPriorityIds)) return true
+  }
+  return false
+}
+
+export function isInternalScratchPath(p?: string | null): boolean {
+  if (!p) return false
+  const low = p.replace(/\\/g, '/').toLowerCase()
+  return low.includes('/orca/chat-scratch/') || low.includes('/orca/acp-tool-free/')
 }
 
 export function cleanTitle(raw?: string | null, fallback = '未命名会话'): string {
@@ -176,6 +239,173 @@ export function cleanTitle(raw?: string | null, fallback = '未命名会话'): s
     .trim()
   if (!s) return fallback
   return s.length > 48 ? `${s.slice(0, 47)}…` : s
+}
+
+const PURE_SYMBOL_LINE_RE = /^[\p{P}\p{S}\s]+$/u
+const PURE_XML_TAG_LINE_RE = /^<\/?[A-Za-z_][A-Za-z0-9_:-]*(?:\s+[^>]*)?\/?>$/
+const MAIL_HEADER_DIVIDER_RE = /^[─━\-=]{2,}\s*From:/i
+
+const STRIP_XML_BLOCK_RES: readonly RegExp[] = [
+  /<CONTEXT_SUMMARY\b[^>]*>[\s\S]*?(?:<\/CONTEXT_SUMMARY>|$)/gi,
+  /<SYSTEM_MESSAGE\b[^>]*>[\s\S]*?(?:<\/SYSTEM_MESSAGE>|$)/gi,
+  /<system-reminder\b[^>]*>[\s\S]*?(?:<\/system-reminder>|$)/gi,
+  /<environment_context\b[^>]*>[\s\S]*?(?:<\/environment_context>|$)/gi,
+  /<ADDITIONAL_METADATA\b[^>]*>[\s\S]*?(?:<\/ADDITIONAL_METADATA>|$)/gi,
+  /<USER_SETTINGS_CHANGE\b[^>]*>[\s\S]*?(?:<\/USER_SETTINGS_CHANGE>|$)/gi,
+  /<INSTRUCTIONS\b[^>]*>[\s\S]*?(?:<\/INSTRUCTIONS>|$)/gi,
+  /<task-notification\b[^>]*>[\s\S]*?(?:<\/task-notification>|$)/gi,
+  /<local-command-[a-z-]+\b[^>]*>[\s\S]*?(?:<\/local-command-[a-z-]+>|$)/gi,
+  /<command-name\b[^>]*>[\s\S]*?(?:<\/command-name>|$)/gi,
+  /<command-message\b[^>]*>[\s\S]*?(?:<\/command-message>|$)/gi,
+  /<command-args\b[^>]*>[\s\S]*?(?:<\/command-args>|$)/gi
+]
+
+const BOOTSTRAP_NOISE_PREFIX_RES: readonly RegExp[] = [
+  /^Orca:\s*you were just created\b/i,
+  /^Your owner gave no goal\b/i,
+  /^You are working inside Orca\b/i,
+  /^This session is being continued from a previous conversation\b/i,
+  /^The saved chat history\b/i,
+  /^The following is a\s*<SYSTEM_MESSAGE>/i,
+  /^#\s*AGENTS\.md\b/i,
+  /^\[Orca\s+rules\s+update\b/i
+]
+
+const LEADING_WRAPPER_TAG_RES: readonly RegExp[] = [
+  /^\[Orca(?:\s+rules\s+update)?[:\s][^\]]*\]\s*/i,
+  /^\[Your\s+(?:SOUL|MEMORY|AGENTS|USER|HEARTBEAT)\.md[^\]]*\]\s*/i,
+  /^\[(?:Image|Attachment|Attached|File|Context)\s*#?\d*[^\]]*\]\s*/i,
+  /^<<<[^\r\n]*>>>\s*/
+]
+
+function stripLeadingWrapperPrefixes(input: string): string {
+  let s = input.trim()
+  let changed = true
+  while (changed && s) {
+    changed = false
+    for (const re of LEADING_WRAPPER_TAG_RES) {
+      const next = s.replace(re, '').trim()
+      if (next !== s) {
+        s = next
+        changed = true
+      }
+    }
+  }
+  return s
+}
+
+export function isNoiseTitleCandidate(text: string): boolean {
+  const s = text.trim()
+  if (!s) return true
+  if (PURE_SYMBOL_LINE_RE.test(s)) return true
+  if (PURE_XML_TAG_LINE_RE.test(s)) return true
+  if (s.startsWith('```')) return true
+  if (MAIL_HEADER_DIVIDER_RE.test(s)) return true
+  for (const re of BOOTSTRAP_NOISE_PREFIX_RES) {
+    if (re.test(s)) return true
+  }
+  if (/^\[Orca(?:\s+rules\s+update)?[:\s][^\]]*\]$/i.test(s)) return true
+  if (/^\[Your\s+(?:SOUL|MEMORY|AGENTS|USER|HEARTBEAT)\.md[^\]]*\]$/i.test(s)) return true
+  return false
+}
+
+/**
+ * Extracts a clean, human-meaningful session title from a raw user prompt or
+ * stored title string, unwrapping `<USER_REQUEST>` and stripping Orca/agent
+ * wrapper prefixes, metadata blocks, and pure-symbol delimiter noise.
+ * Returns `null` when the candidate is pure noise so adapters can keep scanning
+ * subsequent human user messages.
+ */
+export function extractCleanSessionTitle(raw?: string | null): string | null {
+  if (typeof raw !== 'string') return null
+  let text = raw.replace(/\r\n?/g, '\n').trim()
+  if (!text) return null
+
+  const userReqMatch = text.match(/<USER_REQUEST\b[^>]*>\s*([\s\S]*?)(?:<\/USER_REQUEST>|$)/i)
+  if (userReqMatch?.[1] !== undefined) {
+    text = userReqMatch[1].trim()
+  }
+
+  for (const re of STRIP_XML_BLOCK_RES) {
+    text = text.replace(re, '\n')
+  }
+  text = text.trim()
+  if (!text) return null
+
+  // Reject entire message when it is an Orca/agent bootstrap or worker dispatch prompt
+  for (const re of BOOTSTRAP_NOISE_PREFIX_RES) {
+    if (re.test(text)) return null
+  }
+
+  text = stripLeadingWrapperPrefixes(text)
+  if (!text) return null
+
+  for (const rawLine of text.split('\n')) {
+    let line = stripLeadingWrapperPrefixes(rawLine)
+    if (!line || isNoiseTitleCandidate(line)) continue
+    // Strip leading markdown heading/blockquote markers when followed by real text
+    line = line.replace(/^(?:#{1,6}\s+|(?:>\s*)+)/, '').trim()
+    line = stripLeadingWrapperPrefixes(line)
+    if (!line || isNoiseTitleCandidate(line)) continue
+    return cleanTitle(line, '') || null
+  }
+  return null
+}
+
+export function resolveSessionTitle(
+  title: string | null | undefined,
+  cwd: string | undefined,
+  fallbackLabel: string
+): string {
+  const cleaned = extractCleanSessionTitle(title)
+  if (cleaned) return cleaned
+  if (cwd && !isInternalScratchPath(cwd)) {
+    const base = path.basename(cwd.replace(/[\\/]+$/, ''))
+    if (base && !/^[A-Za-z]:$/.test(base) && !isNoiseTitleCandidate(base)) {
+      return cleanTitle(base, fallbackLabel)
+    }
+  }
+  return cleanTitle(fallbackLabel)
+}
+
+/**
+ * Computes `contextDeltaTokens` between consecutive chronological turns when both
+ * turns have trustworthy positive `endContextTokens` and did not switch models.
+ */
+export function annotateTurnContextDeltas(turnsChronological: TurnMetric[]): TurnMetric[] {
+  if (!Array.isArray(turnsChronological) || turnsChronological.length < 2) {
+    return turnsChronological
+  }
+
+  for (let i = 1; i < turnsChronological.length; i++) {
+    const prev = turnsChronological[i - 1]
+    const cur = turnsChronological[i]
+
+    const prevCtx =
+      typeof prev.endContextTokens === 'number' && Number.isFinite(prev.endContextTokens)
+        ? prev.endContextTokens
+        : 0
+    const curCtx =
+      typeof cur.endContextTokens === 'number' && Number.isFinite(cur.endContextTokens)
+        ? cur.endContextTokens
+        : 0
+
+    if (prevCtx <= 0 || curCtx <= 0) {
+      delete cur.contextDeltaTokens
+      continue
+    }
+
+    const prevModel = normalizeModelName(prev.model)?.toLowerCase()
+    const curModel = normalizeModelName(cur.model)?.toLowerCase()
+    if (prevModel && curModel && prevModel !== curModel) {
+      delete cur.contextDeltaTokens
+      continue
+    }
+
+    cur.contextDeltaTokens = Math.round(curCtx - prevCtx)
+  }
+
+  return turnsChronological
 }
 
 export const MIN_TPS_GEN_MS = 350
@@ -543,6 +773,8 @@ export function buildSessionMetrics(params: {
   turnCount: number
   steps: RawStep[]
   skipCacheExpiryDetection?: boolean
+  /** Explicitly logged model context window limit (tokens), ONLY when reported by the session log. */
+  contextWindowTokens?: number
   /** Session-level residual tokens reported without per-turn attribution (added only to totals, never fabricating steps or altering latestContext). */
   extraSessionTotals?: ExtraSessionTotals
 }): SessionMetrics | null {
@@ -675,6 +907,7 @@ export function buildSessionMetrics(params: {
 
   if (!params.skipCacheExpiryDetection) {
     annotateCacheExpiryTurns(turns)
+    annotateTurnContextDeltas(turns)
   }
 
   const lastStep = steps[steps.length - 1]
@@ -713,6 +946,13 @@ export function buildSessionMetrics(params: {
   const extraReas = Math.max(0, Number(extra?.reasoning || 0))
   const finalTotReas = extraReas > 0 ? Math.min(finalOut, totReas + extraReas) : totReas
 
+  const loggedContextWindow =
+    typeof params.contextWindowTokens === 'number' &&
+    Number.isFinite(params.contextWindowTokens) &&
+    params.contextWindowTokens >= 1024
+      ? Math.round(params.contextWindowTokens)
+      : undefined
+
   return {
     key: `${params.source}:${params.sessionId}`,
     source: params.source,
@@ -737,6 +977,7 @@ export function buildSessionMetrics(params: {
     latestContext,
     avgTps: avgTps && Number.isFinite(avgTps) ? avgTps : null,
     avgTtftMs: avgTtftMs && Number.isFinite(avgTtftMs) ? avgTtftMs : null,
-    turns: turnsNewestFirst
+    turns: turnsNewestFirst,
+    ...(loggedContextWindow !== undefined ? { contextWindowTokens: loggedContextWindow } : {})
   }
 }

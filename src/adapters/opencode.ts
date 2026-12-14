@@ -7,8 +7,12 @@ import {
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
+  extractCleanSessionTitle,
+  matchesPriorityId,
   normFsPath,
   normalizeModelName,
+  normalizePriorityIds,
+  resolveSessionTitle,
   statSafe,
   type RawStep
 } from './common.ts'
@@ -52,18 +56,39 @@ interface OcMsgRow {
   data: string
 }
 
+function escapeSqlLike(val: string): string {
+  return val.replace(/[\\%_]/g, (ch) => `\\${ch}`)
+}
+
+function extractOpenCodeUserText(d: Record<string, any>): string {
+  if (typeof d.content === 'string' && d.content.trim()) return d.content.trim()
+  if (typeof d.text === 'string' && d.text.trim()) return d.text.trim()
+  if (typeof d.summary?.title === 'string' && d.summary.title.trim()) return d.summary.title.trim()
+  const parts = Array.isArray(d.parts) ? d.parts : Array.isArray(d.content) ? d.content : []
+  for (const part of parts) {
+    if (typeof part === 'string' && part.trim()) return part.trim()
+    if (part && typeof part === 'object' && typeof part.text === 'string' && part.text.trim()) {
+      return part.text.trim()
+    }
+  }
+  return ''
+}
+
 export function scanOpenCodeSessions(
   homeDir = defaultHomeDir(),
   dbOverride?: string,
   limit = 8,
-  maxAgeMs = 14 * 86_400_000
+  maxAgeMs = 14 * 86_400_000,
+  priorityIds: string[] = []
 ): SessionMetrics[] {
   const dbPath = defaultOpenCodeDbPath(homeDir, dbOverride)
   const mainSt = statSafe(dbPath)
   if (!mainSt || !mainSt.isFile()) return []
 
+  const normPrio = normalizePriorityIds(priorityIds)
+  const prioKey = normPrio.length ? [...normPrio].sort().join(',') : ''
   const sig = dbSig(dbPath)
-  const cacheKey = `${normFsPath(dbPath)}|${limit}|${maxAgeMs}`
+  const cacheKey = `${normFsPath(dbPath)}|${limit}|${maxAgeMs}|${prioKey}`
   const hit = opencodeDbCache.get(cacheKey)
   if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 5_000)) {
     const nowMs = Date.now()
@@ -104,6 +129,50 @@ export function scanOpenCodeSessions(
       )
       .all(cutoff, limit) as OcSessionRow[]
 
+    if (normPrio.length) {
+      const seenIds = new Set(sessions.map((s) => s.id.toLowerCase()))
+      const missingPrio = normPrio.filter((pid) => !sessions.some((s) => matchesPriorityId(s.id, [pid])))
+      if (missingPrio.length) {
+        const placeholders = missingPrio.map(() => '?').join(', ')
+        const exactRows = db
+          .prepare(
+            `SELECT id, directory, title, model, time_updated, time_busy, time_idle
+             FROM ${sessionTable}
+             WHERE lower(id) IN (${placeholders})`
+          )
+          .all(...missingPrio) as OcSessionRow[]
+        for (const row of exactRows) {
+          const low = row.id.toLowerCase()
+          if (!seenIds.has(low)) {
+            seenIds.add(low)
+            sessions.push(row)
+          }
+        }
+        const stillMissing = missingPrio.filter(
+          (pid) => pid.length >= 8 && !sessions.some((s) => matchesPriorityId(s.id, [pid]))
+        )
+        if (stillMissing.length) {
+          const prefixStmt = db.prepare(
+            `SELECT id, directory, title, model, time_updated, time_busy, time_idle
+             FROM ${sessionTable}
+             WHERE lower(id) LIKE ? ESCAPE '\\'
+             ORDER BY time_updated DESC
+             LIMIT 4`
+          )
+          for (const pid of stillMissing.slice(0, 12)) {
+            const prefRows = prefixStmt.all(`${escapeSqlLike(pid)}%`) as OcSessionRow[]
+            for (const row of prefRows) {
+              const low = row.id.toLowerCase()
+              if (!seenIds.has(low)) {
+                seenIds.add(low)
+                sessions.push(row)
+              }
+            }
+          }
+        }
+      }
+    }
+
     const msgStmt = db.prepare(
       `SELECT id, type, time_created, time_updated, data
        FROM ${msgTable}
@@ -116,6 +185,8 @@ export function scanOpenCodeSessions(
       const rows = msgStmt.all(sess.id) as OcMsgRow[]
       let turnCount = 0
       let model = normalizeModelName(sess.model)
+      let title = extractCleanSessionTitle(sess.title) || ''
+      let contextWindowTokens: number | undefined
       let latestUpdated = sess.time_updated || 0
       const steps: RawStep[] = []
 
@@ -130,9 +201,18 @@ export function scanOpenCodeSessions(
         const role = r.type || d.role || (d.tokens?.output !== undefined ? 'assistant' : 'user')
         if (role === 'user' || role === 'synthetic') {
           turnCount++
+          if (!title && role === 'user') {
+            const cleaned = extractCleanSessionTitle(extractOpenCodeUserText(d))
+            if (cleaned) title = cleaned
+          }
           continue
         }
         if (role !== 'assistant') continue
+
+        const rawLimit = Number(d.model?.limit?.context || d.contextLimit || 0)
+        if (Number.isFinite(rawLimit) && rawLimit >= 1024) {
+          contextWindowTokens = Math.round(rawLimit)
+        }
 
         const tokens = (d.tokens && typeof d.tokens === 'object' ? d.tokens : {}) as Record<string, any>
         const cache = (tokens.cache && typeof tokens.cache === 'object' ? tokens.cache : {}) as Record<string, any>
@@ -190,9 +270,10 @@ export function scanOpenCodeSessions(
       const built = buildSessionMetrics({
         source: 'opencode',
         sessionId: sess.id,
-        title: sess.title || `OpenCode ${sess.id.slice(0, 8)}`,
+        title: resolveSessionTitle(title, sess.directory || undefined, `OpenCode ${sess.id.slice(0, 8)}`),
         cwd: sess.directory || undefined,
         model,
+        contextWindowTokens,
         updatedAt: latestUpdated,
         running: isBusy,
         turnCount,

@@ -21,10 +21,28 @@ const SOURCE_LABELS = {
 
 const THEME_ORDER = ['auto', 'light', 'dark']
 const STATUS_BAR_SECTIONS = ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed']
+const COLLAPSIBLE_SECTIONS = ['controls', 'cacheHealth', 'turns', 'sessions']
+const COLLAPSED_STORAGE_LOCAL_KEY = 'orca-turn-metrics:collapsedSections'
+const COLLAPSE_SECTION_DOM = {
+  controls: { cardId: 'controlsSection', btnId: 'controlsCollapseBtn' },
+  cacheHealth: { cardId: 'cacheHealthCard', btnId: 'cacheHealthCollapseBtn' },
+  turns: { cardId: 'turnsSection', btnId: 'turnsCollapseBtn' },
+  sessions: { cardId: 'sessionsSection', btnId: 'sessionsCollapseBtn' }
+}
 const PRESET_STATUS_BAR_SECTIONS = {
   minimal: ['speed'],
   standard: ['tokens', 'cache', 'ttft', 'speed'],
   full: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed']
+}
+
+function normalizeCollapsedSectionsUi(raw) {
+  if (!Array.isArray(raw)) return []
+  const allowed = new Set(COLLAPSIBLE_SECTIONS)
+  const picked = new Set()
+  for (const item of raw) {
+    if (typeof item === 'string' && allowed.has(item)) picked.add(item)
+  }
+  return COLLAPSIBLE_SECTIONS.filter((s) => picked.has(s))
 }
 
 function normalizeStatusBarPresetUi(preset) {
@@ -183,6 +201,29 @@ function fmtTokens(n) {
   if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(v >= 10_000_000 ? 1 : 2)}M`
   if (v >= 1_000) return `${(v / 1_000).toFixed(1)}k`
   return String(Math.round(v))
+}
+
+function fmtSignedTokens(delta) {
+  if (!Number.isFinite(delta) || delta === 0) return '0'
+  return `${delta > 0 ? '+' : '-'}${fmtTokens(Math.abs(delta))}`
+}
+
+function computeSessionUsedContextTokens(session) {
+  if (!session) return 0
+  if (typeof session.latestTurn?.endContextTokens === 'number' && session.latestTurn.endContextTokens > 0) {
+    return Math.round(session.latestTurn.endContextTokens)
+  }
+  const ctx = session.latestContext
+  if (!ctx) return 0
+  const out = Math.max(0, Number(ctx.output || 0))
+  const reas = Math.max(0, Number(ctx.reasoning || 0))
+  const visibleOut = Math.max(0, out - Math.min(out, reas))
+  return Math.round(
+    Math.max(0, Number(ctx.input || 0)) +
+      Math.max(0, Number(ctx.cached || 0)) +
+      Math.max(0, Number(ctx.cacheWrite || 0)) +
+      visibleOut
+  )
 }
 
 function fmtCost(usd) {
@@ -631,6 +672,10 @@ let cacheHealthClockOffset = 0
 let lastCacheHealthSyncAt = 0
 let cacheHealthTimer = null
 let chConfigOpen = false
+let panelDisposed = false
+let collapsedSections = new Set()
+let collapseMutationSeq = 0
+let pendingCollapseMutations = 0
 const cleanupCallbacks = []
 const pageMountedAt = Date.now()
 
@@ -899,7 +944,13 @@ function applyStaticTranslations() {
         ? optimisticCustomSections
         : lastState?.config?.statusBarSections
     syncSectionPills(displayPreset, displaySections, activeLang)
+    const controlsSummaryEl = el('controlsSummary')
+    if (controlsSummaryEl) {
+      const scope = lastState?.config?.tokenScope || 'session'
+      setTextIfChanged(controlsSummaryEl, I18N.formatControlsSummary(scope, displayPreset, activeLang))
+    }
   }
+  applyCollapsedSectionsUi()
 
   const mainTabs = el('mainTabs')
   if (mainTabs) setAttrIfChanged(mainTabs, 'aria-label', d.mainTabsAria)
@@ -2091,13 +2142,19 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
 
   if (!live.enabled || live.status === 'disabled' || live.coldResendTokens <= 0) {
     setStylePropIfChanged(card, 'display', 'none')
-    setClassIfChanged(card, 'card cache-health-card')
+    setClassIfChanged(
+      card,
+      `card cache-health-card${collapsedSections.has('cacheHealth') ? ' is-collapsed' : ''}`
+    )
     if (chConfigOpen) setChConfigEditorOpen(false)
     return live
   }
 
   setStylePropIfChanged(card, 'display', 'flex')
-  setClassIfChanged(card, `card cache-health-card state-${live.status}`)
+  setClassIfChanged(
+    card,
+    `card cache-health-card state-${live.status}${collapsedSections.has('cacheHealth') ? ' is-collapsed' : ''}`
+  )
 
   const pill = el('chStatusPill')
   if (pill) setClassIfChanged(pill, `ch-pill state-${live.status}`)
@@ -2291,6 +2348,7 @@ function stopCacheHealthTimer() {
 }
 
 function shouldRunCacheHealthTimer() {
+  if (panelDisposed) return false
   if (activeMainTab !== 'live') return false
   if (document.hidden || document.visibilityState === 'hidden') return false
   if (
@@ -2342,6 +2400,9 @@ function createTurnRowEl() {
   const tokVal = document.createElement('span')
   const cacheSpan = document.createElement('span')
   cacheSpan.className = 'muted'
+  const deltaBadge = document.createElement('span')
+  deltaBadge.className = 'turn-delta-badge'
+  deltaBadge.style.display = 'none'
   const reasBadge = document.createElement('span')
   reasBadge.className = 'turn-reas-badge'
   reasBadge.style.display = 'none'
@@ -2350,6 +2411,7 @@ function createTurnRowEl() {
   coldBadge.style.display = 'none'
   tokWrap.appendChild(tokVal)
   tokWrap.appendChild(cacheSpan)
+  tokWrap.appendChild(deltaBadge)
   tokWrap.appendChild(reasBadge)
   tokWrap.appendChild(coldBadge)
 
@@ -2363,7 +2425,18 @@ function createTurnRowEl() {
   row.appendChild(ttftSpan)
   row.appendChild(tpsSpan)
 
-  row._refs = { liveDot, idxText, tokVal, cacheSpan, reasBadge, coldBadge, ttftSpan, tpsSpan }
+  row._refs = {
+    liveDot,
+    idxText,
+    tokWrap,
+    tokVal,
+    cacheSpan,
+    deltaBadge,
+    reasBadge,
+    coldBadge,
+    ttftSpan,
+    tpsSpan
+  }
   return row
 }
 
@@ -2424,6 +2497,34 @@ function renderTurns(session, d) {
       setTextIfChanged(r.idxText, `#${t.turnIndex}`)
       setTextIfChanged(r.tokVal, `${fmtTokens(total)} `)
       setTextIfChanged(r.cacheSpan, `· ${I18N.formatCacheShort(cp, activeLang)}`)
+      const delta =
+        typeof t.contextDeltaTokens === 'number' && Number.isFinite(t.contextDeltaTokens)
+          ? t.contextDeltaTokens
+          : null
+      if (delta != null && Math.abs(delta) >= 10_000) {
+        const signedStr = fmtSignedTokens(delta)
+        const deltaCls =
+          delta >= 30_000
+            ? 'turn-delta-badge is-surge'
+            : delta <= -10_000
+              ? 'turn-delta-badge is-shrink'
+              : 'turn-delta-badge is-grow'
+        setStylePropIfChanged(r.deltaBadge, 'display', 'inline-flex')
+        setClassIfChanged(r.deltaBadge, deltaCls)
+        setTextIfChanged(r.deltaBadge, signedStr)
+        setTitleIfChanged(r.deltaBadge, I18N.formatTurnDeltaTitle(delta, signedStr, activeLang))
+        setTitleIfChanged(r.tokWrap, '')
+      } else {
+        setStylePropIfChanged(r.deltaBadge, 'display', 'none')
+        if (delta != null && delta !== 0) {
+          setTitleIfChanged(
+            r.tokWrap,
+            I18N.formatTurnDeltaTitle(delta, fmtSignedTokens(delta), activeLang)
+          )
+        } else {
+          setTitleIfChanged(r.tokWrap, '')
+        }
+      }
       const turnReas = Math.max(0, t.reasoning || 0)
       if (turnReas > 0) {
         const rp = calcReasoningPct(t.output, turnReas)
@@ -2599,8 +2700,105 @@ function syncSectionPills(preset, customSections, lang) {
   }
 }
 
+function persistCollapsedSectionsLocal(list) {
+  try {
+    localStorage.setItem(COLLAPSED_STORAGE_LOCAL_KEY, JSON.stringify(list))
+  } catch {
+    /* ignore storage failures in sandboxed frames */
+  }
+}
+
+function loadCollapsedSectionsLocal() {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_STORAGE_LOCAL_KEY)
+    if (!raw) return []
+    return normalizeCollapsedSectionsUi(JSON.parse(raw))
+  } catch {
+    return []
+  }
+}
+
+function applyCollapsedSectionsUi() {
+  const hint = I18N.dict(activeLang).collapseSectionHint
+  for (const secId of COLLAPSIBLE_SECTIONS) {
+    const meta = COLLAPSE_SECTION_DOM[secId]
+    if (!meta) continue
+    const isCollapsed = collapsedSections.has(secId)
+    const card = el(meta.cardId)
+    if (card && card.classList) {
+      card.classList.toggle('is-collapsed', isCollapsed)
+    }
+    const btn = el(meta.btnId)
+    if (btn) {
+      setAttrIfChanged(btn, 'aria-expanded', isCollapsed ? 'false' : 'true')
+      setTitleIfChanged(btn, hint)
+      const chevron = typeof btn.querySelector === 'function' ? btn.querySelector('.collapse-chevron') : null
+      if (chevron) setTextIfChanged(chevron, isCollapsed ? '▸' : '▾')
+    }
+  }
+}
+
+async function toggleCollapsedSection(secId, forceCollapsed) {
+  if (!COLLAPSIBLE_SECTIONS.includes(secId)) return
+  const nextCollapsed =
+    typeof forceCollapsed === 'boolean' ? forceCollapsed : !collapsedSections.has(secId)
+  const prevCollapsed = collapsedSections.has(secId)
+  if (nextCollapsed === prevCollapsed) return
+
+  if (nextCollapsed) collapsedSections.add(secId)
+  else collapsedSections.delete(secId)
+  const ordered = COLLAPSIBLE_SECTIONS.filter((s) => collapsedSections.has(s))
+  persistCollapsedSectionsLocal(ordered)
+  applyCollapsedSectionsUi()
+
+  if (!bridge.canRequest()) return
+  const seq = ++collapseMutationSeq
+  pendingCollapseMutations++
+  try {
+    const updated = await bridge.request('setCollapsedSections', { collapsedSections: ordered })
+    if (seq === collapseMutationSeq && updated) {
+      render(updated, { immediate: true, preserveClockOffset: true })
+    }
+  } catch {
+    /* keep local UI collapse state even if host storage write failed transiently */
+  } finally {
+    pendingCollapseMutations = Math.max(0, pendingCollapseMutations - 1)
+  }
+}
+
+function getCollapsedSections() {
+  return COLLAPSIBLE_SECTIONS.filter((s) => collapsedSections.has(s))
+}
+
+function renderContextWindowRow(session, lang) {
+  const row = el('contextWindowRow')
+  if (!row) return
+  const limit =
+    session && typeof session.contextWindowTokens === 'number' && Number.isFinite(session.contextWindowTokens)
+      ? session.contextWindowTokens
+      : 0
+  const used = limit >= 1024 ? computeSessionUsedContextTokens(session) : 0
+  if (!session || limit < 1024 || used <= 0) {
+    setStylePropIfChanged(row, 'display', 'none')
+    setClassIfChanged(row, 'ctx-window-row')
+    setTitleIfChanged(row, '')
+    return
+  }
+  const pct = Math.round((used / limit) * 100)
+  const barPct = Math.min(100, Math.max(1, pct))
+  const usedStr = fmtTokens(used)
+  const limitStr = fmtTokens(limit)
+  const cls =
+    pct >= 85 ? 'ctx-window-row is-danger' : pct >= 75 ? 'ctx-window-row is-warn' : 'ctx-window-row'
+  setStylePropIfChanged(row, 'display', 'flex')
+  setClassIfChanged(row, cls)
+  setTitleIfChanged(row, I18N.formatContextWindowTitle(usedStr, limitStr, pct, lang))
+  setTextIfChanged(el('contextWindowVal'), I18N.formatContextWindowUsage(usedStr, limitStr, pct))
+  setStylePropIfChanged(el('contextWindowFill'), 'width', `${barPct}%`)
+}
+
 function render(state, opts = {}) {
-  if (!state) return
+  if (!state || panelDisposed) return
   if (
     !opts.forceStateSeq &&
     typeof state.stateSeq === 'number' &&
@@ -2643,6 +2841,13 @@ function render(state, opts = {}) {
   const lang = activeLang
   const d = I18N.dict(lang)
   syncModeButtons(state.config)
+
+  if (Array.isArray(state.collapsedSections) && pendingCollapseMutations === 0) {
+    const normalized = normalizeCollapsedSectionsUi(state.collapsedSections)
+    collapsedSections = new Set(normalized)
+    persistCollapsedSectionsLocal(normalized)
+  }
+  applyCollapsedSectionsUi()
 
   if (!initialTabApplied) {
     initialTabApplied = true
@@ -2691,6 +2896,10 @@ function render(state, opts = {}) {
     }
   }
   syncSectionPills(preset, sectionsForUi, lang)
+  const controlsSummaryEl = el('controlsSummary')
+  if (controlsSummaryEl) {
+    setTextIfChanged(controlsSummaryEl, I18N.formatControlsSummary(scope, preset, lang))
+  }
 
   const { tokens, cachePct } = pickScope(s, scope)
   const heroDuration = 260
@@ -2767,6 +2976,7 @@ function render(state, opts = {}) {
       el('sessionCwd'),
       s.cwd ? (s.branch ? `${s.cwd} (${s.branch})` : s.cwd) : ''
     )
+    renderContextWindowRow(s, lang)
 
     tweener.setNumber('sInput', el('sInput'), s.totals.input || 0, (v) => fmtTokens(v), {
       duration: 260,
@@ -2854,6 +3064,7 @@ function render(state, opts = {}) {
     setTextIfChanged(el('sAvg'), '--')
     setTitleIfChanged(el('sAvg'), '')
     setTextIfChanged(el('turnSummary'), '')
+    renderContextWindowRow(null, lang)
     renderTurns(null, d)
   }
 
@@ -2981,6 +3192,7 @@ function setupThemeListeners() {
 }
 
 function disposePanel() {
+  panelDisposed = true
   tweener.dispose()
   stopCacheHealthTimer()
   if (launchFeedbackTimer) {
@@ -3024,14 +3236,18 @@ window.TurnMetricsUI = {
   setHistorySub,
   applyPanelTheme,
   applyPanelLanguage,
+  toggleCollapsedSection,
+  getCollapsedSections,
   tweener,
   disposePanel
 }
 
 async function init() {
+  collapsedSections = new Set(loadCollapsedSectionsLocal())
   const hostLocaleReady = setupLanguageListeners()
   setupThemeListeners()
   setupHeatmapInteractions()
+  applyCollapsedSectionsUi()
 
   if (typeof document.addEventListener === 'function') {
     const onVisChange = () => {
@@ -3392,8 +3608,22 @@ async function init() {
   const chConfigBtn = el('chConfigBtn')
   if (chConfigBtn) {
     chConfigBtn.addEventListener('click', () => {
-      setChConfigEditorOpen(!chConfigOpen)
+      const nextOpen = !chConfigOpen
+      if (nextOpen && collapsedSections.has('cacheHealth')) {
+        void toggleCollapsedSection('cacheHealth', false)
+      }
+      setChConfigEditorOpen(nextOpen)
     })
+  }
+
+  for (const secId of COLLAPSIBLE_SECTIONS) {
+    const meta = COLLAPSE_SECTION_DOM[secId]
+    const btn = meta ? el(meta.btnId) : null
+    if (btn) {
+      btn.addEventListener('click', () => {
+        void toggleCollapsedSection(secId)
+      })
+    }
   }
 
   const chSaveBtn = el('chSaveBtn')
