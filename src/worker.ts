@@ -727,6 +727,13 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (fhSource) {
         recordKnownProvider(focusedHint.providerSessionId, fhSource)
         recordKnownProvider(focusedHint.orcaSessionId, fhSource)
+        if (focusedHint.terminalId) {
+          for (const a of rawAgents) {
+            if (a.terminalId === focusedHint.terminalId && a.sessionId) {
+              recordKnownProvider(a.sessionId, fhSource)
+            }
+          }
+        }
       }
     }
     for (const a of rawAgents) recordKnownProvider(a.sessionId, a.source)

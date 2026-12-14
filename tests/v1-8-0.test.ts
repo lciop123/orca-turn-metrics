@@ -3645,3 +3645,114 @@ test('Polish Medium #3: single-pass <USER_REQUEST> scan handles Turkish İ UTF-1
   assert.ok(out && out.startsWith('note <USER_REQUEST>'))
   assert.ok(elapsedMs < 50, `4k repeated unclosed <USER_REQUEST> must run in <50ms (took ${elapsedMs.toFixed(1)}ms)`)
 })
+
+test('Final tiny Medium: focusedHint {agent, terminalId} associates provider with matching untagged agents.list terminal before building scoped buckets', async () => {
+  await withTempDir(async (dir) => {
+    clearGeminiCache()
+    const now = Date.now()
+    const sharedId = 'focused-term-reconcile-4455'
+    const chatsDir = path.join(dir, '.gemini', 'tmp', 'p', 'chats')
+    fs.mkdirSync(chatsDir, { recursive: true })
+    const gemFile = path.join(chatsDir, `session-2026-01-01T00-00-${sharedId}.json`)
+    const recentTs = now - 11_000
+    fs.writeFileSync(
+      gemFile,
+      JSON.stringify({
+        sessionId: sharedId,
+        messages: [
+          { type: 'user', content: 'Gemini session', timestamp: new Date(recentTs - 1000).toISOString() },
+          { type: 'gemini', model: 'gemini-2.5-pro', timestamp: new Date(recentTs).toISOString(), tokens: { input: 500, output: 80 } }
+        ]
+      }),
+      'utf8'
+    )
+    fs.utimesSync(gemFile, recentTs / 1000, recentTs / 1000)
+
+    const prevHome = process.env.HOME
+    const prevUserProfile = process.env.USERPROFILE
+    process.env.HOME = dir
+    process.env.USERPROFILE = dir
+    const rpcHandlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+    try {
+      activate({
+        log: () => undefined,
+        settings: {
+          get: async () => ({
+            enableAntigravity: false,
+            enableClaude: false,
+            enableCodex: true,
+            enableOpenCode: false,
+            enableGemini: true,
+            enablePi: false,
+            enableHermes: false
+          }),
+          set: async () => undefined,
+          onDidChange: () => ({ dispose() {} })
+        },
+        storage: {
+          get: async () => [],
+          set: async () => undefined,
+          onDidChange: () => ({ dispose() {} })
+        },
+        panels: {
+          post: () => undefined,
+          handle: (name: string, fn: any) => {
+            rpcHandlers.set(name, fn)
+            return { dispose() {} }
+          }
+        },
+        commands: { register: () => ({ dispose() {} }) },
+        events: { on: () => ({ dispose() {} }) },
+        host: {
+          has: (m: string) =>
+            m === 'workspace.readContext' || m === 'workspace.list' || m === 'agents.list',
+          call: async (m: string) => {
+            if (m === 'workspace.readContext') {
+              // focusedHint carries {agent: 'codex', terminalId} WITHOUT providerSessionId!
+              return {
+                workspaceId: 'ws-ft',
+                displayName: 'FT',
+                activeAgent: { surface: 'terminal', terminalId: 'term-ft-1', agent: 'codex' }
+              }
+            }
+            if (m === 'workspace.list') {
+              return { workspaces: [{ id: 'ws-ft', name: 'FT', path: '/ft' }] }
+            }
+            if (m === 'agents.list') {
+              // Untagged working row matching terminalId with sessionId!
+              return {
+                agents: [
+                  {
+                    workspaceId: 'ws-ft',
+                    terminalId: 'term-ft-1',
+                    sessionId: sharedId,
+                    agent: null,
+                    state: 'working'
+                  }
+                ]
+              }
+            }
+            return null
+          }
+        }
+      } as any)
+
+      const state = (await rpcHandlers.get('getState')!()) as MetricsStatePayload
+      assert.equal(state.active, null, 'Focused Codex terminal must NOT select Gemini session sharing same ID')
+      assert.equal(state.followMode, 'empty-chat')
+      const gemInList = state.sessions.find((s) => s.source === 'gemini' && s.sessionId === sharedId)
+      assert.ok(gemInList)
+      assert.equal(
+        gemInList.running,
+        false,
+        'focusedHint.agent must scope matching untagged terminal sessionId so Gemini is never marked running'
+      )
+    } finally {
+      deactivate()
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = prevUserProfile
+    }
+  })
+})
