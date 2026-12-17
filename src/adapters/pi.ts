@@ -108,6 +108,7 @@ interface PiParseState {
   openTurnStartMs: number
   openTurnIndex: number
   turnUserTs: Map<number, number>
+  turnEndTs: Map<number, number>
   steps: RawStep[]
 }
 
@@ -138,6 +139,7 @@ function createPiState(filePath: string): PiParseState {
     openTurnStartMs: 0,
     openTurnIndex: 0,
     turnUserTs: new Map<number, number>(),
+    turnEndTs: new Map<number, number>(),
     steps: []
   }
 }
@@ -147,6 +149,7 @@ function clonePiState(state: PiParseState): PiParseState {
     ...state,
     aliases: [...state.aliases],
     turnUserTs: new Map(state.turnUserTs),
+    turnEndTs: new Map(state.turnEndTs),
     steps: [...state.steps]
   }
 }
@@ -344,6 +347,13 @@ function feedPiLine(state: PiParseState, line: string): void {
     state.openTurnIndex = 0
   }
 
+  // Retain terminal/assistant timestamps BEFORE the usage gate so zero-usage aborted/error turns
+  // preserve their true turn end timestamp without altering token or tok/s math.
+  if (endTs > 0) {
+    const prevEnd = state.turnEndTs.get(turnIdx) || 0
+    if (endTs > prevEnd) state.turnEndTs.set(turnIdx, endTs)
+  }
+
   if (input + cached + output > 0) {
     // Only use genuine recorded timestamps (never extrapolated endTs - durMs) for wallMs;
     // explicit msg.duration/durationMs is genuine logged timing if timestamps are equal.
@@ -389,8 +399,17 @@ function createPiFamilyCache(source: AgentSource, fallbackLabel: string) {
     feedLine: feedPiLine,
     buildResult: (state, _filePath, mtimeMs) => {
       const turnWallBounds = new Map<number, TurnWallBound>()
-      for (const [tNum, uTs] of state.turnUserTs.entries()) {
-        if (uTs > 0) turnWallBounds.set(tNum, { startedAt: uTs })
+      const allTurnNums = new Set<number>([...state.turnUserTs.keys(), ...state.turnEndTs.keys()])
+      for (const tNum of allTurnNums) {
+        const uTs = state.turnUserTs.get(tNum) || 0
+        const eTs = state.turnEndTs.get(tNum) || 0
+        if (uTs > 0 && eTs > uTs) {
+          turnWallBounds.set(tNum, { startedAt: uTs, endedAt: eTs })
+        } else if (uTs > 0) {
+          turnWallBounds.set(tNum, { startedAt: uTs })
+        } else if (eTs > 0) {
+          turnWallBounds.set(tNum, { endedAt: eTs })
+        }
       }
       const nowMs = Date.now()
       const logOpen = state.openTurnActivityMs > 0 && nowMs - state.openTurnActivityMs < 120_000

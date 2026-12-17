@@ -164,11 +164,11 @@ export class ActiveRuntimeTracker {
 
     const activeTurnElapsedMs = Math.max(0, Math.round(nowMs - startedAt))
 
-    // Prevent double-counting when the active turn's partial steps are already inside `session.activeRuntimeMs`.
+    // Prevent double-counting whenever the active turn's partial wall interval was already
+    // aggregated into `session.activeRuntimeMs` (regardless of whether `latestTurn.live` was set post-aggregation).
     const activeTurnAlreadyCounted = Boolean(
       latestTurn &&
         latestTurn.turnIndex === turnIndex &&
-        !latestTurn.live &&
         latestTurnWall != null &&
         latestTurnWall > 0
     )

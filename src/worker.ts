@@ -87,7 +87,6 @@ const COLLAPSED_SECTIONS_STORAGE_KEY = 'ui.collapsedSections'
 const VALUE_DISPLAY_MODE_STORAGE_KEY = 'ui.valueDisplayMode'
 const PANEL_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'panel')
 const ACTIVE_LIVE_POLL_MS = 1000
-const HOST_WORKING_MAX_STALE_MS = 120_000
 const HOST_RUNTIME_MAX_STALE_MS = 30_000
 
 function sameOrcaWorkspace(a?: string | null, b?: string | null): boolean {
@@ -1297,8 +1296,11 @@ export default function activate(orca: OrcaWorkerApi): void {
             s.latestTurn?.startedAt || 0
           )
           const ageMs = lastAct > 0 ? Math.max(0, scanNowMs - lastAct) : Number.POSITIVE_INFINITY
-          const hostWorking =
-            ageMs < HOST_WORKING_MAX_STALE_MS && matchesScopedSessionIdSet(s, workingPrefixes)
+          // Host-confirmed `state === 'working'` in the scoped workspace is authoritative regardless of
+          // prior log file age (e.g., resuming a session after >120s idle before the new turn flushes).
+          const hostWorking = matchesScopedSessionIdSet(s, workingPrefixes)
+          // Attached tab runtime flags (`agent.listSessions` running:true) stay gated by recency so
+          // long-idle open tabs never falsely look active.
           const hostRuntimeActive =
             ageMs < HOST_RUNTIME_MAX_STALE_MS && matchesScopedSessionIdSet(s, runtimeSessionPrefixes)
           if (hostWorking || hostRuntimeActive) {

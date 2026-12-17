@@ -1961,6 +1961,22 @@ export function buildSessionMetrics(params: {
     })
   }
 
+  // Include valid explicit turn start/end wall bounds even when token usage was absent for that turn
+  // (e.g. Codex task_started -> task_complete without token_count, or aborted zero-usage pi turns).
+  // Token totals, turns[], and tok/s math remain completely unchanged.
+  if (!syntheticSession && params.turnWallBounds) {
+    for (const [tidx, bound] of params.turnWallBounds.entries()) {
+      if (byTurn.has(tidx)) continue
+      if (bound.unreliable) continue
+      if (params.hasLogRunningSignal && params.openTurnIndex === tidx) continue
+      const bStart = typeof bound.startedAt === 'number' && bound.startedAt > 0 ? bound.startedAt : 0
+      const bEnd = typeof bound.endedAt === 'number' && bound.endedAt > 0 ? bound.endedAt : 0
+      if (bStart > 0 && bEnd > bStart && bEnd - bStart <= MAX_TURN_WALL_MS) {
+        completedTurnWalls.push({ turnIndex: tidx, interval: [bStart, bEnd] })
+      }
+    }
+  }
+
   // Aggregate active runtime across ALL completed reliable turns BEFORE truncating `turns` to 30.
   const timedTurnCount = completedTurnWalls.length
   const allIntervals: Array<[number, number]> = []
@@ -2309,7 +2325,7 @@ export function buildSessionMetrics(params: {
     activeRuntimeMs,
     priorActiveRuntimeMs,
     timedTurnCount,
-    runtimeTurnCount: effectiveTurnCount,
+    runtimeTurnCount: Math.max(effectiveTurnCount, timedTurnCount),
     ...(params.openTurnStartedAt && params.openTurnStartedAt > 0
       ? { openTurnStartedAt: params.openTurnStartedAt }
       : {}),

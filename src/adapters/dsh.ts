@@ -147,7 +147,13 @@ function readDshText(filePath: string): string | null {
 
 const dshCache = new LruCache<
   string,
-  { sig: string; openTurnStartMs: number; openTurnIndex: number; session: SessionMetrics | null }
+  {
+    sig: string
+    openTurnStartMs: number
+    openTurnActivityMs: number
+    openTurnIndex: number
+    session: SessionMetrics | null
+  }
 >(150)
 const dshDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const dshInternalIdIndex = new InternalFileIdIndex(2048)
@@ -158,8 +164,23 @@ export function clearDshCache(): void {
   dshInternalIdIndex.clear()
 }
 
-function isDshRunning(updatedAt: number, openTurnStartMs: number, nowMs = Date.now()): boolean {
-  if (openTurnStartMs > 0 && nowMs - openTurnStartMs < 120_000) return true
+function isDshOpenTurnActive(
+  openTurnStartMs: number,
+  openTurnActivityMs: number,
+  nowMs = Date.now()
+): boolean {
+  if (openTurnStartMs <= 0) return false
+  const activityMs = Math.max(openTurnActivityMs, openTurnStartMs)
+  return activityMs > 0 && nowMs - activityMs < 120_000
+}
+
+function isDshRunning(
+  updatedAt: number,
+  openTurnStartMs: number,
+  openTurnActivityMs: number,
+  nowMs = Date.now()
+): boolean {
+  if (isDshOpenTurnActive(openTurnStartMs, openTurnActivityMs, nowMs)) return true
   return updatedAt > 0 && nowMs - updatedAt < 8000
 }
 
@@ -170,10 +191,12 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
   const hit = dshCache.get(filePath)
   if (hit && hit.sig === sig) {
     const nowMs = Date.now()
-    const logOpen = Boolean(hit.openTurnStartMs > 0 && nowMs - hit.openTurnStartMs < 120_000)
+    const logOpen = isDshOpenTurnActive(hit.openTurnStartMs, hit.openTurnActivityMs, nowMs)
     const copy = cloneSessionMetrics(
       hit.session,
-      hit.session ? isDshRunning(hit.session.updatedAt, hit.openTurnStartMs, nowMs) : undefined
+      hit.session
+        ? isDshRunning(hit.session.updatedAt, hit.openTurnStartMs, hit.openTurnActivityMs, nowMs)
+        : undefined
     )
     if (copy) {
       copy.hasLogRunningSignal = logOpen
@@ -204,6 +227,7 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
   let currentTurn = 0
   let lastEventTs = 0
   let openTurnStartMs = 0
+  let openTurnActivityMs = 0
   let openTurnIndex = 0
   let isSubagent = false
   const stepStartByKey = new Map<string, number>()
@@ -235,6 +259,9 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
     const evType = String(row.type || '')
     const evTime = parseIsoMs(row.time ?? row.timestamp ?? row.createdAt)
     if (evTime > lastEventTs) lastEventTs = evTime
+    if (openTurnStartMs > 0 && evTime > openTurnActivityMs) {
+      openTurnActivityMs = evTime
+    }
     const data =
       row.data && typeof row.data === 'object' && !Array.isArray(row.data)
         ? (row.data as Record<string, unknown>)
@@ -313,6 +340,7 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
       if (evTime > 0) {
         turnStartByNum.set(currentTurn, evTime)
         openTurnStartMs = evTime
+        openTurnActivityMs = evTime
         openTurnIndex = currentTurn
       }
       continue
@@ -324,6 +352,7 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
         turnEndByNum.set(Math.round(tNum), evTime)
       }
       openTurnStartMs = 0
+      openTurnActivityMs = 0
       openTurnIndex = 0
       continue
     }
@@ -460,7 +489,13 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
   }
 
   if (isSubagent) {
-    dshCache.set(filePath, { sig, openTurnStartMs: 0, openTurnIndex: 0, session: null })
+    dshCache.set(filePath, {
+      sig,
+      openTurnStartMs: 0,
+      openTurnActivityMs: 0,
+      openTurnIndex: 0,
+      session: null
+    })
     return null
   }
 
@@ -490,7 +525,7 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
       : undefined
 
   const nowMs = Date.now()
-  const logOpen = Boolean(openTurnStartMs > 0 && nowMs - openTurnStartMs < 120_000)
+  const logOpen = isDshOpenTurnActive(openTurnStartMs, openTurnActivityMs, nowMs)
   const updatedAt = resolveEffectiveUpdatedAt(steps, Math.max(mtimeMs, st.mtimeMs), lastEventTs)
   const session = buildSessionMetrics({
     source: 'dsh',
@@ -505,7 +540,7 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
     model,
     contextWindowTokens: boundContextWindow,
     updatedAt,
-    running: isDshRunning(updatedAt, openTurnStartMs, nowMs),
+    running: isDshRunning(updatedAt, openTurnStartMs, openTurnActivityMs, nowMs),
     turnCount,
     steps,
     turnWallBounds,
@@ -514,7 +549,7 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
     hasLogRunningSignal: logOpen
   })
 
-  dshCache.set(filePath, { sig, openTurnStartMs, openTurnIndex, session })
+  dshCache.set(filePath, { sig, openTurnStartMs, openTurnActivityMs, openTurnIndex, session })
   if (session) {
     dshInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
     for (const a of session.sessionIdAliases || []) {

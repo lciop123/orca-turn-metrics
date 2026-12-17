@@ -9,6 +9,7 @@ import vm from 'node:vm'
 import { DatabaseSync } from 'node:sqlite'
 import { clearAntigravityCache, parseAntigravityFile } from '../src/adapters/antigravity.ts'
 import { clearClaudeCache, parseClaudeFile } from '../src/adapters/claude.ts'
+import { clearCodexCache, parseCodexFile } from '../src/adapters/codex.ts'
 import { buildSessionMetrics, type RawStep } from '../src/adapters/common.ts'
 import { clearCopilotCache, parseCopilotFile } from '../src/adapters/copilot.ts'
 import { clearDshCache, parseDshFile } from '../src/adapters/dsh.ts'
@@ -2821,6 +2822,432 @@ test('v1.11.0 Runtime UI: renders live ticking header, session active runtime wi
       h.dispose()
     }
   }
+})
+
+/* ============================================================================
+ * Runtime Accuracy Regressions (6 Real-Format Fixes on Top of e51f116)
+ * ========================================================================== */
+
+test('v1.11.0 Runtime Fix #1: pi live first-turn tool flush never double-counts elapsed time in cumulative runtime', async () => {
+  await withTempDir((dir) => {
+    const now = Date.now()
+    const t0 = now - 31_555
+    const tFlush = now - 5_000 // 26,555 ms after turn start; still within 120s open-turn window
+    const piFile = path.join(dir, 'pi-tool-flush-dedup.jsonl')
+    fs.writeFileSync(
+      piFile,
+      [
+        JSON.stringify({ type: 'session', id: 'pi-tool-dedup-1', cwd: '/proj/pi' }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(t0).toISOString(),
+          message: { role: 'user', content: 'Inspect files', timestamp: t0 }
+        }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(tFlush).toISOString(),
+          message: {
+            role: 'assistant',
+            model: 'claude-sonnet-4-5',
+            stopReason: 'toolUse',
+            timestamp: t0 + 1_000,
+            duration: 25_555,
+            usage: { input: 3000, cacheRead: 1000, output: 300, totalTokens: 4300 }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    clearPiCache()
+    const sess = parsePiFile(piFile, tFlush)!
+    assert.ok(sess)
+    assert.equal(sess.hasLogRunningSignal, true)
+    assert.equal(sess.openTurnStartedAt, t0)
+    assert.equal(sess.openTurnIndex, 1)
+    assert.equal(sess.latestTurn?.live, true)
+    assert.equal(sess.latestTurn?.wallMs, 26_555)
+
+    const tracker = new ActiveRuntimeTracker()
+    const live = tracker.resolve(sess, { hostWorking: false, nowMs: now })
+    assert.equal(live.active, true)
+    assert.equal(live.source, 'log')
+    assert.equal(live.turnIndex, 1)
+    assert.equal(live.activeTurnElapsedMs, 31_555)
+    assert.equal(live.completedRuntimeMs, null, 'first live turn must NOT be counted as prior completed runtime')
+    assert.equal(
+      live.sessionActiveRuntimeMs,
+      31_555,
+      'must equal 31,555 ms (NOT 58,110 ms double-counted!)'
+    )
+  })
+})
+
+test('v1.11.0 Runtime Fix #2: Claude keeps open turn alive across tool_use and tool_result until final end_turn', async () => {
+  await withTempDir((dir) => {
+    const now = Date.now()
+    const t0 = now - 15_952
+    const tToolUse = t0 + 4_500
+    const tToolRes = t0 + 11_000
+    const claudeFile = path.join(dir, 'claude-tool-use-open.jsonl')
+    const baseLines = [
+      JSON.stringify({
+        type: 'user',
+        sessionId: 'cl-open-1',
+        cwd: '/proj/cl',
+        timestamp: new Date(t0).toISOString(),
+        message: { role: 'user', content: 'Run full diagnostics' }
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'cl-open-1',
+        timestamp: new Date(tToolUse).toISOString(),
+        message: {
+          id: 'msg-tool-1',
+          model: 'claude-sonnet-4-5',
+          stop_reason: 'tool_use',
+          content: [{ type: 'tool_use', id: 'tu-1', name: 'bash', input: { cmd: 'npm test' } }],
+          usage: { input_tokens: 2000, cache_read_input_tokens: 4000, output_tokens: 180 }
+        }
+      })
+    ]
+    fs.writeFileSync(claudeFile, baseLines.join('\n') + '\n', 'utf8')
+    clearClaudeCache()
+    const midTool = parseClaudeFile(claudeFile, tToolUse)!
+    assert.ok(midTool)
+    assert.equal(midTool.hasLogRunningSignal, true, 'Claude turn MUST remain open after tool_use')
+    assert.equal(midTool.openTurnStartedAt, t0)
+    assert.equal(midTool.openTurnIndex, 1)
+
+    const tracker = new ActiveRuntimeTracker()
+    const liveMid = tracker.resolve(midTool, { hostWorking: true, nowMs: now })
+    assert.equal(liveMid.active, true)
+    assert.equal(liveMid.source, 'log', 'must stay log-anchored on turn 1 instead of resetting to Observed turn 2 at 0s')
+    assert.equal(liveMid.turnIndex, 1)
+    assert.equal(liveMid.activeTurnElapsedMs, 15_952)
+    assert.equal(liveMid.sessionActiveRuntimeMs, 15_952)
+
+    // Tool result arrives: turn 1 stays open and anchored at t0
+    fs.appendFileSync(
+      claudeFile,
+      JSON.stringify({
+        type: 'user',
+        sessionId: 'cl-open-1',
+        timestamp: new Date(tToolRes).toISOString(),
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-1', content: 'all ok' }] }
+      }) + '\n',
+      'utf8'
+    )
+    const afterRes = parseClaudeFile(claudeFile, tToolRes)!
+    assert.equal(afterRes.hasLogRunningSignal, true)
+    assert.equal(afterRes.openTurnStartedAt, t0)
+    assert.equal(afterRes.openTurnIndex, 1)
+
+    // Final assistant reply closes the turn cleanly
+    const tFinal = now + 2_000
+    fs.appendFileSync(
+      claudeFile,
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'cl-open-1',
+        timestamp: new Date(tFinal).toISOString(),
+        message: {
+          id: 'msg-final-2',
+          model: 'claude-sonnet-4-5',
+          stop_reason: 'end_turn',
+          content: [{ type: 'text', text: 'Diagnostics passed.' }],
+          usage: { input_tokens: 2400, cache_read_input_tokens: 4000, output_tokens: 220 }
+        }
+      }) + '\n',
+      'utf8'
+    )
+    const done = parseClaudeFile(claudeFile, tFinal)!
+    assert.equal(done.hasLogRunningSignal, false)
+    assert.equal(done.turns[0].wallMs, tFinal - t0)
+    assert.equal(done.activeRuntimeMs, tFinal - t0)
+  })
+})
+
+test('v1.11.0 Runtime Fix #3: DSH ages open turns by latest step activity so >140s multi-step turns stay alive', async () => {
+  await withTempDir((dir) => {
+    const now = Date.now()
+    const t0 = now - 143_592 // > 120s since turn/start!
+    const tStep2 = now - 6_000 // fresh step activity 6s ago
+    const dshFile = path.join(dir, 'dsh-long-open.jsonl')
+    fs.writeFileSync(
+      dshFile,
+      [
+        JSON.stringify({ type: 'session', id: 'dsh-long-1', cwd: '/proj/dsh', time: new Date(t0 - 1000).toISOString() }),
+        JSON.stringify({ type: 'turn/start', time: new Date(t0).toISOString(), data: { turn: 1 } }),
+        JSON.stringify({ type: 'step/start', time: new Date(t0 + 2_000).toISOString(), data: { turn: 1, step: 1 } }),
+        JSON.stringify({
+          type: 'assistant/message',
+          time: new Date(t0 + 15_000).toISOString(),
+          data: {
+            turn: 1,
+            step: 1,
+            message: { source: { provider: 'deepseek', model: 'deepseek-reasoner' } },
+            usage: { inputTokens: 1500, cacheReadTokens: 1000, outputTokens: 200, totalTokens: 2700 }
+          }
+        }),
+        JSON.stringify({ type: 'step/start', time: new Date(tStep2).toISOString(), data: { turn: 1, step: 2 } })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    clearDshCache()
+
+    // Fresh parse AND cache hit must both keep turn 1 open at 143,592 ms!
+    for (const pass of ['fresh', 'cached'] as const) {
+      const sess = parseDshFile(dshFile, tStep2)!
+      assert.ok(sess, `${pass} parse must succeed`)
+      assert.equal(sess.hasLogRunningSignal, true, `${pass}: active DSH turn at 143.6s with fresh step must stay open`)
+      assert.equal(sess.openTurnStartedAt, t0)
+      assert.equal(sess.openTurnIndex, 1)
+
+      const tracker = new ActiveRuntimeTracker()
+      const live = tracker.resolve(sess, { hostWorking: true, nowMs: now })
+      assert.equal(live.active, true)
+      assert.equal(live.source, 'log')
+      assert.equal(live.turnIndex, 1, `${pass}: must NOT reset to turn 2 at 0s`)
+      assert.equal(live.activeTurnElapsedMs, 143_592)
+      assert.equal(live.sessionActiveRuntimeMs, 143_592)
+    }
+  })
+})
+
+test('v1.11.0 Runtime Fix #4: worker honors host-confirmed working for Observed live timer at 60s, 121s, and 300s idle (without faking when idle)', async () => {
+  await withTempDir(async (dir) => {
+    const piDir = path.join(dir, 'pi-sessions')
+    fs.mkdirSync(piDir, { recursive: true })
+    const sessId = 'pinned-idle-resume-1'
+    const piFile = path.join(piDir, `${sessId}.jsonl`)
+
+    for (const idleSec of [60, 121, 300]) {
+      const now = Date.now()
+      const lastTurnEnd = now - idleSec * 1000
+      fs.writeFileSync(
+        piFile,
+        [
+          JSON.stringify({ type: 'session', id: sessId, cwd: '/proj/pinned' }),
+          JSON.stringify({
+            type: 'message',
+            timestamp: new Date(lastTurnEnd - 5_000).toISOString(),
+            message: { role: 'user', content: 'Previous turn', timestamp: lastTurnEnd - 5_000 }
+          }),
+          JSON.stringify({
+            type: 'message',
+            timestamp: new Date(lastTurnEnd).toISOString(),
+            message: {
+              role: 'assistant',
+              model: 'claude-sonnet-4-5',
+              stopReason: 'stop',
+              timestamp: lastTurnEnd - 4_000,
+              duration: 4_000,
+              usage: { input: 1000, cacheRead: 2000, output: 150, totalTokens: 3150 }
+            }
+          })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+      fs.utimesSync(piFile, lastTurnEnd / 1000, lastTurnEnd / 1000)
+      clearPiCache()
+
+      let hostAgentState: 'working' | 'waiting' = 'working'
+      const rpcHandlers = new Map<string, (input: any) => Promise<any>>()
+      const mockOrca: any = {
+        api: { major: 1, minor: 10 },
+        settings: {
+          get: async () => ({
+            language: 'en',
+            piSessionsPath: piDir,
+            enableAntigravity: false,
+            enableClaude: false,
+            enableCodex: false,
+            enableOpenCode: false,
+            enableGemini: false,
+            enablePi: true,
+            enableHermes: false,
+            enableDsh: false,
+            enableZcode: false,
+            enableCopilot: false,
+            enableOmp: false,
+            enablePrimeAgent: false,
+            enableOpenClaw: false,
+            enableQoder: false,
+            enableKimi: false,
+            enableMuse: false,
+            enableDevin: false,
+            enableJcode: false,
+            enableDroid: false,
+            enableQwenCode: false
+          }),
+          set: async () => undefined,
+          onDidChange: () => ({ dispose() {} })
+        },
+        panels: {
+          handle: (name: string, fn: (input: any) => Promise<any>) => {
+            rpcHandlers.set(name, fn)
+            return { dispose() {} }
+          },
+          post: () => undefined
+        },
+        commands: { register: () => ({ dispose() {} }) },
+        events: { on: () => ({ dispose() {} }) },
+        host: {
+          has: (m: string) =>
+            m === 'workspace.readContext' || m === 'agents.list' || m === 'statusBar.update',
+          call: async (method: string) => {
+            if (method === 'workspace.readContext') {
+              return { workspaceId: 'ws-pin', displayName: 'pinned' }
+            }
+            if (method === 'agents.list') {
+              return {
+                agents: [
+                  { sessionId: sessId, workspaceId: 'ws-pin', agent: 'pi', state: hostAgentState }
+                ]
+              }
+            }
+            return { ok: true }
+          }
+        },
+        log: () => undefined
+      }
+
+      activate(mockOrca)
+      try {
+        const pinSession = rpcHandlers.get('pinSession')!
+        const refresh = rpcHandlers.get('refresh')!
+        await refresh(undefined)
+        await pinSession({ key: `pi:${sessId}` })
+        const stWorking = (await refresh(undefined)) as MetricsStatePayload
+        assert.equal(stWorking.active?.key, `pi:${sessId}`)
+        assert.equal(
+          stWorking.liveRuntime?.active,
+          true,
+          `host-confirmed working MUST track Observed timer after ${idleSec}s idle`
+        )
+        assert.equal(stWorking.liveRuntime?.source, 'observed')
+        assert.equal(stWorking.liveRuntime?.turnIndex, 2)
+
+        // When host transitions back to waiting, stopwatch MUST stop immediately
+        hostAgentState = 'waiting'
+        const stWaiting = (await refresh(undefined)) as MetricsStatePayload
+        assert.equal(stWaiting.liveRuntime?.active, false, `must stop immediately when host is waiting (${idleSec}s)`)
+      } finally {
+        deactivate()
+      }
+    }
+  })
+})
+
+test('v1.11.0 Runtime Fix #5: explicit Codex task_started -> task_complete intervals count toward activeRuntimeMs even without token_count usage', async () => {
+  await withTempDir((dir) => {
+    const t0 = Date.UTC(2026, 11, 17, 13, 0, 0)
+    const codexFile = path.join(dir, 'codex-zero-usage-bounds.jsonl')
+    fs.writeFileSync(
+      codexFile,
+      [
+        JSON.stringify({ type: 'session_meta', timestamp: new Date(t0).toISOString(), payload: { id: 'cdx-bounds-1', cwd: '/proj/cdx' } }),
+        // Turn 1: has token_count usage, wall = 10,000 ms
+        JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 1_000).toISOString(), payload: { type: 'task_started' } }),
+        JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 1_050).toISOString(), payload: { type: 'user_message', message: 'Turn 1' } }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: new Date(t0 + 6_000).toISOString(),
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 200, reasoning_output_tokens: 0 },
+              total_token_usage: { input_tokens: 2000, cached_input_tokens: 1000, output_tokens: 200, reasoning_output_tokens: 0 }
+            }
+          }
+        }),
+        JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 11_000).toISOString(), payload: { type: 'task_complete' } }),
+        // Turn 2: explicit task_started -> task_complete WITHOUT any token_count event! wall = 25,000 ms
+        JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 60_000).toISOString(), payload: { type: 'task_started' } }),
+        JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 85_000).toISOString(), payload: { type: 'task_complete' } }),
+        // Turn 3: has token_count usage, wall = 15,000 ms
+        JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 120_000).toISOString(), payload: { type: 'task_started' } }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: new Date(t0 + 130_000).toISOString(),
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: { input_tokens: 2500, cached_input_tokens: 1200, output_tokens: 300, reasoning_output_tokens: 0 },
+              total_token_usage: { input_tokens: 4500, cached_input_tokens: 2200, output_tokens: 500, reasoning_output_tokens: 0 }
+            }
+          }
+        }),
+        JSON.stringify({ type: 'event_msg', timestamp: new Date(t0 + 135_000).toISOString(), payload: { type: 'task_complete' } })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    clearCodexCache()
+    const sess = parseCodexFile(codexFile, t0 + 135_000)!
+    assert.ok(sess)
+    assert.equal(sess.turnCount, 3)
+    // Active runtime MUST include Turn 1 (10s) + Turn 2 (25s, zero-usage) + Turn 3 (15s) = 50,000 ms!
+    assert.equal(sess.activeRuntimeMs, 50_000)
+    assert.equal(sess.timedTurnCount, 3)
+    assert.equal(sess.runtimeTurnCount, 3)
+    // Token totals & tok/s math remain strictly unchanged (only turns with real usage!)
+    assert.equal(sess.totals.output, 500)
+    assert.equal(sess.turns.length, 2)
+  })
+})
+
+test('v1.11.0 Runtime Fix #6: pi retains terminal aborted timestamp before usage gate so 440,281 ms turn is not truncated to 9,122 ms', async () => {
+  await withTempDir((dir) => {
+    const t0 = Date.UTC(2026, 11, 17, 14, 0, 0)
+    const piFile = path.join(dir, 'pi-aborted-terminal.jsonl')
+    fs.writeFileSync(
+      piFile,
+      [
+        JSON.stringify({ type: 'session', id: 'pi-abort-1', cwd: '/proj/pi' }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(t0).toISOString(),
+          message: { role: 'user', content: 'Long refactor', timestamp: t0 }
+        }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(t0 + 9_122).toISOString(),
+          message: {
+            role: 'assistant',
+            model: 'claude-sonnet-4-5',
+            stopReason: 'toolUse',
+            timestamp: t0 + 1_122,
+            duration: 8_000,
+            usage: { input: 2000, cacheRead: 1000, output: 200, totalTokens: 3200 }
+          }
+        }),
+        // Terminal aborted entry 440,281 ms after turn start with ZERO token usage!
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(t0 + 440_281).toISOString(),
+          message: {
+            role: 'assistant',
+            model: 'claude-sonnet-4-5',
+            stopReason: 'aborted',
+            timestamp: t0 + 10_000,
+            usage: { input: 0, cacheRead: 0, output: 0, totalTokens: 0 }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    clearPiCache()
+    const sess = parsePiFile(piFile, t0 + 440_281)!
+    assert.ok(sess)
+    assert.equal(sess.turns.length, 1)
+    assert.equal(sess.turns[0].wallMs, 440_281, 'aborted terminal timestamp before usage gate must yield 440,281 ms')
+    assert.equal(sess.activeRuntimeMs, 440_281)
+    assert.equal(sess.hasLogRunningSignal, false)
+    // Pure token & generation speed math MUST remain completely untouched (200 output / 8s = 25 tok/s)!
+    assert.equal(sess.totals.output, 200)
+    assert.equal(sess.turns[0].durMs, 8_000)
+    assert.equal(Math.round(sess.turns[0].tps!), 25)
+  })
 })
 
 /* ============================================================================
