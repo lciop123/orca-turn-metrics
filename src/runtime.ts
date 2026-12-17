@@ -163,7 +163,9 @@ export class ActiveRuntimeTracker {
         nowMs - existing.lastActiveAt <= transientGraceMs &&
         session.turnCount <= existing.turnIndex
     )
-    const isGenuinelyActive = hasLogOpenTurn || Boolean(opts.hostWorking) || canKeepTransientGrace
+    const isGenuinelyActive = opts.hostDone
+      ? false
+      : hasLogOpenTurn || Boolean(opts.hostWorking) || canKeepTransientGrace
 
     if (!isGenuinelyActive) {
       this.activeBySession.delete(session.key)
@@ -319,6 +321,156 @@ export class ActiveRuntimeTracker {
         : null
       : baseCompletedMs
 
+    const effectiveTimedTurns = activeTurnAlreadyCounted
+      ? Math.max(0, timedTurnCount - 1)
+      : timedTurnCount
+    const sessionActiveRuntimeMs = (completedRuntimeMs ?? 0) + activeTurnElapsedMs
+
+    return {
+      active: true,
+      sessionKey: session.key,
+      turnIndex,
+      startedAt: displayStartedAt,
+      source,
+      activeTurnElapsedMs,
+      latestTurnWallMs: activeTurnElapsedMs,
+      completedRuntimeMs,
+      sessionActiveRuntimeMs,
+      timedTurnCount: effectiveTimedTurns,
+      totalTurnCount: Math.max(totalCompletedTurns, turnIndex)
+    }
+  }
+
+  /**
+   * Read-only projection for non-poll paths (`getState`, config/UI updates, `pinSession`).
+   * Extrapolates active elapsed time without mutating tracker state, consuming transient poll
+   * grace, or clearing an active anchor.
+   */
+  project(
+    session: SessionMetrics | null | undefined,
+    opts: {
+      hostWorking: boolean
+      hostDone?: boolean
+      fallbackLive?: LiveRuntimeInfo | null
+      nowMs?: number
+    }
+  ): LiveRuntimeInfo {
+    const nowMs =
+      typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now()
+    if (!session) {
+      return {
+        active: false,
+        activeTurnElapsedMs: null,
+        latestTurnWallMs: null,
+        completedRuntimeMs: null,
+        sessionActiveRuntimeMs: null,
+        timedTurnCount: 0,
+        totalTurnCount: 0
+      }
+    }
+
+    const totalCompletedTurns = Math.max(0, session.runtimeTurnCount ?? session.turnCount ?? 0)
+    const timedTurnCount = Math.max(0, session.timedTurnCount ?? 0)
+    const baseCompletedMs =
+      typeof session.activeRuntimeMs === 'number' &&
+      Number.isFinite(session.activeRuntimeMs) &&
+      session.activeRuntimeMs >= 0
+        ? session.activeRuntimeMs
+        : null
+    const latestTurn = session.latestTurn
+    const latestTurnWall =
+      latestTurn &&
+      typeof latestTurn.wallMs === 'number' &&
+      Number.isFinite(latestTurn.wallMs) &&
+      latestTurn.wallMs >= 0
+        ? latestTurn.wallMs
+        : null
+
+    if (opts.hostDone) {
+      return {
+        active: false,
+        sessionKey: session.key,
+        activeTurnElapsedMs: null,
+        latestTurnWallMs: latestTurnWall,
+        completedRuntimeMs: baseCompletedMs,
+        sessionActiveRuntimeMs: baseCompletedMs,
+        timedTurnCount,
+        totalTurnCount: totalCompletedTurns
+      }
+    }
+
+    const existing = this.activeBySession.get(session.key)
+    const fb =
+      opts.fallbackLive &&
+      opts.fallbackLive.active &&
+      (!opts.fallbackLive.sessionKey || opts.fallbackLive.sessionKey === session.key) &&
+      typeof opts.fallbackLive.startedAt === 'number' &&
+      Number.isFinite(opts.fallbackLive.startedAt) &&
+      opts.fallbackLive.startedAt > 0
+        ? opts.fallbackLive
+        : null
+
+    const hasLogOpenTurn = Boolean(
+      session.hasLogRunningSignal &&
+        typeof session.openTurnStartedAt === 'number' &&
+        Number.isFinite(session.openTurnStartedAt) &&
+        session.openTurnStartedAt > 0 &&
+        session.openTurnStartedAt <= nowMs + 5_000 &&
+        nowMs - session.openTurnStartedAt < MAX_TURN_WALL_MS
+    )
+
+    let turnIndex: number
+    let displayStartedAt: number
+    let source: LiveRuntimeSource
+    let floorElapsedMs = 0
+
+    if (existing) {
+      turnIndex = existing.turnIndex
+      displayStartedAt = existing.displayStartedAt
+      source = existing.source
+      floorElapsedMs = existing.maxElapsedMs
+    } else if (fb) {
+      turnIndex = fb.turnIndex ?? Math.max(1, session.turnCount)
+      displayStartedAt = fb.startedAt!
+      source = fb.source ?? 'observed'
+      floorElapsedMs = Math.max(0, fb.activeTurnElapsedMs ?? 0)
+    } else if (hasLogOpenTurn) {
+      turnIndex =
+        typeof session.openTurnIndex === 'number' && session.openTurnIndex > 0
+          ? Math.round(session.openTurnIndex)
+          : Math.max(1, session.turnCount)
+      displayStartedAt = Math.min(nowMs, Math.round(session.openTurnStartedAt!))
+      source = 'log'
+    } else {
+      return {
+        active: false,
+        sessionKey: session.key,
+        activeTurnElapsedMs: null,
+        latestTurnWallMs: latestTurnWall,
+        completedRuntimeMs: baseCompletedMs,
+        sessionActiveRuntimeMs: baseCompletedMs,
+        timedTurnCount,
+        totalTurnCount: totalCompletedTurns
+      }
+    }
+
+    const activeTurnElapsedMs = Math.max(
+      floorElapsedMs,
+      Math.max(0, Math.round(nowMs - displayStartedAt))
+    )
+    const activeTurnAlreadyCounted = Boolean(
+      latestTurn &&
+        latestTurn.turnIndex === turnIndex &&
+        latestTurnWall != null &&
+        latestTurnWall > 0
+    )
+    const completedRuntimeMs = activeTurnAlreadyCounted
+      ? typeof session.priorActiveRuntimeMs === 'number' &&
+        Number.isFinite(session.priorActiveRuntimeMs) &&
+        session.priorActiveRuntimeMs >= 0
+        ? session.priorActiveRuntimeMs
+        : null
+      : baseCompletedMs
     const effectiveTimedTurns = activeTurnAlreadyCounted
       ? Math.max(0, timedTurnCount - 1)
       : timedTurnCount

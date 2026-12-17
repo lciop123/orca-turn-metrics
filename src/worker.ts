@@ -1228,9 +1228,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const nowMs = Date.now()
     const resolvedLanguage = getResolvedLanguage()
     const customRates = getCustomRatesFor(config.customModelRates)
-    const liveRuntime = runtimeTracker.resolve(lastState.active, {
+    const liveRuntime = runtimeTracker.project(lastState.active, {
       hostWorking: Boolean(lastState.active && lastHostWorkingKeys.has(lastState.active.key)),
       hostDone: Boolean(lastState.active && lastHostExplicitDoneKeys.has(lastState.active.key)),
+      fallbackLive: lastState.liveRuntime,
       nowMs
     })
     const cacheHealth = computeCacheHealth(lastState.active, {
@@ -1361,7 +1362,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
           return {
             ...s,
-            running: s.running || hostWorking || hostRuntimeActive
+            running: hostExplicitDone ? false : s.running || hostWorking || hostRuntimeActive
           }
         })
         lastHostWorkingKeys = hostWorkingKeys
@@ -1581,9 +1582,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   const refreshStateFreshness = (state: MetricsStatePayload): MetricsStatePayload => {
     const nowMs = Date.now()
     const customRates = getCustomRatesFor(state.config.customModelRates)
-    const liveRuntime = runtimeTracker.resolve(state.active, {
+    const liveRuntime = runtimeTracker.project(state.active, {
       hostWorking: Boolean(state.active && lastHostWorkingKeys.has(state.active.key)),
       hostDone: Boolean(state.active && lastHostExplicitDoneKeys.has(state.active.key)),
+      fallbackLive: state.liveRuntime,
       nowMs
     })
     const cacheHealth = computeCacheHealth(state.active, {
@@ -1747,9 +1749,10 @@ export default function activate(orca: OrcaWorkerApi): void {
             const nowMs = Date.now()
             const resolvedLanguage = getResolvedLanguage()
             const customRates = getCustomRatesFor(config.customModelRates)
-            const liveRuntime = runtimeTracker.resolve(pinned, {
+            const liveRuntime = runtimeTracker.project(pinned, {
               hostWorking: lastHostWorkingKeys.has(pinned.key),
               hostDone: lastHostExplicitDoneKeys.has(pinned.key),
+              fallbackLive: lastState.active?.key === pinned.key ? lastState.liveRuntime : null,
               nowMs
             })
             const cacheHealth = computeCacheHealth(pinned, {

@@ -4036,6 +4036,346 @@ test('v1.11.0 Panel Monotonic Clock: delayed middle snapshot (6s -> late 7s at t
   }
 })
 
+test('v1.11.0 Runtime Edge #1: explicit host done/cancel immediately overrides stale Antigravity trailing tool-step open signal instead of ticking for 120s', async () => {
+  await withTempDir(async (dir) => {
+    const encodeVarint = (n: number): number[] => {
+      const out: number[] = []
+      let v = BigInt(n)
+      do {
+        let b = Number(v & 0x7fn)
+        v >>= 7n
+        if (v > 0n) b |= 0x80
+        out.push(b)
+      } while (v > 0n)
+      return out
+    }
+    const encodeTsMsg = (ms: number): Buffer => {
+      const sec = Math.floor(ms / 1000)
+      const nanos = Math.round((ms - sec * 1000) * 1e6)
+      return Buffer.from([
+        (1 << 3) | 0,
+        ...encodeVarint(sec),
+        ...(nanos > 0 ? [(2 << 3) | 0, ...encodeVarint(nanos)] : [])
+      ])
+    }
+    const encodeStepMeta = (f: { startMs?: number; firstMs?: number; endMs?: number }): Buffer => {
+      const chunks: Buffer[] = []
+      const add = (num: number, ms?: number) => {
+        if (!ms) return
+        const sub = encodeTsMsg(ms)
+        chunks.push(Buffer.from([(num << 3) | 2, ...encodeVarint(sub.length)]), sub)
+      }
+      add(1, f.startMs)
+      add(6, f.firstMs)
+      add(7, f.endMs)
+      return Buffer.concat(chunks)
+    }
+
+    const convId = '31156a54-cancel-after-tool'
+    const logsDir = path.join(dir, '.gemini', 'antigravity-cli', 'brain', convId, '.system_generated', 'logs')
+    const convDir = path.join(dir, '.gemini', 'antigravity-cli', 'conversations')
+    fs.mkdirSync(logsDir, { recursive: true })
+    fs.mkdirSync(convDir, { recursive: true })
+
+    const now = Date.now()
+    const t0 = now - 21_000 // turn started 21s ago
+    const transcriptPath = path.join(logsDir, 'transcript_full.jsonl')
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: new Date(t0).toISOString(), text: 'Run test' }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-4-neon-high',
+          input_tokens: 4000,
+          cache_read_tokens: 1000,
+          output_tokens: 200,
+          created_at: new Date(t0 + 1_000).toISOString()
+        }),
+        // Trailing tool step logged at 19,796 ms, then user canceled at 21s (no closing PLANNER_RESPONSE written!)
+        JSON.stringify({ step_index: 2, type: 'RUN_COMMAND', created_at: new Date(t0 + 19_796).toISOString() })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    const db = new DatabaseSync(path.join(convDir, `${convId}.db`))
+    db.exec(`
+      CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+    `)
+    db.prepare('INSERT INTO steps VALUES (?, ?)').run(1, encodeStepMeta({ startMs: t0 + 1_000, endMs: t0 + 19_784 }))
+    db.close()
+    clearAntigravityCache()
+
+    const parsed = parseAntigravityFile(transcriptPath, t0 + 19_796)!
+    assert.ok(parsed)
+    assert.equal(parsed.hasLogRunningSignal, true, 'log alone still sees trailing tool step within 120s')
+    assert.equal(parsed.latestTurn?.wallMs, 19_784)
+
+    // 1. Direct tracker check: working at 20s -> explicit hostDone at 21s MUST stop immediately!
+    const tracker = new ActiveRuntimeTracker()
+    const at20 = tracker.resolve(parsed, { hostWorking: true, hostDone: false, nowMs: t0 + 20_000 })
+    assert.equal(at20.active, true)
+    assert.equal(at20.activeTurnElapsedMs, 20_000)
+
+    const at21Done = tracker.resolve(parsed, { hostWorking: false, hostDone: true, nowMs: t0 + 21_000 })
+    assert.equal(at21Done.active, false, 'explicit hostDone MUST immediately override stale trailing tool-step signal')
+    assert.equal(at21Done.activeTurnElapsedMs, null)
+    assert.equal(at21Done.latestTurnWallMs, 19_784)
+    assert.equal(at21Done.sessionActiveRuntimeMs, 19_784)
+
+    // 2. End-to-end worker check: host transitions working -> done -> active.running & liveRuntime.active both false immediately
+    const prevHome = process.env.HOME
+    const prevUserProfile = process.env.USERPROFILE
+    process.env.HOME = dir
+    process.env.USERPROFILE = dir
+    let hostState: 'working' | 'done' = 'working'
+    const rpcHandlers = new Map<string, (input: any) => Promise<any>>()
+    const mockOrca: any = {
+      api: { major: 1, minor: 10 },
+      settings: {
+        get: async () => ({
+          language: 'en',
+          enableAntigravity: true,
+          enableClaude: false,
+          enableCodex: false,
+          enableOpenCode: false,
+          enableGemini: false,
+          enablePi: false,
+          enableHermes: false,
+          enableDsh: false,
+          enableZcode: false,
+          enableCopilot: false,
+          enableOmp: false,
+          enablePrimeAgent: false,
+          enableOpenClaw: false,
+          enableQoder: false,
+          enableKimi: false,
+          enableMuse: false,
+          enableDevin: false,
+          enableJcode: false,
+          enableDroid: false,
+          enableQwenCode: false
+        }),
+        set: async () => undefined,
+        onDidChange: () => ({ dispose() {} })
+      },
+      panels: {
+        handle: (name: string, fn: (input: any) => Promise<any>) => {
+          rpcHandlers.set(name, fn)
+          return { dispose() {} }
+        },
+        post: () => undefined
+      },
+      commands: { register: () => ({ dispose() {} }) },
+      events: { on: () => ({ dispose() {} }) },
+      host: {
+        has: (m: string) =>
+          m === 'workspace.readContext' || m === 'agents.list' || m === 'statusBar.update',
+        call: async (method: string) => {
+          if (method === 'workspace.readContext') {
+            return { workspaceId: 'ws-wahoo', displayName: 'wahoo' }
+          }
+          if (method === 'agents.list') {
+            return {
+              agents: [
+                { sessionId: convId, workspaceId: 'ws-wahoo', agent: 'antigravity', state: hostState }
+              ]
+            }
+          }
+          return { ok: true }
+        }
+      },
+      log: () => undefined
+    }
+    activate(mockOrca)
+    try {
+      const refresh = rpcHandlers.get('refresh')!
+      const stWork = (await refresh(undefined)) as MetricsStatePayload
+      assert.equal(stWork.active?.sessionId, convId)
+      assert.equal(stWork.liveRuntime?.active, true)
+
+      hostState = 'done'
+      const stCancel = (await refresh(undefined)) as MetricsStatePayload
+      assert.equal(stCancel.active?.running, false, 'explicit host done must clear active.running immediately')
+      assert.equal(stCancel.liveRuntime?.active, false, 'explicit host done must stop stopwatch immediately (not tick to 139s)')
+      assert.equal(stCancel.liveRuntime?.latestTurnWallMs, 19_784)
+    } finally {
+      deactivate()
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = prevUserProfile
+    }
+  })
+})
+
+test('v1.11.0 Runtime Edge #2: read-only getState during a 1-poll transient host miss never burns grace or resets active anchor to 0s', async () => {
+  await withTempDir(async (dir) => {
+    const piDir = path.join(dir, 'pi-sessions')
+    fs.mkdirSync(piDir, { recursive: true })
+    const sessId = 'transient-miss-getstate-1'
+    const piFile = path.join(piDir, `${sessId}.jsonl`)
+    const oldEnd = Date.now() - 180_000
+    fs.writeFileSync(
+      piFile,
+      [
+        JSON.stringify({ type: 'session', id: sessId, cwd: '/proj/grace' }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(oldEnd - 4_000).toISOString(),
+          message: { role: 'user', content: 'Prev turn', timestamp: oldEnd - 4_000 }
+        }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(oldEnd).toISOString(),
+          message: {
+            role: 'assistant',
+            model: 'claude-sonnet-4-5',
+            stopReason: 'stop',
+            timestamp: oldEnd - 3_000,
+            duration: 3_000,
+            usage: { input: 1000, cacheRead: 1000, output: 100, totalTokens: 2100 }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    clearPiCache()
+
+    // 1. Direct tracker check: project() during missed poll does NOT consume grace or delete anchor
+    const tracker = new ActiveRuntimeTracker()
+    const piSess = parsePiFile(piFile, oldEnd)!
+    const t0 = Date.now()
+    const w0 = tracker.resolve(piSess, { hostWorking: true, transientGraceMs: 3500, nowMs: t0 })
+    assert.equal(w0.active, true)
+    assert.equal(w0.startedAt, t0)
+
+    // Poll at t+15s: still working
+    const w15 = tracker.resolve(piSess, { hostWorking: true, transientGraceMs: 3500, nowMs: t0 + 15_000 })
+    assert.equal(w15.activeTurnElapsedMs, 15_000)
+
+    // Poll at t+16s: 1 transient missed host sample (uses 1-poll grace)
+    const miss16 = tracker.resolve(piSess, { hostWorking: false, hostDone: false, transientGraceMs: 3500, nowMs: t0 + 16_000 })
+    assert.equal(miss16.active, true)
+    assert.equal(miss16.activeTurnElapsedMs, 16_000)
+
+    // Multiple read-only project() calls (simulating getState / panel open / theme toggle) at t+16.2s..16.8s
+    for (const dt of [16_200, 16_500, 16_800]) {
+      const proj = tracker.project(piSess, {
+        hostWorking: false,
+        hostDone: false,
+        fallbackLive: miss16,
+        nowMs: t0 + dt
+      })
+      assert.equal(proj.active, true, `read-only project() at +${dt}ms must stay active`)
+      assert.equal(proj.startedAt, t0, `read-only project() at +${dt}ms must preserve original anchor`)
+      assert.equal(proj.activeTurnElapsedMs, dt)
+    }
+
+    // Next real poll at t+17s: host working resumes -> MUST preserve t0 anchor (17s, NEVER reset to 0s!)
+    const w17 = tracker.resolve(piSess, { hostWorking: true, transientGraceMs: 3500, nowMs: t0 + 17_000 })
+    assert.equal(w17.active, true)
+    assert.equal(w17.startedAt, t0, 'anchor must survive getState/project during 1-poll transient miss')
+    assert.equal(w17.activeTurnElapsedMs, 17_000)
+
+    // 2. End-to-end worker check: refresh(working) -> refresh(transient miss) -> getState() x3 -> refresh(working)
+    let agentsResponse: Array<Record<string, unknown>> = [
+      { sessionId: sessId, workspaceId: 'ws-grace', agent: 'pi', state: 'working' }
+    ]
+    const rpcHandlers = new Map<string, (input: any) => Promise<any>>()
+    const mockOrca: any = {
+      api: { major: 1, minor: 10 },
+      settings: {
+        get: async () => ({
+          language: 'en',
+          piSessionsPath: piDir,
+          enableAntigravity: false,
+          enableClaude: false,
+          enableCodex: false,
+          enableOpenCode: false,
+          enableGemini: false,
+          enablePi: true,
+          enableHermes: false,
+          enableDsh: false,
+          enableZcode: false,
+          enableCopilot: false,
+          enableOmp: false,
+          enablePrimeAgent: false,
+          enableOpenClaw: false,
+          enableQoder: false,
+          enableKimi: false,
+          enableMuse: false,
+          enableDevin: false,
+          enableJcode: false,
+          enableDroid: false,
+          enableQwenCode: false
+        }),
+        set: async () => undefined,
+        onDidChange: () => ({ dispose() {} })
+      },
+      panels: {
+        handle: (name: string, fn: (input: any) => Promise<any>) => {
+          rpcHandlers.set(name, fn)
+          return { dispose() {} }
+        },
+        post: () => undefined
+      },
+      commands: { register: () => ({ dispose() {} }) },
+      events: { on: () => ({ dispose() {} }) },
+      host: {
+        has: (m: string) =>
+          m === 'workspace.readContext' || m === 'agents.list' || m === 'statusBar.update',
+        call: async (method: string) => {
+          if (method === 'workspace.readContext') {
+            return { workspaceId: 'ws-grace', displayName: 'grace' }
+          }
+          if (method === 'agents.list') {
+            return { agents: agentsResponse }
+          }
+          return { ok: true }
+        }
+      },
+      log: () => undefined
+    }
+
+    activate(mockOrca)
+    try {
+      const refresh = rpcHandlers.get('refresh')!
+      const getState = rpcHandlers.get('getState')!
+      const pinSession = rpcHandlers.get('pinSession')!
+
+      await refresh(undefined)
+      await pinSession({ key: `pi:${sessId}` })
+      const st1 = (await refresh(undefined)) as MetricsStatePayload
+      assert.equal(st1.liveRuntime?.active, true)
+      const originalStartedAt = st1.liveRuntime!.startedAt!
+      assert.ok(originalStartedAt > 0)
+
+      // Transient 1-poll drop (agents.list momentarily empty, NOT explicit done)
+      agentsResponse = []
+      const stMiss = (await refresh(undefined)) as MetricsStatePayload
+      assert.equal(stMiss.liveRuntime?.active, true, '1-poll transient miss must stay active via grace')
+      assert.equal(stMiss.liveRuntime?.startedAt, originalStartedAt)
+
+      // Panel opens and calls getState() repeatedly during the missed poll
+      for (let i = 0; i < 3; i++) {
+        const stRead = (await getState(undefined)) as MetricsStatePayload
+        assert.equal(stRead.liveRuntime?.active, true, `getState #${i + 1} must NOT clear active anchor`)
+        assert.equal(stRead.liveRuntime?.startedAt, originalStartedAt)
+      }
+
+      // Next poll resumes working -> MUST keep originalStartedAt (never reset to 0s!)
+      agentsResponse = [{ sessionId: sessId, workspaceId: 'ws-grace', agent: 'pi', state: 'working' }]
+      const stResume = (await refresh(undefined)) as MetricsStatePayload
+      assert.equal(stResume.liveRuntime?.active, true)
+      assert.equal(stResume.liveRuntime?.startedAt, originalStartedAt, 'resumed poll after getState must NOT reset anchor to 0s')
+    } finally {
+      deactivate()
+    }
+  })
+})
+
 /* ============================================================================
  * Strict Manifest, Version & Capabilities Hygiene Gate
  * ========================================================================== */
