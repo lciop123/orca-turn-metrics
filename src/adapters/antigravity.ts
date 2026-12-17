@@ -240,7 +240,13 @@ function discoverBrainDirs(homeDir: string): string[] {
 
 const sessionCache = new LruCache<
   string,
-  { sig: string; liveStepStartMs: number; openTurnStartMs: number; openTurnIndex: number; session: SessionMetrics | null }
+  {
+    sig: string
+    openTurnActivityMs: number
+    openTurnStartMs: number
+    openTurnIndex: number
+    session: SessionMetrics | null
+  }
 >(150)
 const agyDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 
@@ -252,10 +258,10 @@ export function clearAntigravityCache(): void {
 
 function isAntigravitySessionRunning(
   updatedAt: number,
-  liveStepStartMs: number,
+  openTurnActivityMs: number,
   nowMs = Date.now()
 ): boolean {
-  if (liveStepStartMs > 0 && nowMs - liveStepStartMs < 120_000) return true
+  if (openTurnActivityMs > 0 && nowMs - openTurnActivityMs < 120_000) return true
   return updatedAt > 0 && nowMs - updatedAt < 8000
 }
 
@@ -273,17 +279,21 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   const cached = sessionCache.get(filePath)
   if (cached && cached.sig === sig) {
     const nowMs = Date.now()
-    const logOpen = Boolean(cached.liveStepStartMs > 0 && nowMs - cached.liveStepStartMs < 120_000)
+    const logOpen = Boolean(
+      cached.openTurnActivityMs > 0 &&
+        cached.openTurnStartMs > 0 &&
+        nowMs - cached.openTurnActivityMs < 120_000
+    )
     const copy = cloneSessionMetrics(
       cached.session,
       cached.session
-        ? isAntigravitySessionRunning(cached.session.updatedAt, cached.liveStepStartMs, nowMs)
+        ? isAntigravitySessionRunning(cached.session.updatedAt, cached.openTurnActivityMs, nowMs)
         : undefined
     )
     if (copy) {
       copy.hasLogRunningSignal = logOpen
       if (logOpen) {
-        copy.openTurnStartedAt = cached.openTurnStartMs || cached.liveStepStartMs
+        copy.openTurnStartedAt = cached.openTurnStartMs
         copy.openTurnIndex = cached.openTurnIndex
       } else {
         delete copy.openTurnStartedAt
@@ -302,6 +312,11 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   let prevStepTs = 0
   let prevStepTurnIndex = 0
   let lastEventTs = 0
+  let lastUsageTurnIdx = 0
+  let lastPlannerStepIdx = -1
+  let lastToolStepIdx = -1
+  let lastToolStepTurnIdx = 0
+  let lastToolStepTs = 0
   const turnStartByNum = new Map<number, number>()
   const steps: RawStep[] = []
 
@@ -385,9 +400,18 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
 
     const hasUsage = Boolean(row.model && (row.input_tokens || row.output_tokens || row.cache_read_tokens))
     if (!hasUsage) {
+      const tIdx = Math.max(1, turnCount)
+      const rowType = String(row.type || '').toUpperCase()
+      if (rowType && rowType !== 'PLANNER_RESPONSE' && rowType !== 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
+        if (stepIdx >= lastToolStepIdx) {
+          lastToolStepIdx = stepIdx >= 0 ? stepIdx : lastToolStepIdx + 1
+          lastToolStepTurnIdx = tIdx
+          lastToolStepTs = Math.max(lastToolStepTs, rowEventTs || ts || 0)
+        }
+      }
       if (ts) {
         prevStepTs = ts
-        prevStepTurnIndex = Math.max(1, turnCount)
+        prevStepTurnIndex = tIdx
       }
       continue
     }
@@ -395,6 +419,10 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     const rowModel = normalizeModelName(String(row.model || ''))
     if (rowModel) model = rowModel
     const turnIdx = Math.max(1, turnCount)
+    lastUsageTurnIdx = Math.max(lastUsageTurnIdx, turnIdx)
+    if (stepIdx >= 0 && stepIdx > lastPlannerStepIdx) {
+      lastPlannerStepIdx = stepIdx
+    }
     const hasExplicitStartWithoutEnd = Boolean(dbt?.startMs && !dbt?.endMs && !dbt?.durMs)
     const fallbackDur =
       !dbt?.durMs &&
@@ -462,7 +490,13 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   // Exclude Orca's single-turn internal background utility prompts (auto branch naming,
   // auto chat titling, voice cleanup) so they never pollute Live Session or Recent Sessions.
   if (turnCount <= 1 && firstRawUserRequest && isInternalOrcaHelperPrompt(firstRawUserRequest)) {
-    sessionCache.set(filePath, { sig, liveStepStartMs: 0, openTurnStartMs: 0, openTurnIndex: 0, session: null })
+    sessionCache.set(filePath, {
+      sig,
+      openTurnActivityMs: 0,
+      openTurnStartMs: 0,
+      openTurnIndex: 0,
+      session: null
+    })
     return null
   }
 
@@ -472,9 +506,25 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   }
 
   const nowMs = Date.now()
-  const logOpen = Boolean(liveStepStartMs > 0 && nowMs - liveStepStartMs < 120_000)
-  const openTurnIndex = logOpen ? Math.max(1, turnCount) : 0
-  const openTurnStartMs = logOpen ? turnStartByNum.get(openTurnIndex) || liveStepStartMs : 0
+  const activeTurnIdx = Math.max(1, turnCount)
+  const latestUserTs = turnStartByNum.get(activeTurnIdx) || 0
+  const hasPendingUserTurn = turnCount > lastUsageTurnIdx && latestUserTs > 0
+  const hasTrailingToolStep =
+    turnCount > 0 &&
+    lastToolStepTurnIdx === turnCount &&
+    lastToolStepIdx > lastPlannerStepIdx &&
+    lastToolStepTs > 0
+  const openTurnActivityMs =
+    liveStepStartMs > 0
+      ? Math.max(liveStepStartMs, lastEventTs)
+      : hasTrailingToolStep
+        ? Math.max(lastToolStepTs, lastEventTs)
+        : hasPendingUserTurn
+          ? Math.max(latestUserTs, lastEventTs)
+          : 0
+  const logOpen = Boolean(openTurnActivityMs > 0 && nowMs - openTurnActivityMs < 120_000)
+  const openTurnIndex = logOpen ? activeTurnIdx : 0
+  const openTurnStartMs = logOpen ? latestUserTs || liveStepStartMs || lastToolStepTs : 0
   const transcriptMtimeMs = Math.max(mtimeMs, st.mtimeMs)
   const effectiveUpdatedAt = resolveEffectiveUpdatedAt(steps, transcriptMtimeMs, lastEventTs)
   const session = buildSessionMetrics({
@@ -484,7 +534,7 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     cwd,
     model,
     updatedAt: effectiveUpdatedAt,
-    running: isAntigravitySessionRunning(effectiveUpdatedAt, liveStepStartMs, nowMs),
+    running: isAntigravitySessionRunning(effectiveUpdatedAt, openTurnActivityMs, nowMs),
     turnCount,
     steps,
     turnWallBounds,
@@ -493,7 +543,7 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     hasLogRunningSignal: logOpen
   })
 
-  sessionCache.set(filePath, { sig, liveStepStartMs, openTurnStartMs, openTurnIndex, session })
+  sessionCache.set(filePath, { sig, openTurnActivityMs, openTurnStartMs, openTurnIndex, session })
   return cloneSessionMetrics(session)
 }
 

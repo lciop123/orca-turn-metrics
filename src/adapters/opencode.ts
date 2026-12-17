@@ -378,12 +378,12 @@ function scanSingleOpenCodeDb(
       const liveStep = [...steps].reverse().find((s) => s.live)
       const isBusy = busyFresh || Boolean(liveStep)
       const lastStepTurnIdx = steps.length > 0 ? steps[steps.length - 1].turnIndex : 0
+      const currentTurnIdx = Math.max(1, turnCount, lastStepTurnIdx)
+      // Stay on the current active turn during busy tool/step gaps instead of fabricating lastStep + 1.
       const openTurnIndex = liveStep
         ? liveStep.turnIndex
         : busyFresh
-          ? turnCount > lastStepTurnIdx
-            ? turnCount
-            : lastStepTurnIdx + 1
+          ? currentTurnIdx
           : 0
       const openTurnStartedAt = liveStep
         ? turnUserStartByNum.get(liveStep.turnIndex) || liveStep.startedAt || 0

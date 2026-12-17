@@ -702,6 +702,7 @@ let heatmapDidDrag = false
 let historyReqSeq = 0
 let langReqSeq = 0
 let configMutationSeq = 0
+let lastAppliedWorkerGen = null
 let lastAppliedStateSeq = 0
 let pendingLangPref = null
 let settingsNoticeTimer = null
@@ -724,8 +725,7 @@ let cacheHealthClockOffset = 0
 let lastCacheHealthSyncAt = 0
 let cacheHealthTimer = null
 let liveRuntimeBase = null
-let liveRuntimeClockOffset = 0
-let lastLiveRuntimeSyncAt = 0
+let liveRuntimeMonoAnchor = null
 let liveRuntimeTimer = null
 let chConfigOpen = false
 let exportMenuOpen = false
@@ -3573,6 +3573,13 @@ function stopLiveRuntimeTimer() {
   }
 }
 
+function monotonicNowMs() {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now()
+  }
+  return Date.now()
+}
+
 function computeClientLiveRuntime(base, session, nowMsOverride) {
   if (!session) {
     return {
@@ -3600,11 +3607,26 @@ function computeClientLiveRuntime(base, session, nowMsOverride) {
         : null
 
   if (hasBase && base.active && typeof base.startedAt === 'number' && Number.isFinite(base.startedAt) && base.startedAt > 0) {
-    const now =
-      typeof nowMsOverride === 'number' && Number.isFinite(nowMsOverride)
-        ? nowMsOverride
-        : Date.now() - liveRuntimeClockOffset
-    const activeTurnElapsedMs = Math.max(0, Math.round(now - base.startedAt))
+    let activeTurnElapsedMs
+    const turnKey = `${base.sessionKey || session.key}:${base.turnIndex || 0}`
+    if (typeof nowMsOverride === 'number' && Number.isFinite(nowMsOverride)) {
+      activeTurnElapsedMs = Math.max(0, Math.round(nowMsOverride - base.startedAt))
+    } else if (liveRuntimeMonoAnchor && liveRuntimeMonoAnchor.key === turnKey) {
+      const monoNow = monotonicNowMs()
+      const rawElapsed =
+        liveRuntimeMonoAnchor.baseElapsedMs +
+        Math.max(0, monoNow - liveRuntimeMonoAnchor.anchorMonoMs)
+      activeTurnElapsedMs = Math.max(liveRuntimeMonoAnchor.maxElapsedMs, Math.round(rawElapsed))
+      liveRuntimeMonoAnchor.maxElapsedMs = activeTurnElapsedMs
+    } else if (
+      typeof base.activeTurnElapsedMs === 'number' &&
+      Number.isFinite(base.activeTurnElapsedMs) &&
+      base.activeTurnElapsedMs >= 0
+    ) {
+      activeTurnElapsedMs = Math.round(base.activeTurnElapsedMs)
+    } else {
+      activeTurnElapsedMs = Math.max(0, Math.round(Date.now() - base.startedAt))
+    }
     return {
       ...base,
       active: true,
@@ -4443,8 +4465,18 @@ function renderContextWindowRow(session, lang) {
 
 function render(state, opts = {}) {
   if (!state || panelDisposed) return
+  const incomingGen =
+    typeof state.workerGeneration === 'string' && state.workerGeneration.trim()
+      ? state.workerGeneration.trim()
+      : null
+  const generationChanged = Boolean(incomingGen && incomingGen !== lastAppliedWorkerGen)
+  if (generationChanged) {
+    lastAppliedWorkerGen = incomingGen
+    lastAppliedStateSeq = 0
+  }
   if (
     !opts.forceStateSeq &&
+    !generationChanged &&
     typeof state.stateSeq === 'number' &&
     state.stateSeq > 0 &&
     state.stateSeq < lastAppliedStateSeq
@@ -4527,18 +4559,45 @@ function render(state, opts = {}) {
   const s = state.active
   const scope = state.config?.tokenScope || 'session'
   liveRuntimeBase = state.liveRuntime || null
-  if (!liveRuntimeBase) {
-    lastLiveRuntimeSyncAt = 0
-    liveRuntimeClockOffset = 0
-  } else if (
-    !opts.preserveClockOffset &&
-    typeof state.updatedAt === 'number' &&
-    Number.isFinite(state.updatedAt) &&
-    state.updatedAt > 0 &&
-    state.updatedAt !== lastLiveRuntimeSyncAt
-  ) {
-    lastLiveRuntimeSyncAt = state.updatedAt
-    liveRuntimeClockOffset = Date.now() - state.updatedAt
+  if (!s || !liveRuntimeBase || !liveRuntimeBase.active) {
+    liveRuntimeMonoAnchor = null
+  } else if (!opts.preserveClockOffset) {
+    const turnKey = `${liveRuntimeBase.sessionKey || s.key}:${liveRuntimeBase.turnIndex || 0}`
+    const incomingElapsedMs =
+      typeof liveRuntimeBase.activeTurnElapsedMs === 'number' &&
+      Number.isFinite(liveRuntimeBase.activeTurnElapsedMs) &&
+      liveRuntimeBase.activeTurnElapsedMs >= 0
+        ? Math.round(liveRuntimeBase.activeTurnElapsedMs)
+        : typeof state.updatedAt === 'number' &&
+            typeof liveRuntimeBase.startedAt === 'number' &&
+            state.updatedAt >= liveRuntimeBase.startedAt
+          ? Math.round(state.updatedAt - liveRuntimeBase.startedAt)
+          : 0
+    const monoNow = monotonicNowMs()
+    if (!liveRuntimeMonoAnchor || liveRuntimeMonoAnchor.key !== turnKey) {
+      liveRuntimeMonoAnchor = {
+        key: turnKey,
+        anchorMonoMs: monoNow,
+        baseElapsedMs: incomingElapsedMs,
+        maxElapsedMs: incomingElapsedMs
+      }
+    } else {
+      const currentLocalElapsed = Math.max(
+        liveRuntimeMonoAnchor.maxElapsedMs,
+        Math.round(
+          liveRuntimeMonoAnchor.baseElapsedMs +
+            Math.max(0, monoNow - liveRuntimeMonoAnchor.anchorMonoMs)
+        )
+      )
+      // Never rewind an active turn when a delayed snapshot arrives late; only catch up forward.
+      if (incomingElapsedMs > currentLocalElapsed) {
+        liveRuntimeMonoAnchor.anchorMonoMs = monoNow
+        liveRuntimeMonoAnchor.baseElapsedMs = incomingElapsedMs
+        liveRuntimeMonoAnchor.maxElapsedMs = incomingElapsedMs
+      } else {
+        liveRuntimeMonoAnchor.maxElapsedMs = currentLocalElapsed
+      }
+    }
   }
   const isLive = Boolean(liveRuntimeBase?.active || s?.running || s?.latestTurn?.live)
 

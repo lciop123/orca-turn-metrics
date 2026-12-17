@@ -124,6 +124,7 @@ function createPanelHarness(opts: {
   lang?: 'en' | 'zh'
   rpcHandler?: (name: string, input: any) => Promise<any>
   saveAs?: (params: any) => Promise<any>
+  nowMono?: () => number
 } = {}) {
   const i18nCode = fs.readFileSync(path.join(REPO_DIR, 'panel', 'i18n.js'), 'utf8')
   const appCode = fs.readFileSync(path.join(REPO_DIR, 'panel', 'app.js'), 'utf8')
@@ -263,7 +264,7 @@ function createPanelHarness(opts: {
     cancelAnimationFrame: () => undefined,
     setTimeout,
     clearTimeout,
-    performance: { now: () => Date.now() },
+    performance: { now: opts.nowMono || (() => Date.now()) },
     orca: {
       locale: opts.lang === 'zh' ? 'zh-CN' : 'en-US',
       plugin: {
@@ -3514,6 +3515,524 @@ test('v1.11.0 Duration Rounding: 1-turn completed 7900ms renders consistently as
     } finally {
       h.dispose()
     }
+  }
+})
+
+/* ============================================================================
+ * Worker Generation stateSeq Reset & Live Timer Jump Elimination (on b2f857f)
+ * ========================================================================== */
+
+test('v1.11.0 Worker Restart: workerGeneration change resets panel lastStateSeq so gen2 seq 1 replaces stale gen1 seq 500 immediately while preserving same-gen ordering', async () => {
+  const now = Date.now()
+  const staleHomeSess: SessionMetrics = {
+    key: 'antigravity:stale-home-24k',
+    source: 'antigravity',
+    sessionId: 'stale-home-24k',
+    title: '你好',
+    cwd: 'C:/Users/ASUS',
+    model: 'gemini-4-neon-high',
+    updatedAt: now - 3_600_000,
+    running: false,
+    turnCount: 1,
+    totals: { input: 4400, cached: 18000, cacheWrite: 0, output: 2000, reasoning: 0, totalTokens: 24400, cachePct: 80 },
+    latestTurn: {
+      turnIndex: 1,
+      startedAt: now - 3_607_900,
+      endedAt: now - 3_600_000,
+      model: 'gemini-4-neon-high',
+      input: 4400,
+      cached: 18000,
+      cacheWrite: 0,
+      output: 2000,
+      reasoning: 0,
+      ttftMs: 3300,
+      genMs: 4600,
+      durMs: 7900,
+      wallMs: 7900,
+      tps: 248.3,
+      live: false
+    },
+    latestContext: { input: 4400, cached: 18000, cacheWrite: 0, output: 2000, reasoning: 0, totalTokens: 24400, cachePct: 80 },
+    avgTps: 248.3,
+    avgTtftMs: 3300,
+    activeRuntimeMs: 7900,
+    priorActiveRuntimeMs: null,
+    timedTurnCount: 1,
+    runtimeTurnCount: 1,
+    turns: []
+  }
+
+  const baseConfig = {
+    clickOpenMode: 'sidebar' as const,
+    defaultPanelTab: 'live' as const,
+    popoverAutoClose: true,
+    tokenScope: 'session' as const,
+    statusBarPreset: 'full' as const,
+    statusBarSections: [...ALL_STATUS_BAR_SECTIONS],
+    panelTheme: 'dark' as const,
+    language: 'zh' as const,
+    showAgentPrefix: false,
+    pollIntervalSec: 3,
+    enableCacheExpiryWarning: true,
+    cacheTtlMinutes: 5,
+    compactRecommendK: 120,
+    opencodeDbPath: '',
+    piSessionsPath: '',
+    hermesStatePath: '',
+    customModelRates: '',
+    enabledSources: {}
+  }
+
+  const h = createPanelHarness({ lang: 'zh' })
+  try {
+    // 1. Prior worker (gen-1) reached stateSeq 500 showing old 24.4k session
+    h.ui.render(
+      {
+        updatedAt: now - 5_000,
+        workerGeneration: 'gen-1',
+        stateSeq: 500,
+        focusedWorkspace: { id: 'ws-old', name: 'old', path: 'C:/Users/ASUS' },
+        config: baseConfig,
+        resolvedLanguage: 'zh',
+        selectedKey: staleHomeSess.key,
+        pinnedKey: null,
+        followMode: 'workspace-recent',
+        active: staleHomeSess,
+        cacheHealth: computeCacheHealth(staleHomeSess, { nowMs: now, cacheTtlMinutes: 5, compactRecommendK: 120 }),
+        sessions: [staleHomeSess],
+        statusBarText: '24.4k',
+        statusBarTone: 'neutral'
+      },
+      { immediate: true }
+    )
+    assert.equal(h.getEl('sessionTitle').textContent, '你好')
+
+    // 2. Out-of-order older seq within SAME generation (gen-1 seq 499) MUST still be ignored
+    h.ui.render(
+      {
+        updatedAt: now - 6_000,
+        workerGeneration: 'gen-1',
+        stateSeq: 499,
+        focusedWorkspace: { id: 'ws-wahoo', name: 'wahoo', path: 'C:/Users/ASUS/orca/workspaces/测试111/wahoo' },
+        config: baseConfig,
+        resolvedLanguage: 'zh',
+        selectedKey: null,
+        pinnedKey: null,
+        followMode: 'empty-chat',
+        active: null,
+        cacheHealth: computeCacheHealth(null, { nowMs: now, cacheTtlMinutes: 5, compactRecommendK: 120 }),
+        sessions: [staleHomeSess],
+        statusBarText: '0 tokens',
+        statusBarTone: 'neutral'
+      },
+      { immediate: true }
+    )
+    assert.equal(h.getEl('sessionTitle').textContent, '你好', 'older stateSeq in same generation must still be dropped')
+
+    // 3. Worker restarts (gen-2) and emits stateSeq 1 with empty wahoo workspace -> MUST accept immediately!
+    h.ui.render(
+      {
+        updatedAt: now,
+        workerGeneration: 'gen-2',
+        stateSeq: 1,
+        focusedWorkspace: { id: 'ws-wahoo', name: 'wahoo', path: 'C:/Users/ASUS/orca/workspaces/测试111/wahoo' },
+        config: baseConfig,
+        resolvedLanguage: 'zh',
+        selectedKey: null,
+        pinnedKey: null,
+        followMode: 'empty-chat',
+        active: null,
+        cacheHealth: computeCacheHealth(null, { nowMs: now, cacheTtlMinutes: 5, compactRecommendK: 120 }),
+        sessions: [staleHomeSess],
+        statusBarText: '0 tokens',
+        statusBarTone: 'neutral'
+      },
+      { immediate: true }
+    )
+    assert.notEqual(h.getEl('sessionTitle').textContent, '你好', 'gen-2 seq 1 must replace frozen gen-1 seq 500 state')
+
+    // 4. Within gen-2, advance to seq 5 then send stale seq 2 -> stale seq 2 MUST be dropped
+    h.ui.render(
+      {
+        updatedAt: now + 1000,
+        workerGeneration: 'gen-2',
+        stateSeq: 5,
+        focusedWorkspace: { id: 'ws-wahoo', name: 'wahoo', path: 'C:/Users/ASUS/orca/workspaces/测试111/wahoo' },
+        config: baseConfig,
+        resolvedLanguage: 'zh',
+        selectedKey: null,
+        pinnedKey: null,
+        followMode: 'empty-chat',
+        active: null,
+        cacheHealth: computeCacheHealth(null, { nowMs: now + 1000, cacheTtlMinutes: 5, compactRecommendK: 120 }),
+        sessions: [staleHomeSess],
+        statusBarText: '0 tokens',
+        statusBarTone: 'neutral'
+      },
+      { immediate: true }
+    )
+    h.ui.render(
+      {
+        updatedAt: now + 500,
+        workerGeneration: 'gen-2',
+        stateSeq: 2,
+        focusedWorkspace: { id: 'ws-old', name: 'old', path: 'C:/Users/ASUS' },
+        config: baseConfig,
+        resolvedLanguage: 'zh',
+        selectedKey: staleHomeSess.key,
+        pinnedKey: null,
+        followMode: 'workspace-recent',
+        active: staleHomeSess,
+        cacheHealth: computeCacheHealth(staleHomeSess, { nowMs: now + 500, cacheTtlMinutes: 5, compactRecommendK: 120 }),
+        sessions: [staleHomeSess],
+        statusBarText: '24.4k',
+        statusBarTone: 'neutral'
+      },
+      { immediate: true }
+    )
+    assert.notEqual(h.getEl('sessionTitle').textContent, '你好', 'stale gen-2 seq 2 must be dropped after gen-2 seq 5')
+  } finally {
+    h.dispose()
+  }
+})
+
+test('v1.11.0 Live Timer Continuity: Antigravity multi-step tool-gap replay (wahoo 31156a54) stays monotonically on Turn 1 with zero 0s resets and settles to exact logged wallMs', async () => {
+  await withTempDir((dir) => {
+    const encodeVarint = (n: number): number[] => {
+      const out: number[] = []
+      let v = BigInt(n)
+      do {
+        let b = Number(v & 0x7fn)
+        v >>= 7n
+        if (v > 0n) b |= 0x80
+        out.push(b)
+      } while (v > 0n)
+      return out
+    }
+    const encodeTsMsg = (ms: number): Buffer => {
+      const sec = Math.floor(ms / 1000)
+      const nanos = Math.round((ms - sec * 1000) * 1e6)
+      return Buffer.from([
+        (1 << 3) | 0,
+        ...encodeVarint(sec),
+        ...(nanos > 0 ? [(2 << 3) | 0, ...encodeVarint(nanos)] : [])
+      ])
+    }
+    const encodeStepMeta = (f: { startMs?: number; firstMs?: number; endMs?: number }): Buffer => {
+      const chunks: Buffer[] = []
+      const add = (num: number, ms?: number) => {
+        if (!ms) return
+        const sub = encodeTsMsg(ms)
+        chunks.push(Buffer.from([(num << 3) | 2, ...encodeVarint(sub.length)]), sub)
+      }
+      add(1, f.startMs)
+      add(6, f.firstMs)
+      add(7, f.endMs)
+      return Buffer.concat(chunks)
+    }
+
+    const convId = '31156a54-wahoo-replay'
+    const logsDir = path.join(dir, 'brain', convId, '.system_generated', 'logs')
+    const convDir = path.join(dir, 'conversations')
+    fs.mkdirSync(logsDir, { recursive: true })
+    fs.mkdirSync(convDir, { recursive: true })
+    const transcriptPath = path.join(logsDir, 'transcript_full.jsonl')
+    const dbPath = path.join(convDir, `${convId}.db`)
+
+    const t0 = Date.now() - 35_000
+    const writeState = (
+      rows: Array<Record<string, unknown>>,
+      dbSteps: Array<{ idx: number; startMs?: number; firstMs?: number; endMs?: number }>,
+      mtimeMs: number
+    ) => {
+      fs.writeFileSync(transcriptPath, rows.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8')
+      const db = new DatabaseSync(dbPath)
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+        CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+        DELETE FROM steps;
+      `)
+      const ins = db.prepare('INSERT INTO steps VALUES (?, ?)')
+      for (const s of dbSteps) ins.run(s.idx, encodeStepMeta(s))
+      db.close()
+      clearAntigravityCache()
+      return parseAntigravityFile(transcriptPath, mtimeMs)!
+    }
+
+    const tracker = new ActiveRuntimeTracker()
+    const userRow = { step_index: 0, type: 'USER_INPUT', created_at: new Date(t0).toISOString(), text: 'Audit wahoo timer' }
+    const p1Row = { step_index: 1, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 4000, cache_read_tokens: 1000, output_tokens: 200, created_at: new Date(t0 + 1000).toISOString() }
+    const tool1Row = { step_index: 2, type: 'RUN_COMMAND', created_at: new Date(t0 + 7500).toISOString() }
+    const p2Row = { step_index: 3, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 5000, cache_read_tokens: 2000, output_tokens: 250, created_at: new Date(t0 + 16_000).toISOString() }
+    const p3Row = { step_index: 4, type: 'PLANNER_RESPONSE', model: 'gemini-4-neon-high', input_tokens: 6000, cache_read_tokens: 3000, output_tokens: 300, created_at: new Date(t0 + 25_000).toISOString() }
+
+    // t=5s: Step 1 unfinished
+    const s5 = writeState([userRow, p1Row], [{ idx: 1, startMs: t0 + 1000 }], t0 + 5000)
+    const r5 = tracker.resolve(s5, { hostWorking: true, nowMs: t0 + 5000 })
+    assert.equal(r5.turnIndex, 1)
+    assert.equal(r5.activeTurnElapsedMs, 5000)
+
+    // t=7s: Step 1 just finished (NO tool row written yet — pure gap while hostWorking=true!)
+    const s7 = writeState([userRow, p1Row], [{ idx: 1, startMs: t0 + 1000, endMs: t0 + 7000 }], t0 + 7000)
+    const r7 = tracker.resolve(s7, { hostWorking: true, nowMs: t0 + 7000 })
+    assert.equal(r7.turnIndex, 1, 'must NOT jump to turn 2 when Step 1 completes during tool gap')
+    assert.equal(r7.activeTurnElapsedMs, 7000)
+
+    // t=8s: Tool row written, no unfinished DB step
+    const s8 = writeState([userRow, p1Row, tool1Row], [{ idx: 1, startMs: t0 + 1000, endMs: t0 + 7000 }], t0 + 8000)
+    assert.equal(s8.hasLogRunningSignal, true, 'trailing tool step in active turn keeps log open signal')
+    const r8 = tracker.resolve(s8, { hostWorking: true, nowMs: t0 + 8000 })
+    assert.equal(r8.turnIndex, 1)
+    assert.equal(r8.activeTurnElapsedMs, 8000)
+
+    // t=16s: Step 2 unfinished
+    const s16 = writeState(
+      [userRow, p1Row, tool1Row, p2Row],
+      [{ idx: 1, startMs: t0 + 1000, endMs: t0 + 7000 }, { idx: 3, startMs: t0 + 16_000 }],
+      t0 + 16_000
+    )
+    const r16 = tracker.resolve(s16, { hostWorking: true, nowMs: t0 + 16_000 })
+    assert.equal(r16.turnIndex, 1)
+    assert.equal(r16.activeTurnElapsedMs, 16_000)
+
+    // t=20s: Step 2 finished, another pure gap before Step 3 starts
+    const s20 = writeState(
+      [userRow, p1Row, tool1Row, p2Row],
+      [{ idx: 1, startMs: t0 + 1000, endMs: t0 + 7000 }, { idx: 3, startMs: t0 + 16_000, endMs: t0 + 19_000 }],
+      t0 + 20_000
+    )
+    const r20 = tracker.resolve(s20, { hostWorking: true, nowMs: t0 + 20_000 })
+    assert.equal(r20.turnIndex, 1, 'must NOT reset to 0s at second tool gap')
+    assert.equal(r20.activeTurnElapsedMs, 20_000)
+
+    // t=31s: Step 3 finishes and host reports done -> settles to exact logged wallMs (31,000 ms)
+    const s31 = writeState(
+      [userRow, p1Row, tool1Row, p2Row, p3Row],
+      [
+        { idx: 1, startMs: t0 + 1000, endMs: t0 + 7000 },
+        { idx: 3, startMs: t0 + 16_000, endMs: t0 + 19_000 },
+        { idx: 4, startMs: t0 + 25_000, endMs: t0 + 31_000 }
+      ],
+      t0 + 31_000
+    )
+    const rDone = tracker.resolve(s31, { hostWorking: false, hostDone: true, nowMs: t0 + 31_000 })
+    assert.equal(rDone.active, false)
+    assert.equal(rDone.latestTurnWallMs, 31_000)
+    assert.equal(rDone.sessionActiveRuntimeMs, 31_000)
+  })
+})
+
+test('v1.11.0 Live Timer Smoothness: Observed timer at 15s ignores violent -10s / +12s mid-turn log offsets and settles to exact logged wallMs on completion', () => {
+  const t0 = Date.UTC(2026, 11, 17, 15, 0, 0)
+  const makeBase = (overrides: Partial<SessionMetrics> = {}): SessionMetrics => ({
+    key: 'codex:offset-smooth',
+    source: 'codex',
+    sessionId: 'offset-smooth',
+    title: 'Offset test',
+    cwd: '/proj/app',
+    model: 'gpt-5.4',
+    updatedAt: t0 - 60_000,
+    running: false,
+    turnCount: 1,
+    totals: { input: 1000, cached: 0, cacheWrite: 0, output: 100, reasoning: 0, totalTokens: 1100, cachePct: 0 },
+    latestTurn: {
+      turnIndex: 1,
+      startedAt: t0 - 70_000,
+      endedAt: t0 - 60_000,
+      model: 'gpt-5.4',
+      input: 1000,
+      cached: 0,
+      cacheWrite: 0,
+      output: 100,
+      reasoning: 0,
+      ttftMs: 200,
+      genMs: 1000,
+      durMs: 1200,
+      wallMs: 10_000,
+      tps: 100,
+      live: false
+    },
+    latestContext: { input: 1000, cached: 0, cacheWrite: 0, output: 100, reasoning: 0, totalTokens: 1100, cachePct: 0 },
+    avgTps: 100,
+    avgTtftMs: 200,
+    activeRuntimeMs: 10_000,
+    priorActiveRuntimeMs: null,
+    timedTurnCount: 1,
+    runtimeTurnCount: 1,
+    turns: [],
+    ...overrides
+  })
+
+  // Case A: Observed at 15s, then log arrives claiming start was 10s earlier (would jump 15s -> 26s)
+  {
+    const tracker = new ActiveRuntimeTracker()
+    const idle = makeBase()
+    tracker.resolve(idle, { hostWorking: true, nowMs: t0 })
+    const at15 = tracker.resolve(idle, { hostWorking: true, nowMs: t0 + 15_000 })
+    assert.equal(at15.activeTurnElapsedMs, 15_000)
+    assert.equal(at15.source, 'observed')
+
+    const logEarlier = makeBase({
+      turnCount: 2,
+      hasLogRunningSignal: true,
+      openTurnIndex: 2,
+      openTurnStartedAt: t0 - 10_000
+    })
+    const at16 = tracker.resolve(logEarlier, { hostWorking: true, nowMs: t0 + 16_000 })
+    assert.equal(at16.source, 'log', 'evidence source upgrades to log cleanly')
+    assert.equal(at16.activeTurnElapsedMs, 16_000, 'must NOT violently jump from 15s to 26s!')
+
+    // Completion settles to exact logged wallMs (e.g. 32,000 ms)
+    const completed = makeBase({
+      turnCount: 2,
+      activeRuntimeMs: 42_000,
+      priorActiveRuntimeMs: 10_000,
+      timedTurnCount: 2,
+      runtimeTurnCount: 2,
+      latestTurn: { ...idle.latestTurn!, turnIndex: 2, startedAt: t0 - 10_000, endedAt: t0 + 22_000, wallMs: 32_000 }
+    })
+    const done = tracker.resolve(completed, { hostWorking: false, hostDone: true, nowMs: t0 + 22_000 })
+    assert.equal(done.active, false)
+    assert.equal(done.latestTurnWallMs, 32_000)
+    assert.equal(done.sessionActiveRuntimeMs, 42_000)
+  }
+
+  // Case B: Observed at 15s, then log arrives claiming start was 12s later (would rewind 15s -> 4s)
+  {
+    const tracker = new ActiveRuntimeTracker()
+    const idle = makeBase({ key: 'codex:offset-backward' })
+    tracker.resolve(idle, { hostWorking: true, nowMs: t0 })
+    const at15 = tracker.resolve(idle, { hostWorking: true, nowMs: t0 + 15_000 })
+    assert.equal(at15.activeTurnElapsedMs, 15_000)
+
+    const logLater = makeBase({
+      key: 'codex:offset-backward',
+      turnCount: 2,
+      hasLogRunningSignal: true,
+      openTurnIndex: 2,
+      openTurnStartedAt: t0 + 12_000
+    })
+    const at16 = tracker.resolve(logLater, { hostWorking: true, nowMs: t0 + 16_000 })
+    assert.equal(at16.source, 'log')
+    assert.equal(at16.activeTurnElapsedMs, 16_000, 'must NOT rewind from 15s back to 4s!')
+  }
+})
+
+test('v1.11.0 Panel Monotonic Clock: delayed middle snapshot (6s -> late 7s at t=14s -> 16s) NEVER rewinds live timer', () => {
+  let fakeMono = 6_000
+  const baseEpoch = Date.UTC(2026, 11, 17, 16, 0, 0)
+  const sess: SessionMetrics = {
+    key: 'antigravity:mono-test',
+    source: 'antigravity',
+    sessionId: 'mono-test',
+    title: 'Monotonic test',
+    cwd: '/proj/wahoo',
+    model: 'gemini-4-neon-high',
+    updatedAt: baseEpoch + 6_000,
+    running: true,
+    turnCount: 1,
+    totals: { input: 2000, cached: 0, cacheWrite: 0, output: 100, reasoning: 0, totalTokens: 2100, cachePct: 0 },
+    latestTurn: null,
+    latestContext: null,
+    avgTps: null,
+    avgTtftMs: null,
+    activeRuntimeMs: null,
+    priorActiveRuntimeMs: null,
+    timedTurnCount: 0,
+    runtimeTurnCount: 1,
+    turns: []
+  }
+  const makeState = (seq: number, workerElapsedMs: number, active = true): MetricsStatePayload => ({
+    updatedAt: baseEpoch + workerElapsedMs,
+    workerGeneration: 'gen-mono',
+    stateSeq: seq,
+    focusedWorkspace: { id: 'ws-wahoo', name: 'wahoo', path: '/proj/wahoo' },
+    config: {
+      clickOpenMode: 'sidebar',
+      defaultPanelTab: 'live',
+      popoverAutoClose: true,
+      tokenScope: 'session',
+      statusBarPreset: 'full',
+      statusBarSections: [...ALL_STATUS_BAR_SECTIONS],
+      panelTheme: 'dark',
+      language: 'en',
+      showAgentPrefix: false,
+      pollIntervalSec: 3,
+      enableCacheExpiryWarning: true,
+      cacheTtlMinutes: 5,
+      compactRecommendK: 120,
+      opencodeDbPath: '',
+      piSessionsPath: '',
+      hermesStatePath: '',
+      customModelRates: '',
+      enabledSources: {}
+    },
+    resolvedLanguage: 'en',
+    selectedKey: sess.key,
+    pinnedKey: null,
+    followMode: 'workspace-active',
+    active: { ...sess, running: active, activeRuntimeMs: active ? null : 16_400 },
+    liveRuntime: active
+      ? {
+          active: true,
+          sessionKey: sess.key,
+          turnIndex: 1,
+          startedAt: baseEpoch,
+          source: 'log',
+          activeTurnElapsedMs: workerElapsedMs,
+          latestTurnWallMs: workerElapsedMs,
+          completedRuntimeMs: null,
+          sessionActiveRuntimeMs: workerElapsedMs,
+          timedTurnCount: 0,
+          totalTurnCount: 1
+        }
+      : {
+          active: false,
+          sessionKey: sess.key,
+          activeTurnElapsedMs: null,
+          latestTurnWallMs: 16_400,
+          completedRuntimeMs: 16_400,
+          sessionActiveRuntimeMs: 16_400,
+          timedTurnCount: 1,
+          totalTurnCount: 1
+        },
+    cacheHealth: computeCacheHealth(sess, { nowMs: baseEpoch + workerElapsedMs, cacheTtlMinutes: 5, compactRecommendK: 120 }),
+    sessions: [sess],
+    statusBarText: '2.1k',
+    statusBarTone: 'neutral'
+  })
+
+  const h = createPanelHarness({ lang: 'en', nowMono: () => fakeMono })
+  try {
+    // 1. Snapshot #1 (6s) arrives at mono=6s
+    h.ui.render(makeState(1, 6_000, true), { immediate: true })
+    assert.match(h.getEl('updatedAt').textContent, /00:06/)
+
+    // 2. Local clock advances 8s -> mono=14s (local tick shows 00:14)
+    fakeMono = 14_000
+    h.ui.renderLiveRuntimeUi()
+    assert.match(h.getEl('updatedAt').textContent, /00:14/)
+
+    // 3. Delayed Snapshot #2 (worker elapsed = 7s!) arrives late at mono=14s -> MUST NOT rewind 14s -> 7s!
+    h.ui.render(makeState(2, 7_000, true), { immediate: true })
+    assert.match(
+      h.getEl('updatedAt').textContent,
+      /00:14/,
+      'delayed 7s snapshot arriving at t=14s must NEVER rewind timer backward!'
+    )
+
+    // 4. Local clock advances to 16s and Snapshot #3 (16s) arrives -> stays smoothly at 00:16
+    fakeMono = 16_000
+    h.ui.render(makeState(3, 16_000, true), { immediate: true })
+    assert.match(h.getEl('updatedAt').textContent, /00:16/)
+
+    // 5. Turn completes -> snaps cleanly to exact logged completed duration 16.4s
+    fakeMono = 16_400
+    h.ui.render(makeState(4, 16_400, false), { immediate: true })
+    assert.equal(h.getEl('mDuration').textContent, '16.4s')
+    assert.ok(h.getEl('sessionRuntime').textContent.includes('16.4s'))
+  } finally {
+    h.dispose()
   }
 })
 

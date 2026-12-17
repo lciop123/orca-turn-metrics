@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -356,9 +357,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   const pendingPings = new Map<string, () => void>()
   const runtimeTracker = new ActiveRuntimeTracker()
   let lastHostWorkingKeys = new Set<string>()
+  let lastHostExplicitDoneKeys = new Set<string>()
+  let lastKnownFocusedWorkspace: {
+    id?: string
+    name?: string
+    path?: string
+    branch?: string
+    seenAt: number
+  } | null = null
   let settingsWriteChain: Promise<void> = Promise.resolve()
   let pendingSettingWrites = 0
   let settingsEpoch = 0
+  const workerGeneration = `${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`
   let stateSeq = 0
   let pingSeq = 0
   let lastHostTheme: 'light' | 'dark' | null = null
@@ -704,6 +714,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       active?: boolean
     }> = []
     const workingPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
+    const idleAgentPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
     const runtimeSessionPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
     const workspaceSessionPrefixes: ScopedPrefixBucket = { any: new Set<string>(), bySource: {} }
     const terminalSessionMap = new Map<string, string>()
@@ -739,10 +750,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     }> = []
 
     try {
+      let readContextErrored = false
       const ctx = orca.host.has('workspace.readContext')
-        ? await orca.host.call('workspace.readContext').catch(() => null)
+        ? await orca.host.call('workspace.readContext').catch(() => {
+            readContextErrored = true
+            return null
+          })
         : null
-      if (ctx) {
+      if (ctx && (ctx.workspaceId || ctx.displayName || ctx.branch)) {
         focusedWorkspace = {
           id: ctx.workspaceId,
           name: ctx.displayName,
@@ -769,6 +784,21 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (!focusedHint && ctx.workspaceId && ctx.workspaceId === lastEventWorkspaceId) {
           focusedHint = lastEventFocusedHint
         }
+      } else if (
+        readContextErrored &&
+        lastKnownFocusedWorkspace &&
+        Date.now() - lastKnownFocusedWorkspace.seenAt < 10_000
+      ) {
+        // Preserve recently established workspace across a transient host RPC hiccup so a brief
+        // failure during workspace switch never falls back to an unrelated $HOME session.
+        focusedWorkspace = {
+          id: lastKnownFocusedWorkspace.id,
+          name: lastKnownFocusedWorkspace.name,
+          path: lastKnownFocusedWorkspace.path,
+          branch: lastKnownFocusedWorkspace.branch
+        }
+      } else if (!readContextErrored && orca.host.has('workspace.readContext')) {
+        lastKnownFocusedWorkspace = null
       }
 
       if (orca.host.has('workspace.list')) {
@@ -785,6 +815,15 @@ export default function activate(orca: OrcaWorkerApi): void {
               if (siblings.length > 1) isSharedPathWorkspace = true
             }
           }
+        }
+      }
+      if (focusedWorkspace && (focusedWorkspace.id || focusedWorkspace.path)) {
+        lastKnownFocusedWorkspace = {
+          id: focusedWorkspace.id,
+          name: focusedWorkspace.name,
+          path: focusedWorkspace.path,
+          branch: focusedWorkspace.branch,
+          seenAt: Date.now()
         }
       }
 
@@ -928,9 +967,11 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (a.sessionId) {
         for (const v of normalizeNativeIdVariants(a.sessionId)) {
           addToScopedBucket(workspaceSessionPrefixes, v, resolvedSource)
-          // Only 'working' means actively generating a turn; 'waiting' and 'blocked' are idle/paused tabs.
+          // Only 'working' means actively generating a turn; 'waiting', 'done', 'idle', 'blocked' are non-working.
           if (a.state === 'working') {
             addToScopedBucket(workingPrefixes, v, resolvedSource)
+          } else if (typeof a.state === 'string' && a.state.trim()) {
+            addToScopedBucket(idleAgentPrefixes, v, resolvedSource)
           }
         }
         if (a.state === 'working') {
@@ -1043,6 +1084,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       focusedHint,
       inferredTerminalHint,
       workingPrefixes,
+      idleAgentPrefixes,
       runtimeSessionPrefixes,
       workspaceSessionPrefixes,
       terminalSessionMap,
@@ -1188,6 +1230,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const customRates = getCustomRatesFor(config.customModelRates)
     const liveRuntime = runtimeTracker.resolve(lastState.active, {
       hostWorking: Boolean(lastState.active && lastHostWorkingKeys.has(lastState.active.key)),
+      hostDone: Boolean(lastState.active && lastHostExplicitDoneKeys.has(lastState.active.key)),
       nowMs
     })
     const cacheHealth = computeCacheHealth(lastState.active, {
@@ -1212,6 +1255,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const nextState: MetricsStatePayload = {
       ...lastState,
       updatedAt: nowMs,
+      workerGeneration,
       stateSeq: ++stateSeq,
       config: cloneConfig(config),
       resolvedLanguage,
@@ -1254,6 +1298,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           focusedHint,
           inferredTerminalHint,
           workingPrefixes,
+          idleAgentPrefixes,
           runtimeSessionPrefixes,
           workspaceSessionPrefixes,
           terminalSessionMap,
@@ -1289,6 +1334,8 @@ export default function activate(orca: OrcaWorkerApi): void {
 
         const scanNowMs = Date.now()
         const hostWorkingKeys = new Set<string>()
+        const hostExplicitDoneKeys = new Set<string>()
+        const hasAgentsHost = orca.host.has('agents.list')
         const sessions = collectAllSessions(config, homeDir, 24, priorityLookup).map((s) => {
           const lastAct = Math.max(
             s.updatedAt || 0,
@@ -1299,12 +1346,18 @@ export default function activate(orca: OrcaWorkerApi): void {
           // Host-confirmed `state === 'working'` in the scoped workspace is authoritative regardless of
           // prior log file age (e.g., resuming a session after >120s idle before the new turn flushes).
           const hostWorking = matchesScopedSessionIdSet(s, workingPrefixes)
-          // Attached tab runtime flags (`agent.listSessions` running:true) stay gated by recency so
-          // long-idle open tabs never falsely look active.
+          const hostExplicitDone =
+            !hostWorking && matchesScopedSessionIdSet(s, idleAgentPrefixes)
+          // Attached tab runtime flags (`agent.listSessions` running:true) stay gated by recency and
+          // NEVER drive the live runtime stopwatch (only explicit host `working` does).
           const hostRuntimeActive =
-            ageMs < HOST_RUNTIME_MAX_STALE_MS && matchesScopedSessionIdSet(s, runtimeSessionPrefixes)
-          if (hostWorking || hostRuntimeActive) {
+            !hostExplicitDone &&
+            ageMs < HOST_RUNTIME_MAX_STALE_MS &&
+            matchesScopedSessionIdSet(s, runtimeSessionPrefixes)
+          if (hostWorking) {
             hostWorkingKeys.add(s.key)
+          } else if (hostExplicitDone) {
+            hostExplicitDoneKeys.add(s.key)
           }
           return {
             ...s,
@@ -1312,7 +1365,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           }
         })
         lastHostWorkingKeys = hostWorkingKeys
-        runtimeTracker.pruneInactive(hostWorkingKeys)
+        lastHostExplicitDoneKeys = hostExplicitDoneKeys
+        const transientGraceMs = hasAgentsHost ? 3_500 : 0
+        runtimeTracker.pruneInactive(hostWorkingKeys, {
+          explicitDoneKeys: hostExplicitDoneKeys,
+          nowMs: scanNowMs,
+          graceMs: transientGraceMs
+        })
         sessions.sort((a, b) => {
           if (a.running !== b.running) return a.running ? -1 : 1
           return b.updatedAt - a.updatedAt
@@ -1355,6 +1414,8 @@ export default function activate(orca: OrcaWorkerApi): void {
         const customRates = getCustomRatesFor(liveConfig.customModelRates)
         const liveRuntime = runtimeTracker.resolve(active, {
           hostWorking: Boolean(active && hostWorkingKeys.has(active.key)),
+          hostDone: Boolean(active && hostExplicitDoneKeys.has(active.key)),
+          transientGraceMs,
           nowMs
         })
         const cacheHealth = computeCacheHealth(active, {
@@ -1379,6 +1440,7 @@ export default function activate(orca: OrcaWorkerApi): void {
 
         const state: MetricsStatePayload = {
           updatedAt: nowMs,
+          workerGeneration,
           stateSeq: ++stateSeq,
           focusedWorkspace,
           config: liveConfig,
@@ -1521,6 +1583,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const customRates = getCustomRatesFor(state.config.customModelRates)
     const liveRuntime = runtimeTracker.resolve(state.active, {
       hostWorking: Boolean(state.active && lastHostWorkingKeys.has(state.active.key)),
+      hostDone: Boolean(state.active && lastHostExplicitDoneKeys.has(state.active.key)),
       nowMs
     })
     const cacheHealth = computeCacheHealth(state.active, {
@@ -1545,6 +1608,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     return {
       ...state,
       updatedAt: nowMs,
+      workerGeneration,
       stateSeq: ++stateSeq,
       liveRuntime,
       cacheHealth,
@@ -1685,6 +1749,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             const customRates = getCustomRatesFor(config.customModelRates)
             const liveRuntime = runtimeTracker.resolve(pinned, {
               hostWorking: lastHostWorkingKeys.has(pinned.key),
+              hostDone: lastHostExplicitDoneKeys.has(pinned.key),
               nowMs
             })
             const cacheHealth = computeCacheHealth(pinned, {
@@ -1708,6 +1773,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             lastState = {
               ...lastState,
               updatedAt: nowMs,
+              workerGeneration,
               stateSeq: ++stateSeq,
               resolvedLanguage,
               pinnedKey,
@@ -2148,6 +2214,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     pendingPings.clear()
     runtimeTracker.clear()
     lastHostWorkingKeys = new Set<string>()
+    lastHostExplicitDoneKeys = new Set<string>()
+    lastKnownFocusedWorkspace = null
     void popover.dispose()
     for (const s of subs) {
       try {

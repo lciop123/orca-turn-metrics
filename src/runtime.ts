@@ -4,6 +4,13 @@ import type { LiveRuntimeInfo, LiveRuntimeSource, SessionMetrics } from './proto
 export const MAX_TURN_WALL_MS = 6 * 3_600_000
 
 /**
+ * Maximum forward offset (ms) allowed to snap an already-running `observed` display anchor onto a
+ * newly arrived log start timestamp. Small offsets (normal poll delay <= 3s) align cleanly; larger
+ * offsets or backward offsets keep the live display monotonic and let completion settle to exact wallMs.
+ */
+const MAX_GENTLE_LOG_SNAP_MS = 3_000
+
+/**
  * Merges overlapping `[start, end]` epoch-ms intervals and returns total covered ms.
  * Idle gaps between intervals are strictly excluded, and overlapping steps are never double-counted.
  */
@@ -32,39 +39,74 @@ export function mergeTimeIntervalsMs(intervals: ReadonlyArray<readonly [number, 
   return Math.max(0, Math.round(total))
 }
 
-interface ObservedRunAnchor {
+interface ActiveRunAnchor {
   turnIndex: number
-  startedAt: number
+  /** Stable display anchor epoch ms kept monotonic on this turn across observed <-> log & tool gaps. */
+  displayStartedAt: number
+  /** High-water elapsed ms reported for this active turn so display never rewinds mid-turn. */
+  maxElapsedMs: number
+  /** Latest evidence source ('log' | 'observed'), tracked independently from the display anchor. */
+  source: LiveRuntimeSource
+  /** Last epoch ms when log or host confirmed this turn was active. */
+  lastActiveAt: number
+  /** Consecutive transient misses without explicit hostDone (max 1 poll grace when enabled). */
+  missedPolls: number
 }
 
 /**
- * Tracks active turn start anchors per session with strict honesty:
- * - Prefers verified log start (`source: 'log'`) belonging to THIS in-progress turn.
+ * Tracks one stable display anchor per active `(session.key, turnIndex)` with strict honesty:
+ * - Prefers verified log start (`source: 'log'`) when a turn starts with a log signal.
  * - Falls back to first-observed host `working` time (`source: 'observed'`) ONLY when the host
- *   explicitly reports working (never from post-completion recent-file-activity tails).
- * - Isolates strictly by `session.key` across session switches.
- * - Stops immediately on completion/cancel and clears observation so the next turn starts fresh.
- * - Never double-counts an active turn whose partial step already appeared in `session.turns`.
+ *   explicitly reports working (never from post-completion recent-file-activity tails or attached tabs).
+ * - Preserves the active turn's display anchor across multi-step tool gaps so intermediate step
+ *   completions never synthesize a fake `latest + 1` turn at `0s`.
+ * - Tracks `evidenceSource` separately from the running display anchor so large `-10s` / `+12s`
+ *   log offsets arriving mid-turn never jump or rewind the live stopwatch (final completed turn
+ *   duration `wallMs` always settles cleanly to exact logged timestamps).
+ * - Isolates strictly by `session.key`, stops immediately on explicit completion/cancel, and
+ *   never double-counts an active turn whose partial step already appeared in `session.turns`.
  */
 export class ActiveRuntimeTracker {
-  private readonly observedBySession = new Map<string, ObservedRunAnchor>()
+  private readonly activeBySession = new Map<string, ActiveRunAnchor>()
 
   clear(): void {
-    this.observedBySession.clear()
+    this.activeBySession.clear()
   }
 
-  /** Clears stale observed anchors for sessions that are no longer reported working. */
-  pruneInactive(activeKeys: ReadonlySet<string>): void {
-    for (const key of this.observedBySession.keys()) {
+  /**
+   * Clears anchors for sessions no longer reported active.
+   * Sessions in `explicitDoneKeys` are cleared immediately; sessions merely absent from `activeKeys`
+   * can survive a brief transient missed host sample when `graceMs > 0`.
+   */
+  pruneInactive(
+    activeKeys: ReadonlySet<string>,
+    opts?: { explicitDoneKeys?: ReadonlySet<string>; nowMs?: number; graceMs?: number }
+  ): void {
+    const explicitDone = opts?.explicitDoneKeys
+    const graceMs = Math.max(0, opts?.graceMs ?? 0)
+    const nowMs =
+      typeof opts?.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now()
+    for (const [key, anchor] of this.activeBySession.entries()) {
+      if (explicitDone?.has(key)) {
+        this.activeBySession.delete(key)
+        continue
+      }
       if (!activeKeys.has(key)) {
-        this.observedBySession.delete(key)
+        if (graceMs <= 0 || nowMs - anchor.lastActiveAt > graceMs || anchor.missedPolls >= 1) {
+          this.activeBySession.delete(key)
+        }
       }
     }
   }
 
   resolve(
     session: SessionMetrics | null | undefined,
-    opts: { hostWorking: boolean; nowMs?: number }
+    opts: {
+      hostWorking: boolean
+      hostDone?: boolean
+      transientGraceMs?: number
+      nowMs?: number
+    }
   ): LiveRuntimeInfo {
     const nowMs =
       typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now()
@@ -102,10 +144,29 @@ export class ActiveRuntimeTracker {
         session.openTurnStartedAt <= nowMs + 5_000 &&
         nowMs - session.openTurnStartedAt < MAX_TURN_WALL_MS
     )
-    const isGenuinelyActive = hasLogOpenTurn || Boolean(opts.hostWorking)
+    const hasLiveTurnRow = Boolean(
+      latestTurn?.live &&
+        typeof latestTurn.startedAt === 'number' &&
+        latestTurn.startedAt > 0 &&
+        latestTurn.startedAt <= nowMs + 5_000 &&
+        nowMs - latestTurn.startedAt < MAX_TURN_WALL_MS
+    )
+    const existing = this.activeBySession.get(session.key)
+    const transientGraceMs = Math.max(0, opts.transientGraceMs ?? 0)
+    const canKeepTransientGrace = Boolean(
+      !opts.hostDone &&
+        !opts.hostWorking &&
+        !hasLogOpenTurn &&
+        existing &&
+        transientGraceMs > 0 &&
+        existing.missedPolls < 1 &&
+        nowMs - existing.lastActiveAt <= transientGraceMs &&
+        session.turnCount <= existing.turnIndex
+    )
+    const isGenuinelyActive = hasLogOpenTurn || Boolean(opts.hostWorking) || canKeepTransientGrace
 
     if (!isGenuinelyActive) {
-      this.observedBySession.delete(session.key)
+      this.activeBySession.delete(session.key)
       return {
         active: false,
         sessionKey: session.key,
@@ -119,50 +180,128 @@ export class ActiveRuntimeTracker {
     }
 
     let turnIndex: number
-    let startedAt: number
+    let displayStartedAt: number
     let source: LiveRuntimeSource
+    let maxElapsedMs = 0
 
-    if (hasLogOpenTurn) {
-      turnIndex =
-        typeof session.openTurnIndex === 'number' && session.openTurnIndex > 0
-          ? Math.round(session.openTurnIndex)
-          : Math.max(1, session.turnCount)
-      startedAt = Math.min(nowMs, Math.round(session.openTurnStartedAt!))
-      source = 'log'
-      this.observedBySession.delete(session.key)
-    } else if (
-      latestTurn?.live &&
-      typeof latestTurn.startedAt === 'number' &&
-      latestTurn.startedAt > 0 &&
-      latestTurn.startedAt <= nowMs + 5_000 &&
-      nowMs - latestTurn.startedAt < MAX_TURN_WALL_MS
-    ) {
-      turnIndex = latestTurn.turnIndex
-      startedAt = Math.min(nowMs, Math.round(latestTurn.startedAt))
-      source = 'log'
-      this.observedBySession.delete(session.key)
-    } else {
-      const completedMaxTurn = latestTurn ? latestTurn.turnIndex : 0
-      const existingObs = this.observedBySession.get(session.key)
-      if (
-        existingObs &&
-        (existingObs.turnIndex === completedMaxTurn ||
-          existingObs.turnIndex === Math.max(session.turnCount, completedMaxTurn + 1))
-      ) {
-        // Stay anchored on the same in-progress turn even if an intermediate tool step flushed to `turns`.
-        turnIndex = existingObs.turnIndex
-        startedAt = existingObs.startedAt
-        source = 'observed'
-      } else {
-        // Never inherit a previous completed turn's startedAt when a new turn hasn't flushed yet.
-        turnIndex = Math.max(session.turnCount, completedMaxTurn + 1)
-        startedAt = nowMs
-        source = 'observed'
-        this.observedBySession.set(session.key, { turnIndex, startedAt })
+    const applyLogEvidenceOnExisting = (
+      anchor: ActiveRunAnchor,
+      logStartedAt: number
+    ): { displayStartedAt: number; maxElapsedMs: number; source: LiveRuntimeSource } => {
+      const curElapsed = Math.max(anchor.maxElapsedMs, Math.round(nowMs - anchor.displayStartedAt))
+      const logElapsed = Math.max(0, Math.round(nowMs - logStartedAt))
+      const delta = logElapsed - curElapsed
+      // Gentle reconciliation only for small forward poll-delay offsets (<= 3s).
+      // Backward offsets or large forward jumps keep the live display smooth & monotonic;
+      // final completed wallMs always settles to exact logged timestamps when done.
+      if (delta >= 0 && delta <= MAX_GENTLE_LOG_SNAP_MS) {
+        return {
+          displayStartedAt: logStartedAt,
+          maxElapsedMs: Math.max(curElapsed, logElapsed),
+          source: 'log'
+        }
+      }
+      return {
+        displayStartedAt: anchor.displayStartedAt,
+        maxElapsedMs: curElapsed,
+        source: 'log'
       }
     }
 
-    const activeTurnElapsedMs = Math.max(0, Math.round(nowMs - startedAt))
+    if (canKeepTransientGrace && existing) {
+      turnIndex = existing.turnIndex
+      displayStartedAt = existing.displayStartedAt
+      source = existing.source
+      maxElapsedMs = Math.max(existing.maxElapsedMs, Math.round(nowMs - displayStartedAt))
+      existing.maxElapsedMs = maxElapsedMs
+      existing.missedPolls += 1
+    } else if (hasLogOpenTurn) {
+      const logTurnIndex =
+        typeof session.openTurnIndex === 'number' && session.openTurnIndex > 0
+          ? Math.round(session.openTurnIndex)
+          : Math.max(1, session.turnCount)
+      const logStartedAt = Math.min(nowMs, Math.round(session.openTurnStartedAt!))
+      if (existing && existing.turnIndex === logTurnIndex) {
+        const next = applyLogEvidenceOnExisting(existing, logStartedAt)
+        turnIndex = logTurnIndex
+        displayStartedAt = next.displayStartedAt
+        maxElapsedMs = next.maxElapsedMs
+        source = next.source
+      } else {
+        turnIndex = logTurnIndex
+        displayStartedAt = logStartedAt
+        maxElapsedMs = Math.max(0, Math.round(nowMs - displayStartedAt))
+        source = 'log'
+      }
+      this.activeBySession.set(session.key, {
+        turnIndex,
+        displayStartedAt,
+        maxElapsedMs,
+        source,
+        lastActiveAt: nowMs,
+        missedPolls: 0
+      })
+    } else if (hasLiveTurnRow && latestTurn) {
+      const logTurnIndex = latestTurn.turnIndex
+      const logStartedAt = Math.min(nowMs, Math.round(latestTurn.startedAt))
+      if (existing && existing.turnIndex === logTurnIndex) {
+        const next = applyLogEvidenceOnExisting(existing, logStartedAt)
+        turnIndex = logTurnIndex
+        displayStartedAt = next.displayStartedAt
+        maxElapsedMs = next.maxElapsedMs
+        source = next.source
+      } else {
+        turnIndex = logTurnIndex
+        displayStartedAt = logStartedAt
+        maxElapsedMs = Math.max(0, Math.round(nowMs - displayStartedAt))
+        source = 'log'
+      }
+      this.activeBySession.set(session.key, {
+        turnIndex,
+        displayStartedAt,
+        maxElapsedMs,
+        source,
+        lastActiveAt: nowMs,
+        missedPolls: 0
+      })
+    } else {
+      // Host explicitly reports working while logs have no open step (either before first flush
+      // of a new turn, OR during an intermediate tool/thinking gap inside an already-active turn).
+      const completedMaxTurn = latestTurn ? latestTurn.turnIndex : 0
+      if (existing && session.turnCount <= existing.turnIndex) {
+        // Stay anchored on the same in-progress turn across tool/step gaps — NEVER synthesize
+        // `latest + 1` and reset to 0s when an intermediate step finishes!
+        turnIndex = existing.turnIndex
+        displayStartedAt = existing.displayStartedAt
+        source = existing.source
+        maxElapsedMs = Math.max(existing.maxElapsedMs, Math.round(nowMs - displayStartedAt))
+        this.activeBySession.set(session.key, {
+          turnIndex,
+          displayStartedAt,
+          maxElapsedMs,
+          source,
+          lastActiveAt: nowMs,
+          missedPolls: 0
+        })
+      } else {
+        // Brand-new turn with no log start yet: anchor to first observation time (never inherit
+        // a previous completed turn's startedAt).
+        turnIndex = Math.max(session.turnCount, completedMaxTurn + 1)
+        displayStartedAt = nowMs
+        maxElapsedMs = 0
+        source = 'observed'
+        this.activeBySession.set(session.key, {
+          turnIndex,
+          displayStartedAt,
+          maxElapsedMs,
+          source,
+          lastActiveAt: nowMs,
+          missedPolls: 0
+        })
+      }
+    }
+
+    const activeTurnElapsedMs = Math.max(maxElapsedMs, Math.max(0, Math.round(nowMs - displayStartedAt)))
 
     // Prevent double-counting whenever the active turn's partial wall interval was already
     // aggregated into `session.activeRuntimeMs` (regardless of whether `latestTurn.live` was set post-aggregation).
@@ -189,7 +328,7 @@ export class ActiveRuntimeTracker {
       active: true,
       sessionKey: session.key,
       turnIndex,
-      startedAt,
+      startedAt: displayStartedAt,
       source,
       activeTurnElapsedMs,
       latestTurnWallMs: activeTurnElapsedMs,

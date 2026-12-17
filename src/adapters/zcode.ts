@@ -14,7 +14,8 @@ import {
   sqlPrefixUpperBound,
   statSafe,
   type AdapterPriorityInput,
-  type RawStep
+  type RawStep,
+  type TurnWallBound
 } from './common.ts'
 
 const req = createRequire(import.meta.url)
@@ -204,6 +205,7 @@ export function scanZcodeSessions(
     for (const sess of sessions) {
       const rows = usageStmt.all(sess.id) as ZcodeModelUsageRow[]
       const turnMap = new Map<string, number>()
+      const turnStartByNum = new Map<number, number>()
       let turnCounter = 0
       let model: string | undefined
       let latestUpdated = Number(sess.time_updated || 0)
@@ -285,12 +287,20 @@ export function scanZcodeSessions(
               ? durMs - ttftMs
               : durMs
 
+        if (startedAt > 0) {
+          const prevTurnStart = turnStartByNum.get(turnIndex) || 0
+          if (prevTurnStart === 0 || startedAt < prevTurnStart) {
+            turnStartByNum.set(turnIndex, startedAt)
+          }
+        }
+
         if (isLive && startedAt > 0) {
+          const stableTurnStart = turnStartByNum.get(turnIndex) || startedAt
           if (runningTurnIndex !== turnIndex) {
             runningTurnIndex = turnIndex
-            runningTurnStartMs = startedAt
-          } else if (runningTurnStartMs === 0 || startedAt < runningTurnStartMs) {
-            runningTurnStartMs = startedAt
+            runningTurnStartMs = stableTurnStart
+          } else if (runningTurnStartMs === 0 || stableTurnStart < runningTurnStartMs) {
+            runningTurnStartMs = stableTurnStart
           }
         }
 
@@ -318,6 +328,14 @@ export function scanZcodeSessions(
         })
       }
 
+      const turnWallBounds = new Map<number, TurnWallBound>()
+      for (const [tNum, start] of turnStartByNum.entries()) {
+        if (start > 0) turnWallBounds.set(tNum, { startedAt: start })
+      }
+      const stableRunningStart = hasRunningCall
+        ? turnStartByNum.get(runningTurnIndex) || runningTurnStartMs
+        : 0
+
       const built = buildSessionMetrics({
         source: 'zcode',
         sessionId: sess.id,
@@ -332,7 +350,8 @@ export function scanZcodeSessions(
         running: hasRunningCall || (latestUpdated > 0 && nowMs - latestUpdated < 8000),
         turnCount: turnCounter,
         steps,
-        openTurnStartedAt: hasRunningCall ? runningTurnStartMs : 0,
+        turnWallBounds,
+        openTurnStartedAt: stableRunningStart,
         openTurnIndex: hasRunningCall ? runningTurnIndex : 0,
         hasLogRunningSignal: hasRunningCall && runningTurnStartMs > 0
       })

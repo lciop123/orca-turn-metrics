@@ -579,6 +579,8 @@ export interface PluginConfig {
 
 export interface MetricsStatePayload {
   updatedAt: number
+  /** Unique ID per worker process startup so plugin restarts reset panel stateSeq ordering cleanly. */
+  workerGeneration?: string
   /** Monotonic state revision assigned by worker so out-of-order replies/broadcasts never overwrite newer UI state. */
   stateSeq?: number
   focusedWorkspace: {
