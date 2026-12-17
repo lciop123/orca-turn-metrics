@@ -18,6 +18,7 @@ import {
   HISTORY_PER_SOURCE_SESSION_CAP,
   HISTORY_SCAN_WINDOW_DAYS,
   buildUsageHistory,
+  normalizeHistoryAgentFilter,
   normalizeHistoryRange,
   type KnownProjectInfo,
   type KnownWorkspaceInfo,
@@ -36,7 +37,11 @@ import {
   resolveLanguage
 } from './i18n.ts'
 import { createPopoverController } from './popover.ts'
-import { computeSessionCostSummary } from './pricing.ts'
+import {
+  computeSessionCostSummary,
+  parseCustomModelRates,
+  type CustomModelRateMap
+} from './pricing.ts'
 import {
   extractFocusedSessionHint,
   matchesScopedSessionIdSet,
@@ -60,6 +65,7 @@ import {
   type CacheHealthInfo,
   type ClickOpenMode,
   type CollapsibleSectionId,
+  type HistoryAgentFilter,
   type HistoryRange,
   type MetricsStatePayload,
   type PanelTab,
@@ -120,6 +126,7 @@ function defaultConfig(): PluginConfig {
     hermesStatePath: '',
     dshSessionsPath: '',
     zcodeDbPath: '',
+    customModelRates: '',
     enabledSources: {
       antigravity: true,
       claude: true,
@@ -181,6 +188,8 @@ function getConfigSettingValue(cfg: PluginConfig, key: string): unknown {
       return cfg.cacheTtlMinutes
     case 'compactRecommendK':
       return cfg.compactRecommendK
+    case 'customModelRates':
+      return cfg.customModelRates ?? ''
     default:
       return undefined
   }
@@ -226,6 +235,9 @@ function applySettingKeyToConfig(cfg: PluginConfig, key: string, value: unknown)
       break
     case 'compactRecommendK':
       cfg.compactRecommendK = normalizeCompactRecommendK(value)
+      break
+    case 'customModelRates':
+      cfg.customModelRates = typeof value === 'string' ? value : ''
       break
   }
 }
@@ -279,6 +291,7 @@ function computeTone(
   if (!session) return 'neutral'
   if (session.running || session.latestTurn?.live) return 'success'
   if (cacheHealth?.status === 'cold') return 'warning'
+  if (cacheHealth?.status === 'dormant') return 'neutral'
   const tps = session.latestTurn?.tps
   if (tps != null && tps >= 100) return 'success'
   if (Date.now() - session.updatedAt < 120_000) return 'accent'
@@ -320,6 +333,18 @@ export default function activate(orca: OrcaWorkerApi): void {
   let pinnedKey: string | null = null
   let lastState: MetricsStatePayload | null = null
   let historyCache: { fetchedAt: number; sessions: SessionMetrics[] } | null = null
+  let catalogCache: { fetchedAt: number; catalog: ProjectCatalog } | null = null
+  let parsedCustomRatesCache: { raw: string; map: CustomModelRateMap } = {
+    raw: '',
+    map: new Map()
+  }
+  const getCustomRatesFor = (raw?: string | null): CustomModelRateMap => {
+    const key = typeof raw === 'string' ? raw : ''
+    if (parsedCustomRatesCache.raw !== key) {
+      parsedCustomRatesCache = { raw: key, map: parseCustomModelRates(key) }
+    }
+    return parsedCustomRatesCache.map
+  }
   let cachedOpenTarget: { bin: string; key: string } | null = null
   let lastBarSig = ''
   let lastBarErrorLog = ''
@@ -372,6 +397,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         hermesStatePath: typeof s.hermesStatePath === 'string' ? s.hermesStatePath : '',
         dshSessionsPath: typeof s.dshSessionsPath === 'string' ? s.dshSessionsPath : '',
         zcodeDbPath: typeof s.zcodeDbPath === 'string' ? s.zcodeDbPath : '',
+        customModelRates: typeof s.customModelRates === 'string' ? s.customModelRates : '',
         enabledSources: {
           antigravity: s.enableAntigravity !== false,
           claude: s.enableClaude !== false,
@@ -1149,11 +1175,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (stopped || !lastState) return null
     const nowMs = Date.now()
     const resolvedLanguage = getResolvedLanguage()
+    const customRates = getCustomRatesFor(config.customModelRates)
     const cacheHealth = computeCacheHealth(lastState.active, {
       nowMs,
       enableCacheExpiryWarning: config.enableCacheExpiryWarning,
       cacheTtlMinutes: config.cacheTtlMinutes,
-      compactRecommendK: config.compactRecommendK
+      compactRecommendK: config.compactRecommendK,
+      customRates
     })
     const statusBarText = formatStatusBarText(
       lastState.active,
@@ -1173,7 +1201,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       config: cloneConfig(config),
       resolvedLanguage,
       pinnedKey,
-      activeCost: computeSessionCostSummary(lastState.active),
+      activeCost: computeSessionCostSummary(lastState.active, customRates),
       cacheHealth,
       statusBarText,
       statusBarTone
@@ -1299,11 +1327,13 @@ export default function activate(orca: OrcaWorkerApi): void {
         const liveConfig: PluginConfig = cloneConfig(config)
         const nowMs = Date.now()
         const resolvedLanguage = getResolvedLanguage()
+        const customRates = getCustomRatesFor(liveConfig.customModelRates)
         const cacheHealth = computeCacheHealth(active, {
           nowMs,
           enableCacheExpiryWarning: liveConfig.enableCacheExpiryWarning,
           cacheTtlMinutes: liveConfig.cacheTtlMinutes,
-          compactRecommendK: liveConfig.compactRecommendK
+          compactRecommendK: liveConfig.compactRecommendK,
+          customRates
         })
         const statusBarText = formatStatusBarText(
           active,
@@ -1328,7 +1358,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           followMode,
           ...(focusedAgent ? { focusedAgent } : {}),
           active,
-          activeCost: computeSessionCostSummary(active),
+          activeCost: computeSessionCostSummary(active, customRates),
           cacheHealth,
           sessions: displaySessions,
           ...(collapsedSectionsLoaded ? { collapsedSections: [...collapsedSections] } : {}),
@@ -1424,8 +1454,10 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   const getHistoryPayload = async (
     range: HistoryRange,
-    force = false
+    force = false,
+    agentFilter: HistoryAgentFilter = 'all'
   ): Promise<UsageHistoryPayload> => {
+    await initialSettingsReady
     const now = Date.now()
     if (force || !historyCache || now - historyCache.fetchedAt > 60_000) {
       const scanned = collectAllSessions(
@@ -1440,20 +1472,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     const merged = lastState?.sessions?.length
       ? [...historyCache.sessions, ...lastState.sessions]
       : historyCache.sessions
-    const catalog = await loadProjectCatalog()
-    return buildUsageHistory(merged, range, now, catalog, {
+    if (force || !catalogCache || now - catalogCache.fetchedAt > 15_000) {
+      catalogCache = { fetchedAt: now, catalog: await loadProjectCatalog() }
+    }
+    const customRates = getCustomRatesFor(config.customModelRates)
+    return buildUsageHistory(merged, range, now, catalogCache.catalog, {
       scanWindowDays: HISTORY_SCAN_WINDOW_DAYS,
-      perSourceSessionCap: HISTORY_PER_SOURCE_SESSION_CAP
+      perSourceSessionCap: HISTORY_PER_SOURCE_SESSION_CAP,
+      agentFilter,
+      customRates
     })
   }
 
   const refreshStateFreshness = (state: MetricsStatePayload): MetricsStatePayload => {
     const nowMs = Date.now()
+    const customRates = getCustomRatesFor(state.config.customModelRates)
     const cacheHealth = computeCacheHealth(state.active, {
       nowMs,
       enableCacheExpiryWarning: state.config.enableCacheExpiryWarning,
       cacheTtlMinutes: state.config.cacheTtlMinutes,
-      compactRecommendK: state.config.compactRecommendK
+      compactRecommendK: state.config.compactRecommendK,
+      customRates
     })
     const statusBarText = formatStatusBarText(
       state.active,
@@ -1589,10 +1628,12 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
       case 'refresh':
         historyCache = null
+        catalogCache = null
         return cleanJson(await refresh())
       case 'getHistory': {
         const range = normalizeHistoryRange(rec.range)
-        return cleanJson(await getHistoryPayload(range, Boolean(rec.force)))
+        const agent = normalizeHistoryAgentFilter(rec.agent)
+        return cleanJson(await getHistoryPayload(range, Boolean(rec.force), agent))
       }
       case 'pinSession': {
         pinnedKey = typeof rec.key === 'string' && rec.key ? rec.key : null
@@ -1603,11 +1644,13 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (pinned) {
             const nowMs = Date.now()
             const resolvedLanguage = getResolvedLanguage()
+            const customRates = getCustomRatesFor(config.customModelRates)
             const cacheHealth = computeCacheHealth(pinned, {
               nowMs,
               enableCacheExpiryWarning: config.enableCacheExpiryWarning,
               cacheTtlMinutes: config.cacheTtlMinutes,
-              compactRecommendK: config.compactRecommendK
+              compactRecommendK: config.compactRecommendK,
+              customRates
             })
             const statusBarText = formatStatusBarText(
               pinned,
@@ -1627,7 +1670,7 @@ export default function activate(orca: OrcaWorkerApi): void {
               selectedKey: pinned.key,
               followMode: 'pinned',
               active: pinned,
-              activeCost: computeSessionCostSummary(pinned),
+              activeCost: computeSessionCostSummary(pinned, customRates),
               cacheHealth,
               statusBarText,
               statusBarTone: computeTone(pinned, cacheHealth)
@@ -1912,6 +1955,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   subs.push(
     orca.commands.register('turn-metrics.refresh', async () => {
       historyCache = null
+      catalogCache = null
       const s = await refresh()
       return s.statusBarText
     }),
@@ -1958,6 +2002,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }),
     orca.settings.onDidChange(() => {
       historyCache = null
+      catalogCache = null
       const runSync = () =>
         syncSettings().then((applied) => {
           if (!applied || stopped) return

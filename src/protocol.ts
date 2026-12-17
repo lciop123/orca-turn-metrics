@@ -313,7 +313,7 @@ export function resolveOrcaAgentDisplayName(rawAgent?: string | null): string {
   return clean
 }
 
-export type CacheFreshnessStatus = 'disabled' | 'running' | 'warm' | 'expiring' | 'cold'
+export type CacheFreshnessStatus = 'disabled' | 'running' | 'warm' | 'expiring' | 'cold' | 'dormant'
 
 export interface CacheHealthInfo {
   enabled: boolean
@@ -449,6 +449,7 @@ export interface SessionCostModelBreakdown {
   estimatedCostUsd: number | null
   savedUsd: number
   hasPublicRate: boolean
+  isCustomRate?: boolean
   officialRate: ModelPricePerM | null
 }
 
@@ -459,8 +460,11 @@ export interface SessionCostSummary {
   totalTokens: number
   pricingCoverage: PricingCoverage
   hasUnpricedModels: boolean
-  /** Official per-1M unit rate for the primary priced model in this session, if any. */
+  hasCustomRates?: boolean
+  /** Official or custom per-1M unit rate for the primary priced model in this session, if any. */
   officialRate: ModelPricePerM | null
+  /** True when `officialRate` comes from user-configured offline customModelRates. */
+  primaryRateIsCustom?: boolean
   /** Primary model name associated with `officialRate`. */
   primaryModel?: string
   /** Per-model breakdown ordered by token volume descending. */
@@ -522,6 +526,8 @@ export interface PluginConfig {
   hermesStatePath: string
   dshSessionsPath?: string
   zcodeDbPath?: string
+  /** Optional offline custom per-1M token API rate overrides (JSON or model=in,cacheRead[,cacheWrite],out). */
+  customModelRates?: string
   enabledSources: Partial<Record<AgentSource, boolean>>
 }
 
@@ -561,6 +567,7 @@ export interface DailyModelBreakdown {
   sharePct: number
   estimatedCostUsd: number | null
   hasOfficialRate: boolean
+  isCustomRate?: boolean
 }
 
 export interface DailyHeatmapCell {
@@ -598,6 +605,7 @@ export interface ModelUsageSummary {
   avgTps: number | null
   estimatedCostUsd: number | null
   hasPublicRate: boolean
+  isCustomRate?: boolean
   officialRate: ModelPricePerM | null
   pricingCoverage: PricingCoverage
   sharePct: number
@@ -635,9 +643,15 @@ export interface ProjectUsageSummary {
   sharePct: number
 }
 
+export type HistoryAgentFilter = 'all' | AgentSource
+
 export interface UsageHistoryPayload {
   generatedAt: number
   range: HistoryRange
+  /** Active per-agent filter ('all' or a specific AgentSource). */
+  agentFilter?: HistoryAgentFilter
+  /** Agents that have sessions/activity in this range (for zero-clutter filter pills). */
+  availableAgents?: AgentSource[]
   scanWindowDays: number
   perSourceSessionCap: number
   sessionCount: number
@@ -655,6 +669,7 @@ export interface UsageHistoryPayload {
   longestStreakDays: number
   estimatedCostUsd: number | null
   pricingCoverage: PricingCoverage
+  hasCustomRates?: boolean
   unattributedTokens: number
   unattributedSessions: number
   heatmapDays: DailyHeatmapCell[]

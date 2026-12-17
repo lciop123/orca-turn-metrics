@@ -773,7 +773,8 @@ body {
 
 .card.is-collapsed > .collapse-body,
 .card.is-collapsed > .turn-list,
-.card.is-collapsed > .sess-list {
+.card.is-collapsed > .sess-list,
+.card.is-collapsed > .sess-agent-filter {
   display: none !important;
 }
 
@@ -914,6 +915,10 @@ body {
   border-color: var(--danger-border);
 }
 
+.cache-health-card.state-dormant {
+  border-color: var(--border);
+}
+
 .ch-head {
   display: flex;
   align-items: center;
@@ -956,6 +961,12 @@ body {
   color: var(--danger);
 }
 
+.ch-pill.state-dormant {
+  background: var(--stat-bg);
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
 .ch-dot {
   width: 6px;
   height: 6px;
@@ -986,6 +997,11 @@ body {
 
 .ch-dot.state-cold {
   background: var(--danger-dot);
+}
+
+.ch-dot.state-dormant {
+  background: var(--muted);
+  opacity: 0.78;
 }
 
 .ch-config-btn {
@@ -1152,6 +1168,16 @@ body {
   background: var(--danger-soft);
   border: 1px solid var(--danger-border);
   color: var(--danger);
+}
+
+.ch-advice.state-dormant {
+  background: var(--stat-bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+
+.ch-advice.state-dormant .ch-advice-icon {
+  color: var(--muted);
 }
 
 .ch-advice-icon {
@@ -1721,6 +1747,65 @@ body {
   min-width: 0;
 }
 
+.agent-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.agent-filter-pill {
+  --pill-color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--control-bg);
+  color: var(--muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease;
+}
+
+.agent-filter-pill:hover {
+  color: var(--text);
+  border-color: var(--accent-border);
+}
+
+.agent-filter-pill.is-all.on {
+  background: var(--pill-on-bg);
+  border-color: var(--pill-on-border);
+  color: var(--pill-on-text);
+  font-weight: 600;
+}
+
+.agent-filter-pill:not(.is-all).on {
+  background: color-mix(in srgb, var(--pill-color) var(--pill-bg-mix), transparent);
+  border-color: color-mix(in srgb, var(--pill-color) 46%, var(--border));
+  color: var(--text);
+  font-weight: 600;
+}
+
+.agent-filter-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--seg-color, var(--pill-color));
+}
+
+.sess-agent-filter {
+  margin-top: -2px;
+}
+
 .history-tools {
   display: flex;
   align-items: center;
@@ -1897,6 +1982,11 @@ body {
   font-size: 10px;
   font-variant-numeric: tabular-nums;
   cursor: help;
+}
+
+.model-rate-note.is-custom-rate {
+  color: var(--accent);
+  font-weight: 500;
 }
 
 .cov-note {

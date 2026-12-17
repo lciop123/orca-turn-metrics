@@ -127,6 +127,9 @@ function formatTooltipCacheFreshness(
     }
     const idle = formatDurationShort(cacheHealth.idleMs, { lang })
     const compactPart = cacheHealth.suggestCompact ? ', try /compact' : ''
+    if (cacheHealth.status === 'dormant') {
+      return `Cache cold (${idle} idle, resuming may recompute ~${tok}${costPart}${compactPart})`
+    }
     return `Cache likely expired (idle ${idle}, may recompute ~${tok}${costPart}${compactPart})`
   }
 
@@ -144,6 +147,9 @@ function formatTooltipCacheFreshness(
   }
   const idle = formatDurationShort(cacheHealth.idleMs, { lang })
   const compactPart = cacheHealth.suggestCompact ? ', 建议/compact' : ''
+  if (cacheHealth.status === 'dormant') {
+    return `缓存已失效(已间隔${idle}, 续聊预计重算~${tok}${costPart}${compactPart})`
+  }
   return `缓存可能已过期(已间隔${idle}, 续聊预计重算~${tok}${costPart}${compactPart})`
 }
 

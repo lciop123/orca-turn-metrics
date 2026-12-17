@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "turn-metrics",
   "name": "Turn Metrics · 对话速率与用量",
-  "version": "1.10.0",
+  "version": "1.11.0",
   "execution": "trusted-worker",
   "description": "Live status bar & companion panel for per-session tokens, cache hit rate, reasoning share, turns, TTFT & tok/s, with Minimal/Standard/Full/Custom status bar presets, a 365-day heatmap, project & model analytics, optional floating popover, Light/Dark/Auto themes & EN/中文 UI across 20 local-metrics CLI agents (DeepSeek Harness, Antigravity, Claude Code, Codex, OpenCode/OpenCode 2, ZCode, GitHub Copilot, Gemini CLI, pi, OMP, Prime Agent, OpenClaw, Qoder CLI, Kimi, Muse, Devin, Jcode, Droid, Qwen Code, Hermes) plus strict non-hijacking awareness for all 47 Orca CLIs. 底部状态栏与详情面板实时展示 Token、缓存命中率、思考占比、回合数、TTFT 与 tok/s，支持极简/日常/完整/自定义状态栏档位、DeepSeek Harness 与 20 类本地日志 CLI 读取、全部 47 类 Orca Agent 防串台识别、365 天热力图、项目/模型聚合、浅色/深色主题与中英双语。",
   "cover": {
@@ -169,6 +169,13 @@
         "description": "Context size threshold in thousands of tokens (default 120 = 120k, range 0–2000) to suggest /compact or a new chat when cache is expiring or expired. Set 0 to disable the suggestion banner. / 当缓存快过期或可能已过期时，上下文达到该阈值（单位 k，默认 120 即 120k，范围 0–2000）则提示执行 /compact 或新开会话；设为 0 关闭建议条。",
         "type": "number",
         "default": 120
+      },
+      {
+        "key": "customModelRates",
+        "title": "Custom Model API Rates (Offline, Optional) / 自定义模型 API 单价（离线可选）",
+        "description": "Optional offline USD per-1M token rate overrides for new or custom models (zero network requests). Accepts JSON (e.g. {\"gpt-6.5\":{\"input\":2.5,\"cacheRead\":0.25,\"output\":15}}) or semicolon/newline shorthand: model=in,cacheRead,out or model=in,cacheRead,cacheWrite,out (e.g. my-model=2.5,0.25,15). Leave empty to use built-in official rates only. / 可选离线自定义模型每百万 Token 单价（美元，零联网请求）。支持 JSON（如 {\"gpt-6.5\":{\"input\":2.5,\"cacheRead\":0.25,\"output\":15}}）或分号/换行简写 model=输入,缓存读,输出 或 model=输入,缓存读,缓存写,输出（如 my-model=2.5,0.25,15）。留空则仅使用内置官方单价。",
+        "type": "string",
+        "default": ""
       },
       {
         "key": "opencodeDbPath",

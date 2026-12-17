@@ -94,6 +94,10 @@
       range90d: '90天',
       range30d: '30天',
       range7d: '7天',
+      agentFilterAll: '全部',
+      historyAgentFilterAria: '按 Agent 筛选用量历史',
+      sessionsAgentFilterAria: '按 Agent 筛选近期会话',
+      customRateBadge: '自定义单价',
       valueModeCtrlAria: '金额显示模式',
       valueModeApi: 'API 估值',
       valueModeTokens: '仅看 Token',
@@ -270,6 +274,10 @@
       range90d: '90d',
       range30d: '30d',
       range7d: '7d',
+      agentFilterAll: 'All',
+      historyAgentFilterAria: 'Filter usage history by agent',
+      sessionsAgentFilterAria: 'Filter recent sessions by agent',
+      customRateBadge: 'Custom rate',
       valueModeCtrlAria: 'Value display mode',
       valueModeApi: 'Est. API Value',
       valueModeTokens: 'Tokens Only',
@@ -456,13 +464,18 @@
     return `${rangeLabel}共使用 ${tokensStr} Token，活跃 ${d} 天。`
   }
 
-  function formatHistoryScopeNote(days, cap, lang) {
+  function formatHistoryScopeNote(days, cap, lang, agentName) {
     const d = Math.max(1, Math.round(Number(days) || 365))
     const c = Math.max(1, Math.round(Number(cap) || 400))
+    const agent = typeof agentName === 'string' && agentName.trim() ? agentName.trim() : ''
     if (lang === 'en') {
-      return `Scope: last ${d} days, up to ${c} recent sessions per Agent source.`
+      return agent
+        ? `Scope: ${agent} · last ${d} days, up to ${c} recent sessions per Agent source.`
+        : `Scope: last ${d} days, up to ${c} recent sessions per Agent source.`
     }
-    return `统计口径：近 ${d} 天内，每个 Agent 最多扫描最近 ${c} 个会话。`
+    return agent
+      ? `统计口径：${agent} · 近 ${d} 天内，每个 Agent 最多扫描最近 ${c} 个会话。`
+      : `统计口径：近 ${d} 天内，每个 Agent 最多扫描最近 ${c} 个会话。`
   }
 
   function formatUnattributedNotice(tokensStr, sessions, lang) {
@@ -496,18 +509,24 @@
     return Number(n.toFixed(4)).toString()
   }
 
-  function formatOfficialModelRateShort(rate, lang) {
+  function formatOfficialModelRateShort(rate, lang, isCustom) {
     if (!rate || typeof rate.input !== 'number' || typeof rate.output !== 'number') return ''
     const inp = formatUnitUsd(rate.input)
     const cached = formatUnitUsd(rate.cached)
     const out = formatUnitUsd(rate.output)
+    if (isCustom) {
+      if (lang === 'en') {
+        return `Custom $${inp}/$${cached}/$${out} per 1M`
+      }
+      return `自定义单价 $${inp}/$${cached}/$${out} /1M`
+    }
     if (lang === 'en') {
       return `API $${inp}/$${cached}/$${out} per 1M`
     }
     return `官方单价 $${inp}/$${cached}/$${out} /1M`
   }
 
-  function formatOfficialModelRateTitle(rate, lang) {
+  function formatOfficialModelRateTitle(rate, lang, isCustom) {
     if (!rate || typeof rate.input !== 'number' || typeof rate.output !== 'number') return ''
     const inp = formatUnitUsd(rate.input)
     const cached = formatUnitUsd(rate.cached)
@@ -517,6 +536,16 @@
       typeof rate.cacheWrite === 'number' &&
       Number.isFinite(rate.cacheWrite) &&
       Math.abs(rate.cacheWrite - rate.input) > 1e-9
+    if (isCustom) {
+      if (lang === 'en') {
+        return hasDistinctWrite
+          ? `Custom rate (per 1M tokens): $${inp} in · $${cached} cache read · $${write} cache write · $${out} out`
+          : `Custom rate (per 1M tokens): $${inp} in · $${cached} cache read · $${out} out`
+      }
+      return hasDistinctWrite
+        ? `自定义单价（每百万 Token）：输入 $${inp} · 缓存读 $${cached} · 缓存写 $${write} · 输出 $${out}`
+        : `自定义单价（每百万 Token）：输入 $${inp} · 缓存读 $${cached} · 输出 $${out}`
+    }
     if (lang === 'en') {
       return hasDistinctWrite
         ? `Official API rate (per 1M tokens): $${inp} in · $${cached} cache read · $${write} cache write · $${out} out`
@@ -551,16 +580,17 @@
         const tokStr = fmtTokensFn(m.totalTokens)
         if (m.hasPublicRate && m.estimatedCostUsd != null) {
           const usdStr = fmtCostFn(m.estimatedCostUsd > 0 ? m.estimatedCostUsd : 0.0001)
-          lines.push(`${name}: ${usdStr} (${tokStr})`)
+          const customTag = m.isCustomRate ? ` [${d.customRateBadge}]` : ''
+          lines.push(`${name}: ${usdStr} (${tokStr})${customTag}`)
         } else {
           lines.push(`${name}: — ${d.unpricedModel} (${tokStr})`)
         }
       }
       if (cost.officialRate) {
-        lines.push(formatOfficialModelRateTitle(cost.officialRate, lang))
+        lines.push(formatOfficialModelRateTitle(cost.officialRate, lang, Boolean(cost.primaryRateIsCustom)))
       }
     } else if (cost.officialRate) {
-      lines.push(formatOfficialModelRateTitle(cost.officialRate, lang))
+      lines.push(formatOfficialModelRateTitle(cost.officialRate, lang, Boolean(cost.primaryRateIsCustom)))
     }
     if (cost.savedUsd > 0) {
       const savedStr = fmtCostFn(cost.savedUsd)
@@ -652,6 +682,11 @@
           return lang === 'en'
             ? `${base} · ${estStr} (partial)`
             : `${base} · ${estStr}（部分计价）`
+        }
+        if (entry.isCustomRate) {
+          return lang === 'en'
+            ? `${base} · ${estStr} (${dict(lang).customRateBadge})`
+            : `${base} · ${estStr}（${dict(lang).customRateBadge}）`
         }
         return `${base} · ${estStr}`
       }
@@ -783,6 +818,9 @@
       return lang === 'en' ? `Cache Expiring · ~${rem} left` : `缓存快过期了 · 约剩 ${rem}`
     }
     const idle = formatDurationShort(idleMs, { lang })
+    if (status === 'dormant') {
+      return lang === 'en' ? `Cache cold · ${idle} idle` : `缓存已失效 · 已间隔 ${idle}`
+    }
     return lang === 'en' ? `Cache Likely Expired · Idle ${idle}` : `缓存可能已过期 · 已间隔 ${idle}`
   }
 
@@ -839,6 +877,11 @@
       return lang === 'en'
         ? `If expired, next reply recomputes ~${tokensStr} tokens`
         : `过期后再发预计重算 ~${tokensStr} tokens`
+    }
+    if (status === 'dormant') {
+      return lang === 'en'
+        ? `Resuming may recompute ~${tokensStr} tokens`
+        : `若继续对话预计重算 ~${tokensStr} tokens`
     }
     return lang === 'en'
       ? `Replying now may recompute ~${tokensStr} tokens`

@@ -25,10 +25,10 @@
   | **ZCode** | `ZCD` | `~/.zcode/cli/db/db.sqlite` | Tokens、缓存率、思考占比、回合数、TTFT、tok/s |
   | **GitHub Copilot CLI** | `CPL` | `~/.copilot/session-state/*/events.jsonl` | Tokens、缓存率、思考占比、回合数 |
   | **Gemini CLI** | `GEM` | `~/.gemini/tmp/*/chats/*.{json,jsonl}` | Tokens、缓存率、思考占比、回合数、tok/s |
-  | **pi** | `pi` | `~/.pi/agent/sessions/**/*.jsonl` | Tokens、缓存率、思考占比、回合数、tok/s |
-  | **OMP** | `OMP` | `~/.omp/agent/sessions/**/*.jsonl` | Tokens、缓存率、思考占比、回合数、tok/s |
-  | **Prime Agent** | `PRM` | `~/.prime/agent/sessions/**/*.jsonl` | Tokens、缓存率、思考占比、回合数、tok/s |
-  | **OpenClaw** | `OCW` | `~/.openclaw/agents/*/sessions/*.jsonl` | Tokens、缓存率、思考占比、回合数、tok/s |
+  | **pi** | `pi` | `~/.pi/agent/sessions/**/*.jsonl` | Tokens、缓存率、思考占比、回合数、TTFT、tok/s |
+  | **OMP** | `OMP` | `~/.omp/agent/sessions/**/*.jsonl` | Tokens、缓存率、思考占比、回合数、TTFT、tok/s |
+  | **Prime Agent** | `PRM` | `~/.prime/agent/sessions/**/*.jsonl` | Tokens、缓存率、思考占比、回合数、TTFT、tok/s |
+  | **OpenClaw** | `OCW` | `~/.openclaw/agents/*/sessions/*.jsonl` | Tokens、缓存率、思考占比、回合数、TTFT、tok/s |
   | **Qoder CLI**（含 Qoder CN） | `QDR` | `~/.qoder/projects/**/*.jsonl` 与 `~/.qoder-cn/projects` | Tokens、缓存率、回合数、TTFT、tok/s |
   | **Kimi Code** | `KMI` | `~/.kimi-code/sessions/**/state.json` + `wire.jsonl` | Tokens、缓存率、回合数、tok/s |
   | **Muse** | `MUS` | `~/.local/share/muse/sessions/**/session.jsonl` | Tokens、缓存率、回合数、tok/s |
@@ -41,13 +41,13 @@
 - **完整中英双语（i18n）支持**：自动跟随 Orca 界面语言或系统语言（`auto`），也可在面板/浮窗顶部或插件设置中一键切换 `自动 / 中文 / EN`，底部状态栏、Tooltip、侧边栏面板与独立悬浮窗实时同步生效。
 - **浅色 / 深色 / 自动主题自适应**：侧边栏面板与独立浮窗均自动跟随 Orca 浅色/深色主题与 `--orca-*` 变量，也可在面板/浮窗顶部或插件设置中手动切换 `自动 / 浅色 / 深色` 并实时同步。
 - **详情侧边栏与可选底栏上方浮窗**：点击底部状态栏可一键展开/收起右侧面板（默认跨平台标准模式）；也可在设置或面板顶部开启「底栏浮窗」开关（`clickOpenMode: popover`）或执行命令 `turn-metrics.togglePopover`，点击底栏后直接在状态栏正上方弹出独立置顶宽屏浮窗（支持失焦自动关闭 `popoverAutoClose`、Esc 关闭、临时固定、自定义默认视图 `defaultPanelTab`，以及浅色/深色/自动主题同步）。
-- **365 天用量历史、精准按日/按模型聚合、官方 API 单价覆盖率与可选维度 CSV 导出**：一键切换「用量历史」视图，支持 `近 365 天 / 90天 / 30天 / 7天` 筛选（底部明确展示实际扫描口径：近 365 天、每个 Agent 最多 400 个会话），展示会话数、消息数、总 Token、活跃天数、当前/最长连续天数、缓存命中节省、GitHub 风格 365 天热力图、**按项目聚合统计**（自动合并同一项目的多个 worktree 与多 Agent 消耗）与模型/Agent 占比排行。所有回合均在 30 轮实时列表截断*之前*按真实调用日期与真实模型分桶汇总，缺少时间戳或仅含会话级汇总的残差会单独披露，绝不污染 7 天/30 天窗口；支持一键切换 **API 估值 / 仅看 Token**（通过 `storage:own` 在侧边栏、浮窗与实时缓存卡片间同步，适合订阅/额度用户）、透明展示各模型采用的 **原始官方 API 刊例单价** 与 **单价覆盖率**（无官方单价模型显示 `— 无官方 API 单价`，绝不误报 `$0.00`），并支持通过 **导出 CSV** 菜单自由选择导出 **全部汇总 / 概览汇总 / 每日明细 / 项目分布 / 模型分布**（模型表附带原始官方 API 单价列）的 100% 同口径 UTF-8 BOM 安全表格（侧边栏走 Orca `files.saveAs`，浮窗自动降级浏览器下载）。
+- **365 天用量历史、按 Agent 快捷筛选、离线自定义单价与可选维度 CSV 导出**：一键切换「用量历史」视图，支持 `近 365 天 / 90天 / 30天 / 7天` 与按 CLI Agent 筛选（用量历史与近期会话均仅展示实际有记录的 Agent 胶囊，绝不堆叠 20 个空按钮），联动刷新核心 KPI、365 天热力图与每日模型占比条、**按项目聚合统计**（自动合并同一项目的多个 worktree 与多 Agent 消耗）、模型/Agent 分布以及 5 维度 CSV 导出。所有回合均在 30 轮实时列表截断*之前*按真实调用日期与真实模型分桶汇总，缺少时间戳或仅含会话级汇总的残差会单独披露，绝不污染 7 天/30 天窗口；支持一键切换 **API 估值 / 仅看 Token**（通过 `storage:own` 在侧边栏、浮窗与实时缓存卡片间同步，适合订阅/额度用户）、透明展示各模型采用的 **原始官方 API 刊例单价** 与 **单价覆盖率**（无官方单价模型显示 `— 无官方 API 单价`，绝不误报 `$0.00`），并支持通过 `customModelRates` 可选离线自定义新模型或私有别名单价（零联网，界面与 CSV 明确标注「自定义单价」）；通过 **导出 CSV** 菜单自由选择导出 **全部汇总 / 概览汇总 / 每日明细 / 项目分布 / 模型分布** 的 100% 同口径 UTF-8 BOM 安全表格（侧边栏走 Orca `files.saveAs`，浮窗自动降级浏览器下载）。
 - **状态栏档位、自由组合显示项、三种口径与 Agent 前缀**：支持在面板或设置中一键切换 **极简**（`126.8 tok/s`）、**日常**（`12.3k • 92% │ TTFT 1.2s │ 126.8 tok/s`）、**完整**（默认）与 **自定义**（`statusBarPreset` + `statusBarSections`），并可在面板中自由勾选任意组合的 6 个状态栏指标（`Tokens` / `缓存` / `推理占比` / `回合` / `TTFT` / `速率`）；支持 **会话累计 / 最近回合 / 当前上下文** 口径与 Agent 前缀（`[DSH]`/`[AGY]`/`[CC]`/`[CDX]`/`[OC]`/`[ZCD]`/`[CPL]`/`[GEM]`/`[pi]`/`[HRM]` 等），即使极简模式下悬停 Tooltip 依然保留完整明细。
 - **推理 Token 占比与更精准的 TTFT / 速率统计**：当 Agent 日志记录了思考（Reasoning/Thinking）Token 时，在底部状态栏（`推理 xx%`，自定义模式显式开启且无数据时显示 `推理 --`）、「当前会话」摘要、回合明细与 Tooltip 中展示真实数量及占输出比例（当会话未单独上报思考 Token 时，摘要区诚实提示「该会话未单独上报思考 Token」，不编造估算值）；区分 Codex 首次内部活动与首个可见文本响应以提升 TTFT 准确度，并过滤极短回合因日志时间粒度导致的 `tok/s` 异常尖峰。
 - **增量 JSONL 读取与 LRU 缓存**：对持续追加写入的 JSONL 会话日志（Codex、Claude Code、pi、Hermes）按字节偏移量增量读取，安全处理半行写入与截断回退，并在全部适配器中采用有界 LRU 缓存。
 - **相邻回合上下文净增减与日志实报窗口进度条**：在「回合明细」中按时间顺序简洁标注本轮相对上一轮的上下文净变化（`+10k` 浅色增长、`+30k` 醒目预警暴涨、`-10k` 压缩回落如 `/compact`）；当日志明确上报模型上下文上限（如 Codex `model_context_window`）时，自动展示简洁占用条（`已用 / 上限 (%)`），绝不靠模型名猜测。
 - **当前会话区块一键折叠**：点击「状态栏与口径」「缓存保鲜预警」「回合明细」「全部 Agent 近期会话」标题栏即可折叠/展开（缓存卡片可折叠为单行状态条），折叠状态通过插件自有存储持久保存并在重启、侧边栏与浮窗间实时同步。
-- **缓存保鲜预警与过期重算提示（可选开关 + 面板内自定义阈值）**：长时间离开后回到旧会话时，在发送下一条消息前即可直观看到提示词缓存状态（**缓存有效 / 缓存快过期了 / 缓存可能已过期**）与 1 秒平滑倒计时（默认按模型/厂家自动窗口：DeepSeek `60m`、Google Gemini `10m`、Claude / OpenAI / Qwen / GLM / Kimi / Grok / 豆包 / MiniMax / Mistral / Nova / Llama `5m`，未知模型按 Agent 兜底）、续聊预计重算 Token 数及命中 vs 重算估算费用对比；超出提醒阈值（默认 `120k`）时自动提示 `/compact` 压缩或新开会话，并在底部状态栏与 Tooltip 醒目提示 `⚠缓存已过`，同时在「回合明细」中以更克制的 **疑似未命中** 标记受影响回合（自动排除 `/compact` 缩容、会话内切换模型与多工具调用误报）。支持点击卡片右上角 `⚙` 直接在面板内修改提醒阈值与保鲜窗口，或通过 `缓存预警: 开/关` / `enableCacheExpiryWarning` 一键开关。
+- **分级缓存保鲜预警与久未活跃静默态（可选开关 + 面板内自定义阈值）**：回到旧会话时，在发送下一条消息前直观展示缓存状态：**缓存有效**（绿色）、**缓存快过期了**（琥珀色）、**缓存可能已过期**（刚过期 6 小时内，底部状态栏与卡片保持醒目 `⚠缓存已过` 预警）、以及 **缓存已失效静默态**（过期超 6 小时，自动隐藏底部刺眼红字预警并将卡片切换为柔和中性灰，同时保留续聊重算 Token/费用与 `/compact` 建议，查阅历史对话不再被打扰）。内置 1 秒平滑倒计时（默认按模型/厂家自动窗口：DeepSeek `60m`、Google Gemini `10m`、Claude / OpenAI / Qwen / GLM / Kimi / Grok / 豆包 / MiniMax / Mistral / Nova / Llama `5m`，未知模型按 Agent 兜底）、续聊预计重算 Token 数及命中 vs 重算估算费用对比，以及「回合明细」中克制的 **疑似未命中** 标记（自动排除 `/compact` 缩容、会话内切换模型与多工具调用误报）。支持点击卡片右上角 `⚙` 直接在面板内修改提醒阈值与保鲜窗口，或通过 `缓存预警: 开/关` / `enableCacheExpiryWarning` 一键开关。
 - **丝滑流式渲染与动态指标**：基于 Key 的增量 DOM 局部更新（实时刷新不闪烁，完整保留滚动位置、悬停与焦点），配合 `requestAnimationFrame` 等宽数字平滑插值、骨架屏加载占位、生成中实时脉冲/流光状态提示、自适应深浅主题的细滚动条与热力图滚轮/拖拽浏览，并完整遵循 `prefers-reduced-motion` 无障碍设置。
 - **零外部依赖、纯本地只读**：仅使用 Node.js 内置模块（含 `node:sqlite`），绝不修改任何会话数据库，不发起任何外部网络请求，不上传任何数据。
 
@@ -79,6 +79,7 @@ orca plugin install https://github.com/lciop123/orca-turn-metrics.git
 | `enableCacheExpiryWarning` | `true`（默认）、`false` | 是否开启缓存过期预警卡片、状态栏过期提示与回合缓存失效标记（也可在当前会话内一键切换 `缓存预警: 开/关`） |
 | `cacheTtlMinutes` | `0`（默认自动）、`1`–`1440` | 提示词缓存保鲜窗口（分钟；`0` = 按模型/厂家自动：DeepSeek `60m`、Gemini `10m`、Claude/OpenAI/Qwen/GLM/Kimi/Grok/豆包/MiniMax/Mistral/Nova/Llama `5m`，未知模型按 Agent 兜底；可在卡片右上角 `⚙` 直接修改） |
 | `compactRecommendK` | `120`（默认 `120k`，`0`–`2000`） | 缓存快过期/已过期时建议执行 `/compact` 的提醒阈值（单位 `k`，`0` 关闭建议条；可在卡片右上角 `⚙` 直接修改） |
+| `customModelRates` | `""`（默认仅内置官方价） | 可选离线自定义模型每百万 Token 单价（美元，零联网）。支持 JSON（`{"gpt-6.5":{"input":2.5,"cacheRead":0.25,"output":15}}`）或分号/换行简写（`my-model=2.5,0.25,15` 或 `my-model=2.5,0.25,3.125,15`） |
 
 ## 开发与测试
 

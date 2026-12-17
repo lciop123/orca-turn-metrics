@@ -168,15 +168,157 @@ function normalizePricingCandidate(raw: string | undefined): string | null {
   return s
 }
 
-export function lookupModelPrice(model: string | undefined): ModelPricePerM | null {
+export type CustomModelRateMap = Map<string, ModelPricePerM>
+
+export interface ResolvedModelPrice {
+  price: ModelPricePerM
+  isCustom: boolean
+}
+
+function parseNonNegFinite(v: unknown): number | null {
+  if (typeof v === 'number') {
+    return Number.isFinite(v) && v >= 0 ? v : null
+  }
+  if (typeof v === 'string') {
+    const t = v.trim()
+    if (!t) return null
+    const n = Number(t)
+    return Number.isFinite(n) && n >= 0 ? n : null
+  }
+  return null
+}
+
+function coerceCustomRateValue(raw: unknown): ModelPricePerM | null {
+  if (Array.isArray(raw)) {
+    if (raw.length !== 3 && raw.length !== 4) return null
+    const nums = raw.map(parseNonNegFinite)
+    if (nums.some((n) => n === null)) return null
+    const [inp, cached, third, fourth] = nums as number[]
+    return raw.length === 4
+      ? { input: inp, cached, cacheWrite: third, output: fourth }
+      : { input: inp, cached, cacheWrite: inp, output: third }
+  }
+  if (!raw || typeof raw !== 'object') return null
+  const rec = raw as Record<string, unknown>
+  const input = parseNonNegFinite(rec.input ?? rec.in)
+  const output = parseNonNegFinite(rec.output ?? rec.out)
+  if (input === null || output === null) return null
+
+  const rawCached = rec.cacheRead ?? rec.cached ?? rec.cache_read
+  const cached = rawCached === undefined ? input : parseNonNegFinite(rawCached)
+  const rawWrite = rec.cacheWrite ?? rec.cache_write ?? rec.cacheCreation ?? rec.cache_creation
+  const cacheWrite = rawWrite === undefined ? input : parseNonNegFinite(rawWrite)
+  if (cached === null || cacheWrite === null) return null
+
+  return { input, cached, cacheWrite, output }
+}
+
+/**
+ * Parses offline user-supplied custom per-1M token API rates.
+ * Supports either:
+ *   1) JSON object: {"gpt-6.5": {"input": 2.5, "cacheRead": 0.25, "output": 15}}
+ *      (optional cacheWrite; also accepts "cached" or [in, cacheRead, out] / [in, cacheRead, cacheWrite, out])
+ *   2) Shorthand lines/semicolons:
+ *      model=in,cacheRead,out  OR  model=in,cacheRead,cacheWrite,out
+ * Invalid or malformed entries are ignored safely without throwing.
+ */
+export function parseCustomModelRates(raw?: string | null): CustomModelRateMap {
+  const out: CustomModelRateMap = new Map()
+  if (typeof raw !== 'string') return out
+  const trimmed = raw.trim()
+  if (!trimmed) return out
+
+  const exactKeys = new Set<string>()
+  const register = (rawKey: string, rate: ModelPricePerM): void => {
+    const key = rawKey.trim()
+    if (!key) return
+    const exactLower = key.toLowerCase()
+    exactKeys.add(exactLower)
+    out.set(exactLower, rate)
+    const norm = normalizeModelName(key)?.toLowerCase()
+    if (norm && norm !== exactLower && !exactKeys.has(norm)) {
+      out.set(norm, rate)
+    }
+    const pricingCand = normalizePricingCandidate(key)?.toLowerCase()
+    if (pricingCand && pricingCand !== exactLower && !exactKeys.has(pricingCand)) {
+      out.set(pricingCand, rate)
+    }
+  }
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          const rate = coerceCustomRateValue(v)
+          if (rate) register(k, rate)
+        }
+        return out
+      }
+    } catch {
+      // Fall through to forgiving line/semicolon parser so partial shorthand still works safely
+    }
+  }
+
+  for (const segment of trimmed.split(/[\r\n;]+/)) {
+    const line = segment.trim()
+    if (!line || line.startsWith('#') || line.startsWith('//')) continue
+    const eqIdx = line.indexOf('=')
+    if (eqIdx <= 0) continue
+    const rawKey = line.slice(0, eqIdx).trim()
+    const rawVals = line.slice(eqIdx + 1).trim()
+    if (!rawKey || !rawVals) continue
+    const parts = rawVals
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0)
+    const rate = coerceCustomRateValue(parts)
+    if (rate) register(rawKey, rate)
+  }
+
+  return out
+}
+
+export function lookupModelPriceDetail(
+  model: string | undefined,
+  customRates?: CustomModelRateMap | null
+): ResolvedModelPrice | null {
+  if (customRates && customRates.size > 0 && typeof model === 'string') {
+    const raw = model.trim()
+    if (raw && raw !== '<synthetic>' && raw !== 'unknown' && raw !== '未知模型' && raw !== '__unknown__') {
+      const exactHit = customRates.get(raw.toLowerCase())
+      if (exactHit) return { price: exactHit, isCustom: true }
+      const norm = normalizeModelName(raw)?.toLowerCase()
+      if (norm) {
+        const normHit = customRates.get(norm)
+        if (normHit) return { price: normHit, isCustom: true }
+      }
+      const cand = normalizePricingCandidate(raw)?.toLowerCase()
+      if (cand) {
+        const candHit = customRates.get(cand)
+        if (candHit) return { price: candHit, isCustom: true }
+      }
+    }
+  }
+
   const candidate = normalizePricingCandidate(model)
   if (!candidate) return null
   const matched = MODEL_PRICING.find((p) => p.pattern.test(candidate))
-  return matched ? matched.price : null
+  return matched ? { price: matched.price, isCustom: false } : null
 }
 
-export function hasPublicModelRate(model: string | undefined): boolean {
-  return lookupModelPrice(model) !== null
+export function lookupModelPrice(
+  model: string | undefined,
+  customRates?: CustomModelRateMap | null
+): ModelPricePerM | null {
+  return lookupModelPriceDetail(model, customRates)?.price ?? null
+}
+
+export function hasPublicModelRate(
+  model: string | undefined,
+  customRates?: CustomModelRateMap | null
+): boolean {
+  return lookupModelPrice(model, customRates) !== null
 }
 
 export function computePricingCoverage(
@@ -210,9 +352,10 @@ export function estimateCostUsd(
   input: number,
   cached: number,
   cacheWrite: number,
-  output: number
+  output: number,
+  customRates?: CustomModelRateMap | null
 ): number | null {
-  const price = lookupModelPrice(model)
+  const price = lookupModelPrice(model, customRates)
   if (!price) return null
   const usd =
     (Math.max(0, input) * price.input +
@@ -227,22 +370,26 @@ export interface ColdVsWarmCostEstimate {
   coldCostUsd: number
   warmCostUsd: number
   extraCostUsd: number
+  isCustomRate?: boolean
 }
 
 export function estimateColdVsWarmCost(
   model: string | undefined,
-  tokens: number
+  tokens: number,
+  customRates?: CustomModelRateMap | null
 ): ColdVsWarmCostEstimate | null {
   if (!model || !Number.isFinite(tokens) || tokens <= 0) return null
-  const price = lookupModelPrice(model)
-  if (!price) return null
+  const resolved = lookupModelPriceDetail(model, customRates)
+  if (!resolved) return null
+  const { price, isCustom } = resolved
   const coldCostUsd = (tokens * price.input) / 1_000_000
   const warmCostUsd = (tokens * price.cached) / 1_000_000
   if (!Number.isFinite(coldCostUsd) || !Number.isFinite(warmCostUsd)) return null
   return {
     coldCostUsd,
     warmCostUsd,
-    extraCostUsd: Math.max(0, coldCostUsd - warmCostUsd)
+    extraCostUsd: Math.max(0, coldCostUsd - warmCostUsd),
+    ...(isCustom ? { isCustomRate: true } : {})
   }
 }
 
@@ -255,7 +402,8 @@ const UNKNOWN_SESSION_MODEL_KEY = '未知模型'
  * savings vs standard input price, and returns honest pricing coverage (never $0.00 when unpriced).
  */
 export function computeSessionCostSummary(
-  session: SessionMetrics | null | undefined
+  session: SessionMetrics | null | undefined,
+  customRates?: CustomModelRateMap | null
 ): SessionCostSummary | null {
   if (!session) return null
 
@@ -366,11 +514,14 @@ export function computeSessionCostSummary(
   let unpricedTokens = 0
   let unpricedModelCount = 0
 
+  let hasCustomRates = false
   for (const [model, acc] of byModel.entries()) {
     const tok = acc.input + acc.cached + acc.cacheWrite + acc.output
     if (tok <= 0) continue
-    const price = model === UNKNOWN_SESSION_MODEL_KEY ? null : lookupModelPrice(model)
-    const cost = price ? estimateCostUsd(model, acc.input, acc.cached, acc.cacheWrite, acc.output) : null
+    const resolved = model === UNKNOWN_SESSION_MODEL_KEY ? null : lookupModelPriceDetail(model, customRates)
+    const price = resolved?.price ?? null
+    const isCustom = Boolean(resolved?.isCustom)
+    const cost = price ? estimateCostUsd(model, acc.input, acc.cached, acc.cacheWrite, acc.output, customRates) : null
     const saved =
       price && acc.cached > 0
         ? (acc.cached * Math.max(0, price.input - price.cached)) / 1_000_000
@@ -379,6 +530,7 @@ export function computeSessionCostSummary(
       totalCostUsd += cost
       totalSavedUsd += saved
       pricedTokens += tok
+      if (isCustom) hasCustomRates = true
     } else {
       unpricedTokens += tok
       unpricedModelCount += 1
@@ -389,6 +541,7 @@ export function computeSessionCostSummary(
       estimatedCostUsd: cost,
       savedUsd: Number.isFinite(saved) ? saved : 0,
       hasPublicRate: Boolean(price),
+      ...(isCustom ? { isCustomRate: true } : {}),
       officialRate: price
     })
   }
@@ -409,7 +562,9 @@ export function computeSessionCostSummary(
     totalTokens,
     pricingCoverage,
     hasUnpricedModels: unpricedModelCount > 0,
+    ...(hasCustomRates ? { hasCustomRates: true } : {}),
     officialRate: primaryPriced?.officialRate ?? null,
+    ...(primaryPriced?.isCustomRate ? { primaryRateIsCustom: true } : {}),
     ...(primaryPriced ? { primaryModel: primaryPriced.model } : {}),
     models
   }

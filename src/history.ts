@@ -1,7 +1,13 @@
 import { isPathInside, normFsPath } from './adapters/common.ts'
 import { normalizeNativeIdVariants, workspaceLookupKeys } from './orca-domain.ts'
-import { computePricingCoverage, estimateCostUsd, hasPublicModelRate, lookupModelPrice } from './pricing.ts'
 import {
+  computePricingCoverage,
+  estimateCostUsd,
+  lookupModelPriceDetail,
+  type CustomModelRateMap
+} from './pricing.ts'
+import {
+  ALL_SOURCES,
   calcCachePct,
   normalizeModelName,
   toLocalDateKey,
@@ -9,6 +15,7 @@ import {
   type AgentUsageSummary,
   type DailyHeatmapCell,
   type DailyModelBreakdown,
+  type HistoryAgentFilter,
   type HistoryRange,
   type ModelUsageSummary,
   type ProjectUsageSummary,
@@ -217,6 +224,15 @@ const UNKNOWN_MODEL_KEY = '未知模型'
 export { estimateCostUsd } from './pricing.ts'
 export { toLocalDateKey } from './protocol.ts'
 
+const VALID_AGENT_SOURCE_SET = new Set<string>(ALL_SOURCES)
+
+export function normalizeHistoryAgentFilter(v: unknown): HistoryAgentFilter {
+  if (typeof v !== 'string') return 'all'
+  const clean = v.trim().toLowerCase()
+  if (!clean || clean === 'all') return 'all'
+  return VALID_AGENT_SOURCE_SET.has(clean) ? (clean as AgentSource) : 'all'
+}
+
 export function normalizeHistoryRange(v: unknown): HistoryRange {
   if (v === '7d' || v === '30d' || v === '90d' || v === '365d') return v
   if (v === 'all') return '365d'
@@ -401,9 +417,16 @@ export function buildUsageHistory(
   rangeInput: HistoryRange | 'all' = '365d',
   nowMs = Date.now(),
   projectCatalog?: ProjectCatalog,
-  options?: { scanWindowDays?: number; perSourceSessionCap?: number }
+  options?: {
+    scanWindowDays?: number
+    perSourceSessionCap?: number
+    agentFilter?: HistoryAgentFilter | string | null
+    customRates?: CustomModelRateMap | null
+  }
 ): UsageHistoryPayload {
   const range = normalizeHistoryRange(rangeInput)
+  const agentFilter = normalizeHistoryAgentFilter(options?.agentFilter)
+  const customRates = options?.customRates ?? null
   const cutoffDateKey = toLocalDateKey(rangeCutoffMs(range, nowMs))
   const heatmapCutoffMs = rangeCutoffMs('365d', nowMs)
   const todayDateKey = toLocalDateKey(nowMs)
@@ -429,7 +452,7 @@ export function buildUsageHistory(
     sessionKeys: Set<string>
     turns: number
     modelTokens: Map<string, number>
-    modelBreakdown: Map<string, { tokens: number; costUsd: number; hasOfficialRate: boolean }>
+    modelBreakdown: Map<string, { tokens: number; costUsd: number; hasOfficialRate: boolean; isCustomRate: boolean }>
     costUsd: number
     pricedTokens: number
     unpricedTokens: number
@@ -490,6 +513,7 @@ export function buildUsageHistory(
   const projectAccMap = new Map<string, ProjectAcc>()
 
   const activeSessionKeys = new Set<string>()
+  const rangeAgentTokens = new Map<AgentSource, number>()
   let turnCount = 0
   let inputTokens = 0
   let cachedTokens = 0
@@ -501,6 +525,29 @@ export function buildUsageHistory(
 
   for (const s of uniqueSessions) {
     const { buckets, unattributedTokens: sessUnattr } = extractSessionBucketsAndResidual(s)
+
+    let sessionRangeTokens = 0
+    let sessionHasRangeActivity = false
+    for (const b of buckets) {
+      if (!b.date || b.date < cutoffDateKey || b.date > todayDateKey) continue
+      const bTok =
+        Math.max(0, b.input || 0) +
+        Math.max(0, b.cached || 0) +
+        Math.max(0, b.cacheWrite || 0) +
+        Math.max(0, b.output || 0)
+      const bTurns = Math.max(0, b.turns || 0)
+      if (bTok > 0 || bTurns > 0) {
+        sessionHasRangeActivity = true
+        sessionRangeTokens += bTok
+      }
+    }
+    if (sessionHasRangeActivity) {
+      rangeAgentTokens.set(s.source, (rangeAgentTokens.get(s.source) || 0) + sessionRangeTokens)
+    }
+
+    if (agentFilter !== 'all' && s.source !== agentFilter) {
+      continue
+    }
 
     // Track unattributable residuals explicitly when the session belongs to the scanned horizon,
     // without ever dumping them onto a day, model, or narrow range window.
@@ -523,8 +570,13 @@ export function buildUsageHistory(
       if (bTok <= 0 && bTurns <= 0) continue
 
       const modelName = normalizeModelName(b.model) || UNKNOWN_MODEL_KEY
-      const hasRate = hasPublicModelRate(modelName === UNKNOWN_MODEL_KEY ? undefined : modelName)
-      const bucketCost = hasRate ? estimateCostUsd(modelName, bIn, bCached, bWrite, bOut) : null
+      const resolvedPrice =
+        modelName === UNKNOWN_MODEL_KEY ? null : lookupModelPriceDetail(modelName, customRates)
+      const hasRate = resolvedPrice !== null
+      const isCustom = Boolean(resolvedPrice?.isCustom)
+      const bucketCost = hasRate
+        ? estimateCostUsd(modelName, bIn, bCached, bWrite, bOut, customRates)
+        : null
 
       activeSessionKeys.add(s.key)
       turnCount += bTurns
@@ -567,13 +619,14 @@ export function buildUsageHistory(
         dAcc.modelTokens.set(modelName, (dAcc.modelTokens.get(modelName) || 0) + bTok)
         let dModel = dAcc.modelBreakdown.get(modelName)
         if (!dModel) {
-          dModel = { tokens: 0, costUsd: 0, hasOfficialRate: false }
+          dModel = { tokens: 0, costUsd: 0, hasOfficialRate: false, isCustomRate: false }
           dAcc.modelBreakdown.set(modelName, dModel)
         }
         dModel.tokens += bTok
         if (bucketCost != null) {
           dModel.costUsd += bucketCost
           dModel.hasOfficialRate = true
+          if (isCustom) dModel.isCustomRate = true
           dAcc.costUsd += bucketCost
           dAcc.pricedTokens += bTok
         } else {
@@ -751,7 +804,8 @@ export function buildUsageHistory(
               totalTokens: entry.tokens,
               sharePct: Math.round((entry.tokens / tok) * 1000) / 10,
               estimatedCostUsd: entry.hasOfficialRate ? entry.costUsd : null,
-              hasOfficialRate: entry.hasOfficialRate
+              hasOfficialRate: entry.hasOfficialRate,
+              ...(entry.isCustomRate ? { isCustomRate: true } : {})
             }))
         : undefined
     heatmapDays.push({
@@ -777,16 +831,23 @@ export function buildUsageHistory(
   let totalPricedTokens = 0
   let totalUnpricedTokens = 0
   let totalUnpricedModelCount = 0
+  let hasCustomRates = false
 
   const models: ModelUsageSummary[] = [...modelAccMap.values()]
     .map((m) => {
       const mTotal = m.input + m.cached + m.cacheWrite + m.output
-      const officialRate = lookupModelPrice(m.model === UNKNOWN_MODEL_KEY ? undefined : m.model)
+      const resolvedPrice =
+        m.model === UNKNOWN_MODEL_KEY ? null : lookupModelPriceDetail(m.model, customRates)
+      const officialRate = resolvedPrice?.price ?? null
       const hasRate = officialRate !== null
-      const cost = hasRate ? estimateCostUsd(m.model, m.input, m.cached, m.cacheWrite, m.output) : null
+      const isCustom = Boolean(resolvedPrice?.isCustom)
+      const cost = hasRate
+        ? estimateCostUsd(m.model, m.input, m.cached, m.cacheWrite, m.output, customRates)
+        : null
       if (cost != null && mTotal > 0) {
         totalCostUsd += cost
         totalPricedTokens += mTotal
+        if (isCustom) hasCustomRates = true
       } else if (mTotal > 0) {
         totalUnpricedTokens += mTotal
         totalUnpricedModelCount += 1
@@ -812,6 +873,7 @@ export function buildUsageHistory(
         avgTps: m.timedOut > 0 && m.timedGenMs > 0 ? m.timedOut / (m.timedGenMs / 1000) : null,
         estimatedCostUsd: cost != null && mTotal > 0 ? cost : null,
         hasPublicRate: hasRate,
+        ...(isCustom ? { isCustomRate: true } : {}),
         officialRate,
         pricingCoverage: mCov,
         sharePct: totalTokens > 0 ? Math.round((mTotal / totalTokens) * 1000) / 10 : 0
@@ -871,9 +933,18 @@ export function buildUsageHistory(
     })
     .sort((a, b) => b.totalTokens - a.totalTokens)
 
+  const availableAgents: AgentSource[] = [...rangeAgentTokens.entries()]
+    .sort((a, b) => (b[1] !== a[1] ? b[1] - a[1] : ALL_SOURCES.indexOf(a[0]) - ALL_SOURCES.indexOf(b[0])))
+    .map(([src]) => src)
+  if (agentFilter !== 'all' && !availableAgents.includes(agentFilter)) {
+    availableAgents.push(agentFilter)
+  }
+
   return {
     generatedAt: nowMs,
     range,
+    agentFilter,
+    availableAgents,
     scanWindowDays: options?.scanWindowDays ?? HISTORY_SCAN_WINDOW_DAYS,
     perSourceSessionCap: options?.perSourceSessionCap ?? HISTORY_PER_SOURCE_SESSION_CAP,
     sessionCount,
@@ -891,6 +962,7 @@ export function buildUsageHistory(
     longestStreakDays,
     estimatedCostUsd: pricingCoverage.pricedTokens > 0 ? totalCostUsd : null,
     pricingCoverage,
+    ...(hasCustomRates ? { hasCustomRates: true } : {}),
     unattributedTokens,
     unattributedSessions,
     heatmapDays,

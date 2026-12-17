@@ -37,10 +37,18 @@ const STATUS_BAR_SECTIONS = ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 's
 const COLLAPSIBLE_SECTIONS = ['controls', 'cacheHealth', 'turns', 'sessions']
 const COLLAPSED_STORAGE_LOCAL_KEY = 'orca-turn-metrics:collapsedSections'
 const VALUE_MODE_LOCAL_KEY = 'orca-turn-metrics:valueDisplayMode'
+const CACHE_DORMANT_AFTER_EXPIRY_MS = 6 * 3_600_000
 
 function normalizeHistoryRangeUi(v) {
   if (v === '7d' || v === '30d' || v === '90d' || v === '365d') return v
   return '365d'
+}
+
+function normalizeHistoryAgentFilterUi(v) {
+  if (typeof v !== 'string') return 'all'
+  const clean = v.trim().toLowerCase()
+  if (!clean || clean === 'all') return 'all'
+  return Object.prototype.hasOwnProperty.call(SOURCE_LABELS, clean) ? clean : 'all'
 }
 
 function normalizeValueDisplayModeUi(v) {
@@ -656,6 +664,8 @@ const el = (id) => document.getElementById(id)
 let activeMainTab = 'history'
 let activeHistSub = 'overview'
 let activeRange = '365d'
+let activeHistoryAgent = 'all'
+let activeSessionsAgent = 'all'
 let valueDisplayMode = 'api-value'
 let valueModeMutationSeq = 0
 let pendingValueMode = null
@@ -1030,12 +1040,15 @@ function applyStaticTranslations() {
 
   const scopeNoteEl = el('historyScopeNote')
   if (scopeNoteEl) {
+    const scopeAgent = normalizeHistoryAgentFilterUi(lastHistory?.agentFilter ?? activeHistoryAgent)
+    const scopeAgentName = scopeAgent !== 'all' ? getSourceMeta(scopeAgent).name : ''
     setTextIfChanged(
       scopeNoteEl,
       I18N.formatHistoryScopeNote(
         lastHistory?.scanWindowDays || 365,
         lastHistory?.perSourceSessionCap || 400,
-        activeLang
+        activeLang,
+        scopeAgentName
       )
     )
   }
@@ -1330,6 +1343,7 @@ async function loadHistory(force = false, opts = {}) {
   try {
     const data = await bridge.request('getHistory', {
       range: activeRange,
+      agent: activeHistoryAgent,
       force
     })
     if (seq !== historyReqSeq) return
@@ -1348,6 +1362,94 @@ async function loadHistory(force = false, opts = {}) {
       setHistoryLoadingState(false)
     }
   }
+}
+
+function renderAgentFilterBar(container, agents, activeAgent, ariaLabel, lang) {
+  if (!container) return
+  const list = Array.isArray(agents) ? agents.filter((a) => Boolean(a)) : []
+  if (!list.length) {
+    setStylePropIfChanged(container, 'display', 'none')
+    reconcileKeyedChildren(
+      container,
+      [],
+      (x) => x,
+      () => document.createElement('button'),
+      () => {}
+    )
+    return
+  }
+  const d = I18N.dict(lang)
+  setStylePropIfChanged(container, 'display', 'flex')
+  setAttrIfChanged(container, 'aria-label', ariaLabel)
+  const items = ['all', ...list]
+  reconcileKeyedChildren(
+    container,
+    items,
+    (item) => item,
+    (item) => {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'agent-filter-pill'
+      if (item !== 'all') {
+        const dot = document.createElement('span')
+        dot.className = 'agent-filter-dot'
+        btn.appendChild(dot)
+        btn._dot = dot
+      }
+      const label = document.createElement('span')
+      btn.appendChild(label)
+      btn._label = label
+      return btn
+    },
+    (btn, item) => {
+      const isOn = item === activeAgent
+      if (btn.dataset) btn.dataset.agent = item
+      setAttrIfChanged(btn, 'aria-pressed', isOn ? 'true' : 'false')
+      if (item === 'all') {
+        setClassIfChanged(btn, `agent-filter-pill is-all${isOn ? ' on' : ''}`)
+        setTextIfChanged(btn._label, d.agentFilterAll)
+      } else {
+        const meta = getSourceMeta(item)
+        setClassIfChanged(btn, `agent-filter-pill ${meta.cls}${isOn ? ' on' : ''}`)
+        if (btn._dot) setClassIfChanged(btn._dot, `agent-filter-dot ${meta.segCls}`)
+        setTextIfChanged(btn._label, meta.name)
+      }
+    }
+  )
+}
+
+function setHistoryAgentFilter(nextAgentInput, opts = {}) {
+  const nextAgent = normalizeHistoryAgentFilterUi(nextAgentInput)
+  if (nextAgent === activeHistoryAgent && lastHistory && !opts.force) return
+  activeHistoryAgent = nextAgent
+  const bar = el('historyAgentFilter')
+  if (bar) {
+    for (const btn of bar.querySelectorAll('button[data-agent]')) {
+      const isOn = normalizeHistoryAgentFilterUi(btn.dataset.agent) === activeHistoryAgent
+      btn.classList.toggle('on', isOn)
+      setAttrIfChanged(btn, 'aria-pressed', isOn ? 'true' : 'false')
+    }
+  }
+  if (bridge.canRequest()) {
+    void loadHistory(false, { animateReveal: opts.animateReveal !== false })
+  }
+}
+
+function getHistoryAgentFilter() {
+  return activeHistoryAgent
+}
+
+function setSessionsAgentFilter(nextAgentInput) {
+  const nextAgent = normalizeHistoryAgentFilterUi(nextAgentInput)
+  if (nextAgent === activeSessionsAgent) return
+  activeSessionsAgent = nextAgent
+  if (lastState) {
+    renderSessions(lastState.sessions || [], lastState.selectedKey, I18N.dict(activeLang))
+  }
+}
+
+function getSessionsAgentFilter() {
+  return activeSessionsAgent
 }
 
 /* ========== Heatmap (Incremental Patching + Custom Scroll Interactions) ========== */
@@ -1430,6 +1532,7 @@ function buildDayModelShareEntries(day, lang, showValue) {
     totalTokens: m.totalTokens,
     estimatedCostUsd: m.estimatedCostUsd,
     hasOfficialRate: m.hasOfficialRate,
+    isCustomRate: Boolean(m.isCustomRate),
     isPartial: false,
     colorCls: `model-color-${colors.get(m.model)}`
   }))
@@ -2166,17 +2269,18 @@ function renderModels(models, agents, opts = {}) {
       let ratePart = ''
       if (showValue) {
         if (m.estimatedCostUsd != null) {
+          const isCustom = Boolean(m.isCustomRate)
           const rateTitle = m.officialRate
-            ? I18N.formatOfficialModelRateTitle(m.officialRate, activeLang)
+            ? I18N.formatOfficialModelRateTitle(m.officialRate, activeLang, isCustom)
             : ''
           const rateShort = m.officialRate
-            ? I18N.formatOfficialModelRateShort(m.officialRate, activeLang)
+            ? I18N.formatOfficialModelRateShort(m.officialRate, activeLang, isCustom)
             : ''
           costPart = rateTitle
             ? `<span>${escapeHtml(d.cardCost)} <strong class="model-cost-val" title="${escapeHtml(rateTitle)}">${escapeHtml(fmtCost(m.estimatedCostUsd))}</strong></span>`
             : `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(m.estimatedCostUsd))}</strong></span>`
           if (rateShort) {
-            ratePart = `<span class="model-rate-note" title="${escapeHtml(rateTitle)}">${escapeHtml(rateShort)}</span>`
+            ratePart = `<span class="model-rate-note${isCustom ? ' is-custom-rate' : ''}" title="${escapeHtml(rateTitle)}">${escapeHtml(rateShort)}</span>`
           }
         } else if (m.totalTokens > 0) {
           costPart = `<span>${escapeHtml(d.cardCost)} <span class="unpriced-tag" title="${escapeHtml(d.noPublicRatesTitle)}">${escapeHtml(d.unpricedModelCard)}</span></span>`
@@ -2219,6 +2323,20 @@ function renderHistory(data, opts = {}) {
   const lang = activeLang
   const d = I18N.dict(lang)
   const normRange = normalizeHistoryRangeUi(data.range)
+  const normAgent = normalizeHistoryAgentFilterUi(data.agentFilter ?? activeHistoryAgent)
+  activeHistoryAgent = normAgent
+  const availableAgents = Array.isArray(data.availableAgents)
+    ? data.availableAgents
+    : Array.isArray(data.agents)
+      ? data.agents.map((a) => a.source).filter(Boolean)
+      : []
+  renderAgentFilterBar(
+    el('historyAgentFilter'),
+    availableAgents,
+    normAgent,
+    d.historyAgentFilterAria,
+    lang
+  )
 
   for (const btn of el('rangeCtrl').querySelectorAll('button')) {
     btn.classList.toggle('on', normalizeHistoryRangeUi(btn.dataset.range) === normRange)
@@ -2405,12 +2523,14 @@ function renderHistory(data, opts = {}) {
 
   const scopeNoteEl = el('historyScopeNote')
   if (scopeNoteEl) {
+    const scopeAgentName = normAgent !== 'all' ? getSourceMeta(normAgent).name : ''
     setTextIfChanged(
       scopeNoteEl,
       I18N.formatHistoryScopeNote(
         data.scanWindowDays || 365,
         data.perSourceSessionCap || 400,
-        lang
+        lang,
+        scopeAgentName
       )
     )
   }
@@ -2556,8 +2676,10 @@ function formatCsvRow(cells) {
 }
 
 function buildOverviewCsvLines(historyData, normRange, includeCost) {
+  const activeAgent = normalizeHistoryAgentFilterUi(historyData.agentFilter)
   const headers = [
     'range',
+    'agent_filter',
     'scan_window_days',
     'per_source_session_cap',
     'sessions',
@@ -2589,6 +2711,7 @@ function buildOverviewCsvLines(historyData, normRange, includeCost) {
   const totalTok = historyData.totalTokens || 0
   const row = [
     normRange,
+    activeAgent,
     historyData.scanWindowDays || 365,
     historyData.perSourceSessionCap || 400,
     historyData.sessionCount || 0,
@@ -2803,7 +2926,7 @@ function buildModelsCsvLines(historyData, normRange, includeCost, lang) {
         rate ? formatCsvRate(rate.cacheWrite) : '',
         rate ? formatCsvRate(rate.output) : '',
         isPriced ? formatCsvUsd(m.estimatedCostUsd) : '',
-        isPriced ? 'priced' : 'unpriced'
+        isPriced ? (m.isCustomRate ? 'custom' : 'priced') : 'unpriced'
       )
     }
     lines.push(formatCsvRow(cells))
@@ -2853,8 +2976,9 @@ function buildHistoryCsv(historyData, opts = {}) {
   } else if (scope === 'models') {
     lines = buildModelsCsvLines(historyData, normRange, includeCost, lang)
   } else {
+    const activeAgent = normalizeHistoryAgentFilterUi(historyData.agentFilter)
     lines = [
-      formatCsvRow(['section', 'Overview', 'range', normRange, 'value_mode', mode]),
+      formatCsvRow(['section', 'Overview', 'range', normRange, 'value_mode', mode, 'agent_filter', activeAgent]),
       ...buildOverviewCsvLines(historyData, normRange, includeCost),
       '',
       formatCsvRow(['section', 'Daily']),
@@ -2945,9 +3069,11 @@ async function exportHistoryCsv(scopeInput = 'all') {
     return { status: 'empty', scope: normScope }
   }
   const normRange = normalizeHistoryRangeUi(lastHistory.range)
+  const activeAgent = normalizeHistoryAgentFilterUi(lastHistory.agentFilter)
   const allDays = Array.isArray(lastHistory.heatmapDays) ? lastHistory.heatmapDays : []
   const lastDate = allDays.length > 0 && allDays[allDays.length - 1]?.date ? allDays[allDays.length - 1].date : 'export'
-  const suggestedName = `turn-metrics-${normRange}-${normScope}-${lastDate}.csv`
+  const agentPart = activeAgent !== 'all' ? `-${activeAgent}` : ''
+  const suggestedName = `turn-metrics${agentPart}-${normRange}-${normScope}-${lastDate}.csv`
   // Build CSV synchronously inside the click handler before awaiting so host files.saveAs keeps user activation.
   const csvText = buildHistoryCsv(lastHistory, {
     scope: normScope,
@@ -3051,7 +3177,9 @@ function computeClientCacheHealth(base, nowMs) {
   }
 
   let status
-  if (idleMs >= ttlMs) {
+  if (idleMs >= ttlMs + CACHE_DORMANT_AFTER_EXPIRY_MS) {
+    status = 'dormant'
+  } else if (idleMs >= ttlMs) {
     status = 'cold'
   } else if (remainingMs > 0 && remainingMs <= Math.min(60_000, ttlMs * 0.25)) {
     status = 'expiring'
@@ -3062,7 +3190,7 @@ function computeClientCacheHealth(base, nowMs) {
   const compactRecommendK = base.compactRecommendK || 0
   const suggestCompact =
     compactRecommendK > 0 &&
-    (status === 'cold' || status === 'expiring') &&
+    (status === 'cold' || status === 'dormant' || status === 'expiring') &&
     base.coldResendTokens >= compactRecommendK * 1000
 
   return {
@@ -3596,10 +3724,17 @@ function renderLiveCostStrip(activeSession, activeCost, opts = {}) {
   }
 
   if (noteEl) {
-    if (cov && cov.coveragePct > 0 && cov.coveragePct < 100) {
+    const isPartial = Boolean(cov && cov.coveragePct > 0 && cov.coveragePct < 100)
+    const hasCustom = Boolean(activeCost.hasCustomRates)
+    if (isPartial) {
       setStylePropIfChanged(noteEl, 'display', 'inline-flex')
       noteEl.classList.add('is-partial')
-      setTextIfChanged(noteEl, I18N.formatLiveCostCoverageShort(cov.coveragePct, lang))
+      const baseText = I18N.formatLiveCostCoverageShort(cov.coveragePct, lang)
+      setTextIfChanged(noteEl, hasCustom ? `${baseText} · ${d.customRateBadge}` : baseText)
+    } else if (hasCustom) {
+      setStylePropIfChanged(noteEl, 'display', 'inline-flex')
+      noteEl.classList.remove('is-partial')
+      setTextIfChanged(noteEl, d.customRateBadge)
     } else {
       setStylePropIfChanged(noteEl, 'display', 'none')
       noteEl.classList.remove('is-partial')
@@ -3656,15 +3791,38 @@ function createSessionRowEl() {
 
 function renderSessions(sessions, selectedKey, d) {
   const sessList = el('sessList')
-  setTextIfChanged(el('sessionCount'), I18N.formatSessionCount(sessions.length, activeLang))
-  if (!sessions.length) {
+  const allSessions = Array.isArray(sessions) ? sessions : []
+  const presentAgents = []
+  const seenAgents = new Set()
+  for (const item of allSessions) {
+    if (item && item.source && !seenAgents.has(item.source)) {
+      seenAgents.add(item.source)
+      presentAgents.push(item.source)
+    }
+  }
+  if (activeSessionsAgent !== 'all' && !seenAgents.has(activeSessionsAgent)) {
+    activeSessionsAgent = 'all'
+  }
+  renderAgentFilterBar(
+    el('sessionsAgentFilter'),
+    presentAgents,
+    activeSessionsAgent,
+    d.sessionsAgentFilterAria,
+    activeLang
+  )
+  const visibleSessions =
+    activeSessionsAgent === 'all'
+      ? allSessions
+      : allSessions.filter((item) => item.source === activeSessionsAgent)
+  setTextIfChanged(el('sessionCount'), I18N.formatSessionCount(visibleSessions.length, activeLang))
+  if (!visibleSessions.length) {
     setEmptyState(sessList, d.emptySessions)
     return
   }
 
   reconcileKeyedChildren(
     sessList,
-    sessions,
+    visibleSessions,
     (item) => item.key,
     createSessionRowEl,
     (btn, item) => {
@@ -4363,6 +4521,10 @@ window.TurnMetricsUI = {
   showHeatmapTip,
   setMainTab,
   setHistorySub,
+  setHistoryAgentFilter,
+  getHistoryAgentFilter,
+  setSessionsAgentFilter,
+  getSessionsAgentFilter,
   applyPanelTheme,
   applyPanelLanguage,
   toggleCollapsedSection,
@@ -4580,6 +4742,24 @@ async function init() {
     }
     void loadHistory(false, { animateReveal: true })
   })
+
+  const historyAgentFilterEl = el('historyAgentFilter')
+  if (historyAgentFilterEl) {
+    historyAgentFilterEl.addEventListener('click', (ev) => {
+      const btn = typeof ev.target?.closest === 'function' ? ev.target.closest('button[data-agent]') : null
+      if (!btn) return
+      setHistoryAgentFilter(btn.dataset.agent)
+    })
+  }
+
+  const sessionsAgentFilterEl = el('sessionsAgentFilter')
+  if (sessionsAgentFilterEl) {
+    sessionsAgentFilterEl.addEventListener('click', (ev) => {
+      const btn = typeof ev.target?.closest === 'function' ? ev.target.closest('button[data-agent]') : null
+      if (!btn) return
+      setSessionsAgentFilter(btn.dataset.agent)
+    })
+  }
 
   const valueModeCtrlEl = el('valueModeCtrl')
   if (valueModeCtrlEl) {

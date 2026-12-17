@@ -80,6 +80,18 @@ function firstText(content: unknown): string {
   return ''
 }
 
+function readPositiveFiniteMs(...values: unknown[]): number | null {
+  for (const v of values) {
+    if (typeof v === 'number' && Number.isFinite(v) && v > 0) return v
+  }
+  return null
+}
+
+function isToolUseStopReason(stopReason: unknown): boolean {
+  const s = typeof stopReason === 'string' ? stopReason.trim().toLowerCase() : ''
+  return s === 'tooluse' || s === 'tool_use' || s === 'toolcalls' || s === 'tool_calls'
+}
+
 interface PiParseState {
   sessionId: string
   aliases: string[]
@@ -89,7 +101,16 @@ interface PiParseState {
   model?: string
   lastEventTs: number
   prevUserTs: number
+  prevStepTs: number
+  openTurnActivityMs: number
+  openTurnIndex: number
   steps: RawStep[]
+}
+
+interface PiCacheResult {
+  session: SessionMetrics | null
+  openTurnActivityMs: number
+  openTurnIndex: number
 }
 
 function createPiState(filePath: string): PiParseState {
@@ -106,6 +127,9 @@ function createPiState(filePath: string): PiParseState {
     turnCount: 0,
     lastEventTs: 0,
     prevUserTs: 0,
+    prevStepTs: 0,
+    openTurnActivityMs: 0,
+    openTurnIndex: 0,
     steps: []
   }
 }
@@ -116,6 +140,30 @@ function clonePiState(state: PiParseState): PiParseState {
     aliases: [...state.aliases],
     steps: [...state.steps]
   }
+}
+
+function isPiSessionRunning(
+  updatedAt: number,
+  openTurnActivityMs: number,
+  nowMs = Date.now()
+): boolean {
+  if (openTurnActivityMs > 0 && nowMs - openTurnActivityMs < 120_000) return true
+  return updatedAt > 0 && nowMs - updatedAt < 8000
+}
+
+function hydratePiResult(cached: PiCacheResult | null, nowMs = Date.now()): SessionMetrics | null {
+  if (!cached?.session) return null
+  const openActive = cached.openTurnActivityMs > 0 && nowMs - cached.openTurnActivityMs < 120_000
+  const running = isPiSessionRunning(cached.session.updatedAt, cached.openTurnActivityMs, nowMs)
+  const copy = cloneSessionMetrics(cached.session, running)!
+  if (copy.latestTurn) {
+    const isLatestTurnLive = Boolean(openActive && copy.latestTurn.turnIndex === cached.openTurnIndex)
+    copy.latestTurn.live = isLatestTurnLive
+    if (copy.turns.length > 0 && copy.turns[0].turnIndex === copy.latestTurn.turnIndex) {
+      copy.turns[0].live = isLatestTurnLive
+    }
+  }
+  return copy
 }
 
 function feedPiLine(state: PiParseState, line: string): void {
@@ -160,8 +208,12 @@ function feedPiLine(state: PiParseState, line: string): void {
   const msg = entry.message as Record<string, unknown> | undefined
   if (!msg) return
   const role = String(msg.role || '')
-  const at = parseIsoMs(msg.timestamp) || parseIsoMs(entry.timestamp)
-  if (at > state.lastEventTs) state.lastEventTs = at
+  const entryTs = parseIsoMs(entry.timestamp)
+  const msgTs = parseIsoMs(msg.timestamp)
+  const completedAt = parseIsoMs(msg.completedAt ?? msg.completed_at ?? entry.completedAt)
+  // In pi/OMP JSONL logs, msg.timestamp is call start while entry.timestamp is completion flush.
+  const endTs = Math.max(entryTs, completedAt, msgTs)
+  if (endTs > state.lastEventTs) state.lastEventTs = endTs
 
   if (role === 'user' || role === 'synthetic') {
     state.turnCount++
@@ -169,9 +221,24 @@ function feedPiLine(state: PiParseState, line: string): void {
       const cleaned = extractCleanTitleFromParts(msg.content)
       if (cleaned) state.title = cleaned
     }
-    if (at) state.prevUserTs = at
+    if (endTs > 0) {
+      state.prevUserTs = endTs
+      state.prevStepTs = endTs
+      state.openTurnActivityMs = endTs
+      state.openTurnIndex = state.turnCount
+    }
     return
   }
+
+  if (role === 'toolResult' || role === 'tool' || role === 'bashExecution') {
+    if (endTs > 0) {
+      state.prevStepTs = endTs
+      state.openTurnActivityMs = endTs
+      state.openTurnIndex = Math.max(1, state.turnCount)
+    }
+    return
+  }
+
   if (role !== 'assistant') return
 
   const usage = (msg.usage || {}) as Record<string, unknown>
@@ -185,34 +252,76 @@ function feedPiLine(state: PiParseState, line: string): void {
   const input = Math.max(0, Number(usage.input || 0))
   const cached = Math.max(0, Number(usage.cacheRead || usage.cache_read || 0))
   const cacheWrite = Math.max(0, Number(usage.cacheWrite || usage.cache_write || 0))
-  const durMs = typeof msg.durationMs === 'number' && msg.durationMs > 0 ? msg.durationMs : null
+
+  const explicitDurMs = readPositiveFiniteMs(msg.duration, msg.durationMs)
+  const explicitTtftMs = readPositiveFiniteMs(msg.ttft, msg.ttftMs)
+
+  let durMs: number | null = explicitDurMs
+  if (durMs === null) {
+    if (completedAt > 0 && msgTs > 0 && completedAt > msgTs && completedAt - msgTs < 1_800_000) {
+      durMs = completedAt - msgTs
+    } else if (entryTs > 0 && msgTs > 0 && entryTs > msgTs && entryTs - msgTs < 1_800_000) {
+      durMs = entryTs - msgTs
+    } else if (
+      endTs > 0 &&
+      state.prevStepTs > 0 &&
+      endTs > state.prevStepTs &&
+      endTs - state.prevStepTs < 600_000
+    ) {
+      durMs = endTs - state.prevStepTs
+    }
+  }
+
+  const stepStartTs =
+    msgTs > 0 && msgTs < endTs
+      ? msgTs
+      : durMs != null && endTs > durMs
+        ? endTs - durMs
+        : state.prevStepTs > 0 && state.prevStepTs <= endTs
+          ? state.prevStepTs
+          : msgTs || endTs
+
+  const turnIdx = Math.max(1, state.turnCount)
+  if (isToolUseStopReason(msg.stopReason)) {
+    if (endTs > 0) {
+      state.openTurnActivityMs = endTs
+      state.openTurnIndex = turnIdx
+    }
+  } else {
+    state.openTurnActivityMs = 0
+    state.openTurnIndex = 0
+  }
 
   if (input + cached + output > 0) {
     state.steps.push({
-      turnIndex: Math.max(1, state.turnCount),
-      startedAt: state.prevUserTs || at,
-      endedAt: at,
+      turnIndex: turnIdx,
+      startedAt: stepStartTs,
+      endedAt: endTs,
       model: mModel,
       input,
       cached,
       cacheWrite,
       output,
       reasoning,
-      ttftMs: null,
+      ttftMs: explicitTtftMs,
       durMs
     })
+  }
+
+  if (endTs > 0) {
+    state.prevStepTs = endTs
   }
 }
 
 function createPiFamilyCache(source: AgentSource, fallbackLabel: string) {
-  return new IncrementalJsonlCache<PiParseState, SessionMetrics | null>({
+  return new IncrementalJsonlCache<PiParseState, PiCacheResult>({
     maxEntries: 150,
     createState: createPiState,
     cloneState: clonePiState,
     feedLine: feedPiLine,
     buildResult: (state, _filePath, mtimeMs) => {
       const updatedAt = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.lastEventTs)
-      return buildSessionMetrics({
+      const session = buildSessionMetrics({
         source,
         sessionId: state.sessionId,
         sessionIdAliases: state.aliases,
@@ -220,13 +329,16 @@ function createPiFamilyCache(source: AgentSource, fallbackLabel: string) {
         cwd: state.cwd,
         model: state.model,
         updatedAt,
-        running: Date.now() - updatedAt < 8000,
+        running: isPiSessionRunning(updatedAt, state.openTurnActivityMs),
         turnCount: state.turnCount,
         steps: state.steps
       })
-    },
-    refreshHit: (session) =>
-      cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
+      return {
+        session,
+        openTurnActivityMs: state.openTurnActivityMs,
+        openTurnIndex: state.openTurnIndex
+      }
+    }
   })
 }
 
@@ -246,12 +358,13 @@ const primeInternalIdIndex = new InternalFileIdIndex(2048)
 const openclawInternalIdIndex = new InternalFileIdIndex(2048)
 
 function parsePiFamilyFile(
-  cache: IncrementalJsonlCache<PiParseState, SessionMetrics | null>,
+  cache: IncrementalJsonlCache<PiParseState, PiCacheResult>,
   idIndex: InternalFileIdIndex,
   filePath: string,
   mtimeMs: number
 ): SessionMetrics | null {
-  const session = cache.parse(filePath, mtimeMs)
+  const cached = cache.parse(filePath, mtimeMs)
+  const session = hydratePiResult(cached)
   if (session) {
     idIndex.set(session.sessionId.toLowerCase(), filePath)
     for (const alias of session.sessionIdAliases || []) {

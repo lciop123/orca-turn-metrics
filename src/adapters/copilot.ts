@@ -209,7 +209,7 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       continue
     }
 
-    if (evType === 'assistant.turn_start') {
+    if (evType === 'assistant.turn_start' || evType === 'tool.execution_complete') {
       if (ts > 0) lastTurnStartTs = ts
       continue
     }
@@ -231,12 +231,17 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       const output = Math.max(rawOut, reasoning)
       const input = rawIn >= cached + cacheWrite ? Math.max(0, rawIn - cached - cacheWrite) : rawIn
       if (input + cached + cacheWrite + output > 0) {
-        const durMs =
-          typeof data.duration === 'number' && data.duration > 0
+        const explicitDur =
+          typeof data.duration === 'number' && Number.isFinite(data.duration) && data.duration > 0
             ? data.duration
-            : lastTurnStartTs > 0 && ts > lastTurnStartTs && ts - lastTurnStartTs < 600_000
-              ? ts - lastTurnStartTs
+            : typeof data.durationMs === 'number' && Number.isFinite(data.durationMs) && data.durationMs > 0
+              ? data.durationMs
               : null
+        const durMs =
+          explicitDur ??
+          (lastTurnStartTs > 0 && ts > lastTurnStartTs && ts - lastTurnStartTs < 600_000
+            ? ts - lastTurnStartTs
+            : null)
         perCallSteps.push({
           turnIndex: Math.max(1, turnCount),
           startedAt: lastTurnStartTs || ts,
@@ -251,6 +256,7 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
           durMs
         })
       }
+      if (ts > 0) lastTurnStartTs = ts
       continue
     }
 

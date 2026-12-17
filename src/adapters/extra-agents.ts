@@ -202,6 +202,8 @@ export function parseKimiStateFile(statePath: string, mtimeMs: number): SessionM
               if (cleaned) title = cleaned
             }
             if (ts > 0) prevTs = ts
+          } else if (msg?.role === 'tool') {
+            if (ts > 0) prevTs = ts
           }
           continue
         }
@@ -655,6 +657,8 @@ export function parseDevinFile(filePath: string, mtimeMs: number): SessionMetric
         if (cleaned) title = cleaned
       }
       if (ts > 0) prevTs = ts
+    } else if (src === 'tool' || src === 'environment' || src === 'observation') {
+      if (ts > 0) prevTs = ts
     }
 
     const metricObjs = [meta, metaMetrics, stepMetrics]
@@ -809,6 +813,10 @@ export function parseJcodeFile(filePath: string, mtimeMs: number): SessionMetric
         const cleaned = extractCleanTitleFromParts(m.content)
         if (cleaned) title = cleaned
       }
+      if (ts > 0) prevTs = ts
+      continue
+    }
+    if (role === 'tool') {
       if (ts > 0) prevTs = ts
       continue
     }
