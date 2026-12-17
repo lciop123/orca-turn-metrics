@@ -221,13 +221,13 @@ test('computeCacheHealth evaluates all freshness states, TTL boundaries, reasoni
   assert.equal(liveTurnOnly.remainingMs, 300_000)
   assert.equal(liveTurnOnly.suggestCompact, false)
 
-  // 3b. Defense-in-depth: even if session.running is true, idleMs >= ttlMs (e.g. 1 day old) MUST return 'cold'
+  // 3b. Defense-in-depth: even if session.running is true, idleMs >= ttlMs + 6h (e.g. 1 day old) MUST return 'dormant' (never 'running')
   const staleRunning = computeCacheHealth(makeSession({ running: true, updatedAt: t0 }), {
     nowMs: t0 + 86_400_000,
     cacheTtlMinutes: 5,
     compactRecommendK: 50
   })
-  assert.equal(staleRunning.status, 'cold')
+  assert.equal(staleRunning.status, 'dormant')
   assert.equal(staleRunning.remainingMs, 0)
   assert.equal(staleRunning.suggestCompact, true)
   assert.equal(formatDurationShort(staleRunning.idleMs, { lang: 'zh' }), '1天')
@@ -1890,7 +1890,7 @@ test('regression: 1-day-old idle/waiting/cross-workspace sessions never report r
     assert.ok(agySess)
     assert.equal(agySess.running, false, 'Antigravity .db checkpoint must not mark 1-day-old transcript as running')
     const agyHealth = computeCacheHealth(agySess, { nowMs, cacheTtlMinutes: 5, compactRecommendK: 50 })
-    assert.equal(agyHealth.status, 'cold')
+    assert.equal(agyHealth.status, 'dormant')
 
     // 3. Worker host overlay: waiting/blocked agents, loaded agent.listSessions running=true,
     //    cross-workspace working bots, and stale working flags must NEVER mark a 1-day-old session running=true
@@ -2010,10 +2010,10 @@ test('regression: 1-day-old idle/waiting/cross-workspace sessions never report r
       const st = (await refreshRpc(undefined)) as MetricsStatePayload
       assert.ok(st.active)
       assert.equal(st.active.running, false, '1-day-old idle session must NEVER be marked running=true')
-      assert.equal(st.cacheHealth.status, 'cold')
+      assert.equal(st.cacheHealth.status, 'dormant')
       assert.equal(st.cacheHealth.suggestCompact, true)
-      assert.equal(st.statusBarTone, 'warning')
-      assert.match(st.statusBarText, /⚠(缓存已过|已过期)/)
+      assert.equal(st.statusBarTone, 'neutral')
+      assert.doesNotMatch(st.statusBarText, /⚠(缓存已过|已过期)/)
       assert.match(statusUpdates[statusUpdates.length - 1].tooltip, /已间隔1天/)
     } finally {
       deactivate()

@@ -14,7 +14,8 @@ import {
   sqlPrefixUpperBound,
   statSafe,
   type AdapterPriorityInput,
-  type RawStep
+  type RawStep,
+  type TurnWallBound
 } from './common.ts'
 
 const req = createRequire(import.meta.url)
@@ -86,9 +87,16 @@ export function scanZcodeSessions(
   const hit = zcodeDbCache.get(cacheKey)
   if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 5_000)) {
     const nowMs = Date.now()
-    return hit.sessions.map((s) =>
-      cloneSessionMetrics(s, s.running && nowMs - s.updatedAt < 120_000)!
-    )
+    return hit.sessions.map((s) => {
+      const stillRunning = Boolean(s.running && nowMs - s.updatedAt < 120_000)
+      const copy = cloneSessionMetrics(s, stillRunning)!
+      if (!stillRunning) {
+        copy.hasLogRunningSignal = false
+        delete copy.openTurnStartedAt
+        delete copy.openTurnIndex
+      }
+      return copy
+    })
   }
 
   const cutoff = Date.now() - maxAgeMs
@@ -197,10 +205,13 @@ export function scanZcodeSessions(
     for (const sess of sessions) {
       const rows = usageStmt.all(sess.id) as ZcodeModelUsageRow[]
       const turnMap = new Map<string, number>()
+      const turnStartByNum = new Map<number, number>()
       let turnCounter = 0
       let model: string | undefined
       let latestUpdated = Number(sess.time_updated || 0)
       let hasRunningCall = false
+      let runningTurnStartMs = 0
+      let runningTurnIndex = 0
       const steps: RawStep[] = []
 
       for (const r of rows) {
@@ -260,12 +271,15 @@ export function scanZcodeSessions(
             : firstTokAt > 0 && startedAt > 0 && firstTokAt >= startedAt
               ? firstTokAt - startedAt
               : null
-        const durMs =
+        const explicitDurMs =
           typeof r.duration_ms === 'number' && Number.isFinite(r.duration_ms) && r.duration_ms > 0
             ? r.duration_ms
-            : completedAt > 0 && startedAt > 0 && completedAt >= startedAt
-              ? completedAt - startedAt
-              : null
+            : null
+        const durMs =
+          explicitDurMs ??
+          (completedAt > 0 && startedAt > 0 && completedAt >= startedAt
+            ? completedAt - startedAt
+            : null)
         const genMs =
           firstTokAt > 0 && completedAt > firstTokAt
             ? completedAt - firstTokAt
@@ -273,10 +287,34 @@ export function scanZcodeSessions(
               ? durMs - ttftMs
               : durMs
 
+        if (startedAt > 0) {
+          const prevTurnStart = turnStartByNum.get(turnIndex) || 0
+          if (prevTurnStart === 0 || startedAt < prevTurnStart) {
+            turnStartByNum.set(turnIndex, startedAt)
+          }
+        }
+
+        if (isLive && startedAt > 0) {
+          const stableTurnStart = turnStartByNum.get(turnIndex) || startedAt
+          if (runningTurnIndex !== turnIndex) {
+            runningTurnIndex = turnIndex
+            runningTurnStartMs = stableTurnStart
+          } else if (runningTurnStartMs === 0 || stableTurnStart < runningTurnStartMs) {
+            runningTurnStartMs = stableTurnStart
+          }
+        }
+
+        // Guard against unfinished/aborted rows falling back to firstTokAt/startedAt as completed end
+        const hasReliableWallEnd = !isLive && r.status !== 'running' && completedAt > 0 && startedAt > 0 && completedAt >= startedAt
+        const hasReliableExplicitDur = !isLive && r.status !== 'running' && explicitDurMs != null && explicitDurMs > 0
         steps.push({
           turnIndex,
           startedAt,
           endedAt: rowEnd,
+          wallStartedAt: hasReliableWallEnd ? startedAt : undefined,
+          wallEndedAt: hasReliableWallEnd ? completedAt : undefined,
+          explicitWallMs: hasReliableExplicitDur ? explicitDurMs : null,
+          unreliableWallTime: !hasReliableWallEnd && !hasReliableExplicitDur,
           model: stepModel || model,
           input,
           cached,
@@ -289,6 +327,14 @@ export function scanZcodeSessions(
           live: isLive
         })
       }
+
+      const turnWallBounds = new Map<number, TurnWallBound>()
+      for (const [tNum, start] of turnStartByNum.entries()) {
+        if (start > 0) turnWallBounds.set(tNum, { startedAt: start })
+      }
+      const stableRunningStart = hasRunningCall
+        ? turnStartByNum.get(runningTurnIndex) || runningTurnStartMs
+        : 0
 
       const built = buildSessionMetrics({
         source: 'zcode',
@@ -303,7 +349,11 @@ export function scanZcodeSessions(
         updatedAt: latestUpdated,
         running: hasRunningCall || (latestUpdated > 0 && nowMs - latestUpdated < 8000),
         turnCount: turnCounter,
-        steps
+        steps,
+        turnWallBounds,
+        openTurnStartedAt: stableRunningStart,
+        openTurnIndex: hasRunningCall ? runningTurnIndex : 0,
+        hasLogRunningSignal: hasRunningCall && runningTurnStartMs > 0
       })
       if (built) out.push(built)
     }

@@ -94,6 +94,10 @@
       range90d: '90天',
       range30d: '30天',
       range7d: '7天',
+      agentFilterAll: '全部',
+      historyAgentFilterAria: '按 Agent 筛选用量历史',
+      sessionsAgentFilterAria: '按 Agent 筛选近期会话',
+      customRateBadge: '自定义单价',
       valueModeCtrlAria: '金额显示模式',
       valueModeApi: 'API 估值',
       valueModeTokens: '仅看 Token',
@@ -111,16 +115,19 @@
       csvScopeProjects: '项目分布',
       csvScopeProjectsDesc: '按项目汇总 Token 与估值',
       csvScopeModels: '模型分布',
-      csvScopeModelsDesc: '含原始官方 API 单价与状态',
+      csvScopeModelsDesc: '含官方/自定义单价与计价状态',
       exportCsvSaved: '已导出 CSV',
       exportCsvFailed: '导出 CSV 失败',
       exportCsvNoData: '暂无可导出数据',
+      exportCsvPending: '正在更新筛选数据，请稍候重试',
       noPublicRates: '无官方 API 单价',
       noPublicRateShort: '无官方单价',
       unpricedModel: '无官方 API 单价',
       unpricedModelCard: '— 无官方 API 单价',
       noPublicRatesTitle: '所选范围内模型暂无官方公开 API 单价（如内部组件 ID、自定义代理别名、免费预览或本地模型），显示为 — 而非 $0.00。',
       fullPricingCoverageTitle: '所选范围内全部用量均已匹配官方公开 API 刊例价（按原始官方单价估算，非账单实付）。',
+      fullPricingCoverageCustomTitle: '所选范围内全部用量均按用户离线自定义单价估算（非官方公开 API 刊例价或账单实付）。',
+      fullPricingCoverageMixedTitle: '所选范围内全部用量均已计价（包含官方公开 API 刊例价与用户离线自定义单价，仅供参考，非账单实付）。',
       kpiSessions: '会话',
       kpiTurns: '消息',
       kpiTotalTokens: '总 Token',
@@ -128,6 +135,9 @@
       kpiCurrentStreak: '当前连续',
       kpiLongestStreak: '最长连续',
       kpiCost: 'API 估值',
+      kpiCostCustom: '自定义估值',
+      customRateUsedSub: '自定义单价',
+      mixedRateUsedSub: '官方 + 自定义单价',
       kpiCacheSaved: '缓存命中节省',
       kpiOutput: '输出 Token',
       kpiCachePct: '缓存',
@@ -167,12 +177,19 @@
       secTurns: '回合',
       secTtft: 'TTFT',
       secSpeed: '速率',
+      secDuration: '时长',
       minOneSectionHint: '至少保留一个状态栏指标',
       reasoningNotLogged: '该会话未单独上报思考 Token',
       reasoningNotLoggedTitle: '本会话未记录到独立的非零思考 Token（可能本次思考为 0，或该工具/模型未单独上报），插件不会凭空估算。',
       prefixLabel: '状态栏加 Agent 前缀',
       ttftTooltip: '首字延迟（TTFT）：从发起请求到收到首个可见回复文本的耗时（仅在日志包含时间戳时统计）',
       tpsTooltip: '生成速率（tok/s）：按实际生成窗口计算输出 Token（含日志记录的思考 Token）；极短回合因日志时间粒度过粗显示为 --',
+      turnWallTooltip: '回合运行耗时：从本轮开始到完成的总墙钟时间（含思考、工具调用等待与模型输出，区别于生成速率 tok/s）。',
+      turnWallLiveLogTooltip: '本轮运行中（按日志记录的回合起点实时计时，含思考、工具等待与输出）。',
+      turnWallLiveObservedTooltip: '本轮运行中（日志尚未写入起点，按检测到运行中起计时 · 已观察）。',
+      turnWallUnavailableTooltip: '该回合日志缺少可靠的起止时间戳，显示为 — 而非估算值。',
+      runtimeObservedTag: '已观察',
+      runtimeRunningLabel: '运行中',
       waitingSession: '等待会话数据…',
       noRecentSession: '暂未检测到近期会话',
       newChatPill: '新对话',
@@ -183,7 +200,11 @@
       statOutput: '输出（含思考）',
       statAvg: '会话均值',
       liveCostLabel: '官方 API 估值',
+      liveCostLabelCustom: '自定义单价估值',
+      liveCostLabelMixed: 'API 估值（含自定义）',
       liveCostDisclaimer: '按官方公开 API 刊例价估算（与用量历史同口径，非订阅账单实付）。',
+      liveCostDisclaimerCustom: '按用户离线自定义单价估算（与用量历史同口径，非官方公开 API 刊例价或账单实付）。',
+      liveCostDisclaimerMixed: '按官方公开 API 刊例价与用户离线自定义单价混合估算（与用量历史同口径，非订阅账单实付）。',
       turnBreakdownTitle: '回合明细',
       emptyTurns: '暂无回合记录',
       recentSessionsTitle: '全部 Agent 近期会话',
@@ -193,6 +214,7 @@
       cacheHealthTitle: '缓存保鲜预警',
       cacheRunning: '正在对话 · 缓存热',
       cacheEstimateNoteTitle: '上下文 token 量来自本机真实日志；缓存保鲜时长与费用为按设定时间和模型公开单价估算，仅供参考。',
+      cacheEstimateNoteCustomTitle: '上下文 token 量来自本机真实日志；缓存保鲜时长与费用为按设定时间和用户离线自定义单价估算，仅供参考。',
       cacheHeroCold: '⚠缓存已过',
       cacheAlertOn: '缓存预警: 开',
       cacheAlertOff: '缓存预警: 关',
@@ -270,6 +292,10 @@
       range90d: '90d',
       range30d: '30d',
       range7d: '7d',
+      agentFilterAll: 'All',
+      historyAgentFilterAria: 'Filter usage history by agent',
+      sessionsAgentFilterAria: 'Filter recent sessions by agent',
+      customRateBadge: 'Custom rate',
       valueModeCtrlAria: 'Value display mode',
       valueModeApi: 'Est. API Value',
       valueModeTokens: 'Tokens Only',
@@ -287,16 +313,19 @@
       csvScopeProjects: 'Projects',
       csvScopeProjectsDesc: 'Per-project tokens & est. value',
       csvScopeModels: 'Models',
-      csvScopeModelsDesc: 'With official API unit rates & status',
+      csvScopeModelsDesc: 'With official/custom unit rates & status',
       exportCsvSaved: 'Exported CSV',
       exportCsvFailed: 'CSV export failed',
       exportCsvNoData: 'No data to export',
+      exportCsvPending: 'Updating history view — please try again',
       noPublicRates: 'No official API rate',
       noPublicRateShort: 'No official rate',
       unpricedModel: 'No official API rate',
       unpricedModelCard: '— No official API rate',
       noPublicRatesTitle: 'No published official vendor API rates exist for the models in this range (e.g. internal component IDs, private proxy aliases, free preview aliases, or local models). Shown as — instead of $0.00.',
       fullPricingCoverageTitle: '100% of tokens in this range matched official vendor API list prices (estimate only, not billed spend).',
+      fullPricingCoverageCustomTitle: '100% of tokens in this range were estimated using user-supplied offline custom rates (not official vendor API list prices or billed spend).',
+      fullPricingCoverageMixedTitle: '100% of tokens in this range were priced using a mix of official vendor API list prices and user custom rates (estimate only, not billed spend).',
       kpiSessions: 'Sessions',
       kpiTurns: 'Turns',
       kpiTotalTokens: 'Total Tokens',
@@ -304,6 +333,9 @@
       kpiCurrentStreak: 'Current Streak',
       kpiLongestStreak: 'Longest Streak',
       kpiCost: 'Est. API Value',
+      kpiCostCustom: 'Custom Value',
+      customRateUsedSub: 'Custom rates',
+      mixedRateUsedSub: 'Official + custom',
       kpiCacheSaved: 'Cache Saved',
       kpiOutput: 'Output Tokens',
       kpiCachePct: 'Cache Hit',
@@ -343,12 +375,19 @@
       secTurns: 'Turns',
       secTtft: 'TTFT',
       secSpeed: 'Speed',
+      secDuration: 'Runtime',
       minOneSectionHint: 'Keep at least one status bar section active',
       reasoningNotLogged: 'Reasoning tokens not logged',
       reasoningNotLoggedTitle: 'No separate non-zero reasoning tokens logged for this session (may be 0 or not reported separately by this agent/model); no estimate is fabricated.',
       prefixLabel: 'Agent prefix in status bar',
       ttftTooltip: 'Time to First Token (TTFT): latency from request start to first visible response text when logged',
       tpsTooltip: 'Generation speed (tok/s): output tokens (including logged reasoning) over active generation window; very short turns show --',
+      turnWallTooltip: 'Turn wall duration: total elapsed wall-clock time from turn start to completion (thinking + tool waits + output; distinct from generation tok/s).',
+      turnWallLiveLogTooltip: 'Current turn running (live timer anchored to verified log turn start; includes thinking, tool waits & output).',
+      turnWallLiveObservedTooltip: 'Current turn running (log start not yet flushed; timed since working status was observed).',
+      turnWallUnavailableTooltip: 'No reliable start/end timestamps were logged for this turn; shown as — rather than fabricated.',
+      runtimeObservedTag: 'Observed',
+      runtimeRunningLabel: 'Running',
       waitingSession: 'Waiting for session data…',
       noRecentSession: 'No recent session detected',
       newChatPill: 'New Chat',
@@ -359,7 +398,11 @@
       statOutput: 'Output (incl. thinking)',
       statAvg: 'Session Avg',
       liveCostLabel: 'Est. API Value',
+      liveCostLabelCustom: 'Est. Custom Value',
+      liveCostLabelMixed: 'Est. Value (Custom)',
       liveCostDisclaimer: 'Estimated using official vendor API list prices (matches Usage History; not subscription billing).',
+      liveCostDisclaimerCustom: 'Estimated using user-supplied offline custom rates (matches Usage History; not official list prices or billing).',
+      liveCostDisclaimerMixed: 'Estimated using a mix of official vendor API list prices and user custom rates (matches Usage History; not billing).',
       turnBreakdownTitle: 'Turn Breakdown',
       emptyTurns: 'No turns recorded',
       recentSessionsTitle: 'Recent Sessions (All Agents)',
@@ -369,6 +412,7 @@
       cacheHealthTitle: 'Cache Freshness',
       cacheRunning: 'Active · Cache Hot',
       cacheEstimateNoteTitle: 'Context tokens come from local session logs; cache window and cost are estimates based on configured window and public model pricing.',
+      cacheEstimateNoteCustomTitle: 'Context tokens come from local session logs; cache window and cost are estimates based on configured window and user-supplied custom rates.',
       cacheHeroCold: '⚠Cold',
       cacheAlertOn: 'Cache Alert: On',
       cacheAlertOff: 'Cache Alert: Off',
@@ -456,13 +500,18 @@
     return `${rangeLabel}共使用 ${tokensStr} Token，活跃 ${d} 天。`
   }
 
-  function formatHistoryScopeNote(days, cap, lang) {
+  function formatHistoryScopeNote(days, cap, lang, agentName) {
     const d = Math.max(1, Math.round(Number(days) || 365))
     const c = Math.max(1, Math.round(Number(cap) || 400))
+    const agent = typeof agentName === 'string' && agentName.trim() ? agentName.trim() : ''
     if (lang === 'en') {
-      return `Scope: last ${d} days, up to ${c} recent sessions per Agent source.`
+      return agent
+        ? `Scope: ${agent} · last ${d} days, up to ${c} recent sessions per Agent source.`
+        : `Scope: last ${d} days, up to ${c} recent sessions per Agent source.`
     }
-    return `统计口径：近 ${d} 天内，每个 Agent 最多扫描最近 ${c} 个会话。`
+    return agent
+      ? `统计口径：${agent} · 近 ${d} 天内，每个 Agent 最多扫描最近 ${c} 个会话。`
+      : `统计口径：近 ${d} 天内，每个 Agent 最多扫描最近 ${c} 个会话。`
   }
 
   function formatUnattributedNotice(tokensStr, sessions, lang) {
@@ -473,18 +522,67 @@
     return `另有 ${tokensStr} Token 无法按日期归属，已单独排除（来自 ${s} 个缺少回合时间或仅含汇总值的会话）。`
   }
 
-  function formatPricingCoverageSub(coveragePct, unpricedModelCount, lang) {
-    const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
-    const cnt = Math.max(1, Math.round(Number(unpricedModelCount) || 1))
-    if (lang === 'en') {
-      return `${pct}% priced · ${cnt} unpriced ${plural(cnt, 'model', 'models')}`
+  function resolvePricingRateSource(summary) {
+    if (!summary) return 'none'
+    if (
+      summary.pricingRateSource === 'official' ||
+      summary.pricingRateSource === 'custom' ||
+      summary.pricingRateSource === 'mixed' ||
+      summary.pricingRateSource === 'none'
+    ) {
+      return summary.pricingRateSource
     }
-    return `覆盖 ${pct}% 用量 · ${cnt} 个模型无官方单价`
+    const list = Array.isArray(summary.models)
+      ? summary.models
+      : Array.isArray(summary.modelBreakdown)
+        ? summary.modelBreakdown
+        : []
+    let hasCustom = false
+    let hasOfficial = false
+    for (const m of list) {
+      if (!m || typeof m !== 'object') continue
+      const priced = Boolean(
+        m.hasPublicRate || m.hasOfficialRate || (m.estimatedCostUsd != null && m.totalTokens > 0)
+      )
+      if (!priced) continue
+      if (m.isCustomRate) hasCustom = true
+      else hasOfficial = true
+    }
+    if (hasCustom && hasOfficial) return 'mixed'
+    if (hasCustom) return 'custom'
+    if (hasOfficial) return 'official'
+    if (summary.hasCustomRates) return summary.hasOfficialRates ? 'mixed' : 'custom'
+    if (summary.primaryRateIsCustom && summary.estimatedCostUsd != null) return 'custom'
+    if (summary.estimatedCostUsd != null && summary.pricingCoverage?.pricedTokens !== 0) return 'official'
+    return 'none'
   }
 
-  function formatPricingCoverageTitle(coveragePct, pricedStr, totalStr, unpricedModelCount, lang) {
+  function formatPricingCoverageSub(coveragePct, unpricedModelCount, lang, rateSource) {
     const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
     const cnt = Math.max(1, Math.round(Number(unpricedModelCount) || 1))
+    const hasCustom = rateSource === 'custom' || rateSource === 'mixed'
+    const base =
+      lang === 'en'
+        ? `${pct}% priced · ${cnt} unpriced ${plural(cnt, 'model', 'models')}`
+        : `覆盖 ${pct}% 用量 · ${cnt} 个模型无官方单价`
+    return hasCustom ? `${base} · ${dict(lang).customRateBadge}` : base
+  }
+
+  function formatPricingCoverageTitle(coveragePct, pricedStr, totalStr, unpricedModelCount, lang, rateSource) {
+    const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
+    const cnt = Math.max(1, Math.round(Number(unpricedModelCount) || 1))
+    if (rateSource === 'custom') {
+      if (lang === 'en') {
+        return `Estimated using user-supplied custom rates for ${pct}% of usage (${pricedStr} / ${totalStr} tokens); ${cnt} ${plural(cnt, 'model has', 'models have')} no configured or official API rate.`
+      }
+      return `按用户离线自定义单价估算，覆盖 ${pct}% 用量（${pricedStr} / ${totalStr} tokens），另有 ${cnt} 个模型暂无官方或自定义单价。`
+    }
+    if (rateSource === 'mixed') {
+      if (lang === 'en') {
+        return `Estimated using official API list prices and user custom rates for ${pct}% of usage (${pricedStr} / ${totalStr} tokens); ${cnt} ${plural(cnt, 'model has', 'models have')} no configured or official API rate.`
+      }
+      return `按官方公开 API 单价与用户自定义单价混合估算，覆盖 ${pct}% 用量（${pricedStr} / ${totalStr} tokens），另有 ${cnt} 个模型暂无官方或自定义单价。`
+    }
     if (lang === 'en') {
       return `Estimated using official vendor API list prices for ${pct}% of usage (${pricedStr} / ${totalStr} tokens); ${cnt} ${plural(cnt, 'model has', 'models have')} no published official API rate (e.g. internal component IDs, private proxy aliases, free preview aliases, or local models).`
     }
@@ -496,18 +594,24 @@
     return Number(n.toFixed(4)).toString()
   }
 
-  function formatOfficialModelRateShort(rate, lang) {
+  function formatOfficialModelRateShort(rate, lang, isCustom) {
     if (!rate || typeof rate.input !== 'number' || typeof rate.output !== 'number') return ''
     const inp = formatUnitUsd(rate.input)
     const cached = formatUnitUsd(rate.cached)
     const out = formatUnitUsd(rate.output)
+    if (isCustom) {
+      if (lang === 'en') {
+        return `Custom $${inp}/$${cached}/$${out} per 1M`
+      }
+      return `自定义单价 $${inp}/$${cached}/$${out} /1M`
+    }
     if (lang === 'en') {
       return `API $${inp}/$${cached}/$${out} per 1M`
     }
     return `官方单价 $${inp}/$${cached}/$${out} /1M`
   }
 
-  function formatOfficialModelRateTitle(rate, lang) {
+  function formatOfficialModelRateTitle(rate, lang, isCustom) {
     if (!rate || typeof rate.input !== 'number' || typeof rate.output !== 'number') return ''
     const inp = formatUnitUsd(rate.input)
     const cached = formatUnitUsd(rate.cached)
@@ -517,6 +621,16 @@
       typeof rate.cacheWrite === 'number' &&
       Number.isFinite(rate.cacheWrite) &&
       Math.abs(rate.cacheWrite - rate.input) > 1e-9
+    if (isCustom) {
+      if (lang === 'en') {
+        return hasDistinctWrite
+          ? `Custom rate (per 1M tokens): $${inp} in · $${cached} cache read · $${write} cache write · $${out} out`
+          : `Custom rate (per 1M tokens): $${inp} in · $${cached} cache read · $${out} out`
+      }
+      return hasDistinctWrite
+        ? `自定义单价（每百万 Token）：输入 $${inp} · 缓存读 $${cached} · 缓存写 $${write} · 输出 $${out}`
+        : `自定义单价（每百万 Token）：输入 $${inp} · 缓存读 $${cached} · 输出 $${out}`
+    }
     if (lang === 'en') {
       return hasDistinctWrite
         ? `Official API rate (per 1M tokens): $${inp} in · $${cached} cache read · $${write} cache write · $${out} out`
@@ -551,16 +665,17 @@
         const tokStr = fmtTokensFn(m.totalTokens)
         if (m.hasPublicRate && m.estimatedCostUsd != null) {
           const usdStr = fmtCostFn(m.estimatedCostUsd > 0 ? m.estimatedCostUsd : 0.0001)
-          lines.push(`${name}: ${usdStr} (${tokStr})`)
+          const customTag = m.isCustomRate ? ` [${d.customRateBadge}]` : ''
+          lines.push(`${name}: ${usdStr} (${tokStr})${customTag}`)
         } else {
           lines.push(`${name}: — ${d.unpricedModel} (${tokStr})`)
         }
       }
       if (cost.officialRate) {
-        lines.push(formatOfficialModelRateTitle(cost.officialRate, lang))
+        lines.push(formatOfficialModelRateTitle(cost.officialRate, lang, Boolean(cost.primaryRateIsCustom)))
       }
     } else if (cost.officialRate) {
-      lines.push(formatOfficialModelRateTitle(cost.officialRate, lang))
+      lines.push(formatOfficialModelRateTitle(cost.officialRate, lang, Boolean(cost.primaryRateIsCustom)))
     }
     if (cost.savedUsd > 0) {
       const savedStr = fmtCostFn(cost.savedUsd)
@@ -572,6 +687,7 @@
         )
       }
     }
+    const rateSource = resolvePricingRateSource(cost)
     if (cov && cov.coveragePct > 0 && cov.coveragePct < 100) {
       lines.push(
         formatPricingCoverageTitle(
@@ -579,11 +695,18 @@
           fmtTokensFn(cov.pricedTokens),
           fmtTokensFn(cost.totalTokens),
           cov.unpricedModelCount,
-          lang
+          lang,
+          rateSource
         )
       )
     }
-    lines.push(d.liveCostDisclaimer)
+    lines.push(
+      rateSource === 'custom'
+        ? d.liveCostDisclaimerCustom
+        : rateSource === 'mixed'
+          ? d.liveCostDisclaimerMixed
+          : d.liveCostDisclaimer
+    )
     return lines.join('\n')
   }
 
@@ -607,9 +730,23 @@
     const usdStr = fmtCostFn(rawUsd)
     if (!usdStr || usdStr === '-') return ''
     const estStr = usdStr.startsWith('<') ? usdStr : `~${usdStr}`
-    if (cov && cov.coveragePct > 0 && cov.coveragePct < 100) {
-      const pct = Math.min(99, Math.max(1, Math.round(cov.coveragePct)))
+    const rateSource = resolvePricingRateSource(day)
+    const isPartial = Boolean(cov && cov.coveragePct > 0 && cov.coveragePct < 100)
+    const pct = isPartial ? Math.min(99, Math.max(1, Math.round(cov.coveragePct))) : 100
+    if (isPartial) {
+      if (rateSource === 'custom') {
+        return lang === 'en' ? `${estStr} (${pct}% priced · custom)` : `${estStr} (${pct}% 计价·自定义)`
+      }
+      if (rateSource === 'mixed') {
+        return lang === 'en' ? `${estStr} (${pct}% priced · incl. custom)` : `${estStr} (${pct}% 计价·含自定义)`
+      }
       return lang === 'en' ? `${estStr} (${pct}% priced)` : `${estStr} (${pct}% 计价)`
+    }
+    if (rateSource === 'custom') {
+      return lang === 'en' ? `${estStr} (custom rate)` : `${estStr}（自定义单价）`
+    }
+    if (rateSource === 'mixed') {
+      return lang === 'en' ? `${estStr} (incl. custom)` : `${estStr}（含自定义单价）`
     }
     return estStr
   }
@@ -648,10 +785,18 @@
       const usdStr = fmtCostFn(rawUsd)
       if (usdStr && usdStr !== '-') {
         const estStr = usdStr.startsWith('<') ? usdStr : `~${usdStr}`
+        const notes = []
         if (entry.isPartial) {
-          return lang === 'en'
-            ? `${base} · ${estStr} (partial)`
-            : `${base} · ${estStr}（部分计价）`
+          notes.push(lang === 'en' ? 'partial' : '部分计价')
+        }
+        if (entry.isCustomRate) {
+          notes.push(dict(lang).customRateBadge)
+        } else if (entry.isMixedRate) {
+          notes.push(lang === 'en' ? 'incl. custom' : '含自定义单价')
+        }
+        if (notes.length > 0) {
+          const joined = notes.join(' · ')
+          return lang === 'en' ? `${base} · ${estStr} (${joined})` : `${base} · ${estStr}（${joined}）`
         }
         return `${base} · ${estStr}`
       }
@@ -742,6 +887,174 @@
     return { label, title }
   }
 
+  function formatClockStopwatch(ms) {
+    const safeMs = Math.max(0, Number.isFinite(ms) ? ms : 0)
+    const totalSec = Math.floor(safeMs / 1000)
+    const hours = Math.floor(totalSec / 3600)
+    const mins = Math.floor((totalSec % 3600) / 60)
+    const secs = totalSec % 60
+    const mm = String(mins).padStart(2, '0')
+    const ss = String(secs).padStart(2, '0')
+    return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`
+  }
+
+  function formatRuntimeStatusBar(ms, isLive) {
+    if (ms == null || !Number.isFinite(ms) || ms < 0) return '--'
+    if (!isLive) {
+      if (ms > 0 && ms < 1000) return `${Math.round(ms)}ms`
+      if (ms < 59_950) {
+        const sec1 = Math.round(ms / 100) / 10
+        return Number.isInteger(sec1) ? `${sec1}s` : `${sec1.toFixed(1)}s`
+      }
+      const totalSec = Math.round(ms / 1000)
+      const totalMin = Math.floor(totalSec / 60)
+      if (totalMin < 60) {
+        const sec = totalSec % 60
+        return `${totalMin}m${String(sec).padStart(2, '0')}s`
+      }
+      const totalHours = Math.floor(totalMin / 60)
+      const remMin = totalMin % 60
+      return `${totalHours}h${String(remMin).padStart(2, '0')}m`
+    }
+    const totalSec = Math.floor(ms / 1000)
+    if (totalSec < 60) return `${totalSec}s`
+    const totalMin = Math.floor(totalSec / 60)
+    if (totalMin < 60) {
+      const sec = totalSec % 60
+      return `${totalMin}m${String(sec).padStart(2, '0')}s`
+    }
+    const totalHours = Math.floor(totalMin / 60)
+    const remMin = totalMin % 60
+    return `${totalHours}h${String(remMin).padStart(2, '0')}m`
+  }
+
+  function formatRuntimeReadable(ms, isLive) {
+    if (ms == null || !Number.isFinite(ms) || ms < 0) return '—'
+    if (!isLive) {
+      if (ms > 0 && ms < 1000) return `${Math.round(ms)}ms`
+      if (ms < 59_950) {
+        const sec1 = Math.round(ms / 100) / 10
+        return Number.isInteger(sec1) ? `${sec1}s` : `${sec1.toFixed(1)}s`
+      }
+      const totalSec = Math.round(ms / 1000)
+      const totalMin = Math.floor(totalSec / 60)
+      if (totalMin < 60) {
+        const sec = totalSec % 60
+        return sec > 0 ? `${totalMin}m ${sec}s` : `${totalMin}m`
+      }
+      const totalHours = Math.floor(totalMin / 60)
+      const remMin = totalMin % 60
+      return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`
+    }
+    const totalSec = Math.floor(ms / 1000)
+    if (totalSec < 60) return `${totalSec}s`
+    const totalMin = Math.floor(totalSec / 60)
+    if (totalMin < 60) {
+      const sec = totalSec % 60
+      return sec > 0 ? `${totalMin}m ${sec}s` : `${totalMin}m`
+    }
+    const totalHours = Math.floor(totalMin / 60)
+    const remMin = totalMin % 60
+    return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`
+  }
+
+  function formatTurnWallDuration(ms, isLive) {
+    if (ms == null || !Number.isFinite(ms) || ms < 0) return '—'
+    if (isLive) {
+      const totalSec = Math.floor(ms / 1000)
+      if (totalSec < 60) return `${totalSec}s`
+      const totalMin = Math.floor(totalSec / 60)
+      if (totalMin < 60) {
+        const sec = totalSec % 60
+        return `${totalMin}m ${sec}s`
+      }
+      const totalHours = Math.floor(totalMin / 60)
+      const remMin = totalMin % 60
+      return `${totalHours}h ${remMin}m`
+    }
+    if (ms === 0) return '0s'
+    if (ms < 1000) return `${Math.round(ms)}ms`
+    if (ms < 59_950) return `${(ms / 1000).toFixed(1)}s`
+    const totalSec = Math.round(ms / 1000)
+    const totalMin = Math.floor(totalSec / 60)
+    if (totalMin < 60) {
+      const sec = totalSec % 60
+      return sec > 0 ? `${totalMin}m ${sec}s` : `${totalMin}m`
+    }
+    const totalHours = Math.floor(totalMin / 60)
+    const remMin = totalMin % 60
+    return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`
+  }
+
+  function formatActiveTurnHeader(elapsedMs, source, lang) {
+    const clock = formatClockStopwatch(elapsedMs)
+    const isObs = source === 'observed'
+    if (lang === 'en') {
+      return isObs ? `This turn ${clock} · Observed` : `This turn ${clock}`
+    }
+    return isObs ? `本轮 ${clock} · 已观察` : `本轮 ${clock}`
+  }
+
+  function formatActiveTurnHeaderTitle(source, lang) {
+    const d = dict(lang)
+    return source === 'observed' ? d.turnWallLiveObservedTooltip : d.turnWallLiveLogTooltip
+  }
+
+  function formatSessionActiveRuntime(ms, timedTurns, totalTurns, active, source, lang) {
+    const isObs = Boolean(active && source === 'observed')
+    const hasVal = ms != null && Number.isFinite(ms) && ms >= 0
+    const durStr = hasVal ? formatRuntimeReadable(ms, Boolean(active)) : '—'
+    const effTimed = Math.max(0, Number(timedTurns || 0)) + (active ? 1 : 0)
+    const effTotal = Math.max(effTimed, Number(totalTurns || 0))
+    const isPartial = hasVal && effTotal > 0 && effTimed < effTotal
+    if (lang === 'en') {
+      const parts = [`Active ${durStr}`]
+      if (isPartial) parts.push(`${effTimed}/${effTotal} turns`)
+      if (isObs) parts.push('Observed')
+      return parts.join(' · ')
+    }
+    const parts = [`累计 ${durStr}`]
+    if (isPartial) parts.push(`覆盖 ${effTimed}/${effTotal} 轮`)
+    if (isObs) parts.push('已观察')
+    return parts.join(' · ')
+  }
+
+  function formatSessionActiveRuntimeTitle(ms, timedTurns, totalTurns, active, source, lang) {
+    const hasVal = ms != null && Number.isFinite(ms) && ms >= 0
+    const effTimed = Math.max(0, Number(timedTurns || 0)) + (active ? 1 : 0)
+    const effTotal = Math.max(effTimed, Number(totalTurns || 0))
+    const isPartial = hasVal && effTotal > 0 && effTimed < effTotal
+    const isObs = Boolean(active && source === 'observed')
+    if (lang === 'en') {
+      if (!hasVal) {
+        return 'Session active runtime is unavailable because this agent/session did not log reliable turn start/end timestamps.'
+      }
+      const lines = [
+        'Session active runtime: cumulative wall-clock time across turns (thinking + tool waits + model output), excluding idle gaps between turns and distinct from generation tok/s.'
+      ]
+      if (isPartial) {
+        lines.push(`Coverage: ${effTimed} of ${effTotal} turns logged reliable timestamps.`)
+      }
+      if (isObs) {
+        lines.push('Current turn is timed from first observed working status until logs flush.')
+      }
+      return lines.join('\n')
+    }
+    if (!hasVal) {
+      return '当前会话暂无法统计累计运行时间：该 Agent/会话日志未记录可靠的回合起止时间戳。'
+    }
+    const lines = [
+      '会话累计运行时间：仅统计各回合实际运行墙钟耗时（含思考、工具等待与模型输出），不含回合间空闲停顿，且区别于生成速率 tok/s。'
+    ]
+    if (isPartial) {
+      lines.push(`时间覆盖：共 ${effTotal} 轮中有 ${effTimed} 轮记录了可靠起止时间。`)
+    }
+    if (isObs) {
+      lines.push('当前回合日志尚未写入起点，已从检测到运行中起计时（已观察）。')
+    }
+    return lines.join('\n')
+  }
+
   function formatDurationShort(ms, opts) {
     const safeMs = Math.max(0, Number.isFinite(ms) ? ms : 0)
     const totalSec = opts && opts.roundUp ? Math.ceil(safeMs / 1000) : Math.floor(safeMs / 1000)
@@ -783,6 +1096,9 @@
       return lang === 'en' ? `Cache Expiring · ~${rem} left` : `缓存快过期了 · 约剩 ${rem}`
     }
     const idle = formatDurationShort(idleMs, { lang })
+    if (status === 'dormant') {
+      return lang === 'en' ? `Cache cold · ${idle} idle` : `缓存已失效 · 已间隔 ${idle}`
+    }
     return lang === 'en' ? `Cache Likely Expired · Idle ${idle}` : `缓存可能已过期 · 已间隔 ${idle}`
   }
 
@@ -839,6 +1155,11 @@
       return lang === 'en'
         ? `If expired, next reply recomputes ~${tokensStr} tokens`
         : `过期后再发预计重算 ~${tokensStr} tokens`
+    }
+    if (status === 'dormant') {
+      return lang === 'en'
+        ? `Resuming may recompute ~${tokensStr} tokens`
+        : `若继续对话预计重算 ~${tokensStr} tokens`
     }
     return lang === 'en'
       ? `Replying now may recompute ~${tokensStr} tokens`
@@ -976,6 +1297,7 @@
     formatHeatmapSummary,
     formatHistoryScopeNote,
     formatUnattributedNotice,
+    resolvePricingRateSource,
     formatPricingCoverageSub,
     formatPricingCoverageTitle,
     formatOfficialModelRateShort,
@@ -995,6 +1317,14 @@
     formatUnsupportedAgentTitle,
     formatSessionMeta,
     formatLangButton,
+    formatClockStopwatch,
+    formatRuntimeStatusBar,
+    formatRuntimeReadable,
+    formatTurnWallDuration,
+    formatActiveTurnHeader,
+    formatActiveTurnHeaderTitle,
+    formatSessionActiveRuntime,
+    formatSessionActiveRuntimeTitle,
     formatDurationShort,
     formatCacheStatusText,
     formatCacheTtlNote,

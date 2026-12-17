@@ -28,7 +28,8 @@ import {
   walkFiles,
   type AdapterPriorityInput,
   type ExtraSessionTotals,
-  type RawStep
+  type RawStep,
+  type TurnWallBound
 } from './common.ts'
 
 const req = createRequire(import.meta.url)
@@ -581,6 +582,7 @@ export function scanHermesDb(
         ttftMs: number | null
         durMs: number | null
       }> = []
+      const turnUserTs = new Map<number, number>()
 
       for (const m of msgRows) {
         const role = String(m.role || '').toLowerCase()
@@ -590,6 +592,7 @@ export function scanHermesDb(
 
         if (role === 'user') {
           turnCount += 1
+          if (ts > 0) turnUserTs.set(turnCount, ts)
           if (!title) {
             const cleaned = extractCleanTitleFromParts(m.content)
             if (cleaned) title = cleaned
@@ -640,10 +643,16 @@ export function scanHermesDb(
 
         const tIdx = Math.max(1, turnCount)
         if (u.hasBreakdown) {
+          const uStart = turnUserTs.get(tIdx) || 0
+          const hasGenuineSpan = ts > 0 && ((prevTriggerTs > 0 && ts > prevTriggerTs) || (uStart > 0 && ts > uStart))
           msgSteps.push({
             turnIndex: tIdx,
             startedAt: prevTriggerTs || ts || startedAt,
             endedAt: ts || prevTriggerTs || latestUpdated,
+            wallStartedAt: hasGenuineSpan ? (prevTriggerTs > 0 && ts > prevTriggerTs ? prevTriggerTs : uStart) : undefined,
+            wallEndedAt: ts > 0 ? ts : undefined,
+            explicitWallMs: explicitDur > 0 ? explicitDur : null,
+            unreliableWallTime: !hasGenuineSpan && !(explicitDur > 0),
             model: mModel || model,
             input: u.input,
             cached: u.cached,
@@ -794,6 +803,12 @@ export function scanHermesDb(
         (!contextWindowModel || !model || contextWindowModel.toLowerCase() === model.toLowerCase())
           ? contextWindowTokens
           : undefined
+      const turnWallBounds = new Map<number, TurnWallBound>()
+      if (hasMeasuredContext) {
+        for (const [tNum, uTs] of turnUserTs.entries()) {
+          if (uTs > 0) turnWallBounds.set(tNum, { startedAt: uTs })
+        }
+      }
       const running = !endedAt && latestUpdated > 0 && Date.now() - latestUpdated < 15_000
       const built = buildSessionMetrics({
         source: 'hermes',
@@ -808,6 +823,7 @@ export function scanHermesDb(
         running,
         turnCount: effectiveTurnCount,
         steps,
+        ...(turnWallBounds.size > 0 ? { turnWallBounds } : {}),
         skipCacheExpiryDetection: usedSyntheticWeights || !hasMeasuredContext,
         extraSessionTotals,
         unattributableSteps
@@ -862,6 +878,7 @@ interface HermesFileState {
   prevTriggerTs: number
   seenDates: Set<string>
   seenModels: Set<string>
+  turnUserTs: Map<number, number>
   steps: RawStep[]
 }
 
@@ -875,6 +892,7 @@ function createHermesFileState(filePath: string): HermesFileState {
     prevTriggerTs: 0,
     seenDates: new Set<string>(),
     seenModels: new Set<string>(),
+    turnUserTs: new Map<number, number>(),
     steps: []
   }
 }
@@ -884,6 +902,7 @@ function cloneHermesFileState(state: HermesFileState): HermesFileState {
     ...state,
     seenDates: new Set(state.seenDates),
     seenModels: new Set(state.seenModels),
+    turnUserTs: new Map(state.turnUserTs),
     steps: [...state.steps]
   }
 }
@@ -908,6 +927,7 @@ function applyHermesMessage(
 
   if (role === 'user') {
     state.turnCount += 1
+    if (ts > 0) state.turnUserTs.set(state.turnCount, ts)
     if (!state.title) {
       const cleaned = extractCleanTitleFromParts(msg.content)
       if (cleaned) state.title = cleaned
@@ -946,10 +966,17 @@ function applyHermesMessage(
       : null
 
   if (u.hasBreakdown) {
+    const tIdx = Math.max(1, state.turnCount)
+    const uStart = state.turnUserTs.get(tIdx) || 0
+    const hasGenuineSpan = ts > 0 && ((state.prevTriggerTs > 0 && ts > state.prevTriggerTs) || (uStart > 0 && ts > uStart))
     state.steps.push({
-      turnIndex: Math.max(1, state.turnCount),
+      turnIndex: tIdx,
       startedAt: state.prevTriggerTs || ts,
       endedAt: ts || state.prevTriggerTs,
+      wallStartedAt: hasGenuineSpan ? (state.prevTriggerTs > 0 && ts > state.prevTriggerTs ? state.prevTriggerTs : uStart) : undefined,
+      wallEndedAt: ts > 0 ? ts : undefined,
+      explicitWallMs: explicitDur > 0 ? explicitDur : null,
+      unreliableWallTime: !hasGenuineSpan && !(explicitDur > 0),
       model: mModel || state.model,
       input: u.input,
       cached: u.cached,
@@ -1015,6 +1042,10 @@ const hermesJsonlCache = new IncrementalJsonlCache<HermesFileState, SessionMetri
         state.contextWindowModel.toLowerCase() === state.model.toLowerCase())
         ? state.contextWindowTokens
         : undefined
+    const turnWallBounds = new Map<number, TurnWallBound>()
+    for (const [tNum, uTs] of state.turnUserTs.entries()) {
+      if (uTs > 0) turnWallBounds.set(tNum, { startedAt: uTs })
+    }
     return buildSessionMetrics({
       source: 'hermes',
       sessionId: state.sessionId,
@@ -1026,7 +1057,8 @@ const hermesJsonlCache = new IncrementalJsonlCache<HermesFileState, SessionMetri
       updatedAt: latestUpdated,
       running: Date.now() - latestUpdated < 10_000,
       turnCount: state.turnCount,
-      steps: state.steps
+      steps: state.steps,
+      ...(turnWallBounds.size > 0 ? { turnWallBounds } : {})
     })
   },
   refreshHit: (session) =>

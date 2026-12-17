@@ -33,14 +33,22 @@ const SOURCE_LABELS = {
 }
 
 const THEME_ORDER = ['auto', 'light', 'dark']
-const STATUS_BAR_SECTIONS = ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed']
+const STATUS_BAR_SECTIONS = ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed', 'duration']
 const COLLAPSIBLE_SECTIONS = ['controls', 'cacheHealth', 'turns', 'sessions']
 const COLLAPSED_STORAGE_LOCAL_KEY = 'orca-turn-metrics:collapsedSections'
 const VALUE_MODE_LOCAL_KEY = 'orca-turn-metrics:valueDisplayMode'
+const CACHE_DORMANT_AFTER_EXPIRY_MS = 6 * 3_600_000
 
 function normalizeHistoryRangeUi(v) {
   if (v === '7d' || v === '30d' || v === '90d' || v === '365d') return v
   return '365d'
+}
+
+function normalizeHistoryAgentFilterUi(v) {
+  if (typeof v !== 'string') return 'all'
+  const clean = v.trim().toLowerCase()
+  if (!clean || clean === 'all') return 'all'
+  return Object.prototype.hasOwnProperty.call(SOURCE_LABELS, clean) ? clean : 'all'
 }
 
 function normalizeValueDisplayModeUi(v) {
@@ -55,7 +63,7 @@ const COLLAPSE_SECTION_DOM = {
 const PRESET_STATUS_BAR_SECTIONS = {
   minimal: ['speed'],
   standard: ['tokens', 'cache', 'ttft', 'speed'],
-  full: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed']
+  full: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed', 'duration']
 }
 
 function normalizeCollapsedSectionsUi(raw) {
@@ -656,6 +664,8 @@ const el = (id) => document.getElementById(id)
 let activeMainTab = 'history'
 let activeHistSub = 'overview'
 let activeRange = '365d'
+let activeHistoryAgent = 'all'
+let activeSessionsAgent = 'all'
 let valueDisplayMode = 'api-value'
 let valueModeMutationSeq = 0
 let pendingValueMode = null
@@ -679,6 +689,10 @@ let currentClickMode = 'sidebar'
 let currentCacheAlertEnabled = true
 let lastState = null
 let lastHistory = null
+let historyLoading = false
+let historyForceLoading = false
+let latestCustomRatesSig = null
+let historyCustomRatesSig = null
 let selectedHeatmapDay = null
 let selectedHeatmapCell = null
 let lastHeatmapLayoutKey = ''
@@ -688,6 +702,7 @@ let heatmapDidDrag = false
 let historyReqSeq = 0
 let langReqSeq = 0
 let configMutationSeq = 0
+let lastAppliedWorkerGen = null
 let lastAppliedStateSeq = 0
 let pendingLangPref = null
 let settingsNoticeTimer = null
@@ -709,6 +724,9 @@ let cacheHealthBase = null
 let cacheHealthClockOffset = 0
 let lastCacheHealthSyncAt = 0
 let cacheHealthTimer = null
+let liveRuntimeBase = null
+let liveRuntimeMonoAnchor = null
+let liveRuntimeTimer = null
 let chConfigOpen = false
 let exportMenuOpen = false
 let panelDisposed = false
@@ -1030,12 +1048,15 @@ function applyStaticTranslations() {
 
   const scopeNoteEl = el('historyScopeNote')
   if (scopeNoteEl) {
+    const scopeAgent = normalizeHistoryAgentFilterUi(lastHistory?.agentFilter ?? activeHistoryAgent)
+    const scopeAgentName = scopeAgent !== 'all' ? getSourceMeta(scopeAgent).name : ''
     setTextIfChanged(
       scopeNoteEl,
       I18N.formatHistoryScopeNote(
         lastHistory?.scanWindowDays || 365,
         lastHistory?.perSourceSessionCap || 400,
-        activeLang
+        activeLang,
+        scopeAgentName
       )
     )
   }
@@ -1201,7 +1222,31 @@ function applyPanelTheme(mode) {
 
 /* ========== Skeleton Loading States ========== */
 
-function setHistoryLoadingState(loading) {
+function isHistoryAlignedForExport() {
+  if (!lastHistory || historyForceLoading) return false
+  if (normalizeHistoryRangeUi(lastHistory.range) !== activeRange) return false
+  const loadedAgent = normalizeHistoryAgentFilterUi(lastHistory.agentFilter ?? 'all')
+  if (loadedAgent !== activeHistoryAgent) return false
+  if (latestCustomRatesSig !== null && historyCustomRatesSig !== latestCustomRatesSig) return false
+  return true
+}
+
+function syncExportCsvAvailability() {
+  const canExport = isHistoryAlignedForExport()
+  const exportBtn = el('exportCsvBtn')
+  if (exportBtn) {
+    exportBtn.disabled = !canExport
+    setAttrIfChanged(exportBtn, 'aria-disabled', canExport ? 'false' : 'true')
+  }
+  if (!canExport && exportMenuOpen) {
+    setExportMenuOpen(false)
+  }
+}
+
+function setHistoryLoadingState(loading, isForce = false) {
+  historyLoading = Boolean(loading)
+  historyForceLoading = Boolean(loading && isForce)
+  syncExportCsvAvailability()
   const loadingEl = el('historyLoading')
   if (loadingEl) {
     setStylePropIfChanged(loadingEl, 'display', loading ? 'inline-flex' : 'none')
@@ -1288,11 +1333,14 @@ function setMainTab(tab, opts = {}) {
   syncHeaderTitle()
   if (activeMainTab === 'history') {
     stopCacheHealthTimer()
+    stopLiveRuntimeTimer()
     void loadHistory(false)
   } else {
     setExportMenuOpen(false)
     renderCacheHealth(cacheHealthBase)
     syncCacheHealthTimer()
+    renderLiveRuntimeUi()
+    syncLiveRuntimeTimer()
   }
 }
 
@@ -1325,19 +1373,33 @@ function setHistorySub(sub) {
 async function loadHistory(force = false, opts = {}) {
   if (!bridge.canRequest()) return
   const seq = ++historyReqSeq
+  const reqRange = activeRange
+  const reqAgent = activeHistoryAgent
+  const reqRatesSig = latestCustomRatesSig
   const hadHistory = Boolean(lastHistory)
-  setHistoryLoadingState(true)
+  setHistoryLoadingState(true, Boolean(force))
   try {
     const data = await bridge.request('getHistory', {
-      range: activeRange,
+      range: reqRange,
+      agent: reqAgent,
       force
     })
     if (seq !== historyReqSeq) return
+    if (
+      reqRange !== activeRange ||
+      reqAgent !== activeHistoryAgent ||
+      (latestCustomRatesSig !== null && reqRatesSig !== latestCustomRatesSig)
+    ) {
+      void loadHistory(false, { immediate: true })
+      return
+    }
     lastHistory = data
+    historyCustomRatesSig = latestCustomRatesSig
     setHistoryLoadingState(false)
     renderHistory(data, {
       animateReveal: Boolean(opts.animateReveal || !hadHistory),
-      immediate: Boolean(opts.immediate)
+      immediate: Boolean(opts.immediate),
+      ratesSig: latestCustomRatesSig
     })
   } catch (err) {
     if (seq !== historyReqSeq) return
@@ -1348,6 +1410,96 @@ async function loadHistory(force = false, opts = {}) {
       setHistoryLoadingState(false)
     }
   }
+}
+
+function renderAgentFilterBar(container, agents, activeAgent, ariaLabel, lang) {
+  if (!container) return
+  const list = Array.isArray(agents) ? agents.filter((a) => Boolean(a)) : []
+  if (!list.length) {
+    setStylePropIfChanged(container, 'display', 'none')
+    reconcileKeyedChildren(
+      container,
+      [],
+      (x) => x,
+      () => document.createElement('button'),
+      () => {}
+    )
+    return
+  }
+  const d = I18N.dict(lang)
+  setStylePropIfChanged(container, 'display', 'flex')
+  setAttrIfChanged(container, 'aria-label', ariaLabel)
+  const items = ['all', ...list]
+  reconcileKeyedChildren(
+    container,
+    items,
+    (item) => item,
+    (item) => {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'agent-filter-pill'
+      if (item !== 'all') {
+        const dot = document.createElement('span')
+        dot.className = 'agent-filter-dot'
+        btn.appendChild(dot)
+        btn._dot = dot
+      }
+      const label = document.createElement('span')
+      btn.appendChild(label)
+      btn._label = label
+      return btn
+    },
+    (btn, item) => {
+      const isOn = item === activeAgent
+      if (btn.dataset) btn.dataset.agent = item
+      setAttrIfChanged(btn, 'aria-pressed', isOn ? 'true' : 'false')
+      if (item === 'all') {
+        setClassIfChanged(btn, `agent-filter-pill is-all${isOn ? ' on' : ''}`)
+        setTextIfChanged(btn._label, d.agentFilterAll)
+      } else {
+        const meta = getSourceMeta(item)
+        setClassIfChanged(btn, `agent-filter-pill ${meta.cls}${isOn ? ' on' : ''}`)
+        if (btn._dot) setClassIfChanged(btn._dot, `agent-filter-dot ${meta.segCls}`)
+        setTextIfChanged(btn._label, meta.name)
+      }
+    }
+  )
+}
+
+function setHistoryAgentFilter(nextAgentInput, opts = {}) {
+  const nextAgent = normalizeHistoryAgentFilterUi(nextAgentInput)
+  const loadedAgent = lastHistory ? normalizeHistoryAgentFilterUi(lastHistory.agentFilter ?? 'all') : null
+  if (nextAgent === activeHistoryAgent && loadedAgent === nextAgent && !historyLoading && !opts.force) return
+  activeHistoryAgent = nextAgent
+  syncExportCsvAvailability()
+  const bar = el('historyAgentFilter')
+  if (bar) {
+    for (const btn of bar.querySelectorAll('button[data-agent]')) {
+      const isOn = normalizeHistoryAgentFilterUi(btn.dataset.agent) === activeHistoryAgent
+      btn.classList.toggle('on', isOn)
+      setAttrIfChanged(btn, 'aria-pressed', isOn ? 'true' : 'false')
+    }
+  }
+  if (bridge.canRequest()) {
+    void loadHistory(false, { animateReveal: opts.animateReveal !== false })
+  }
+}
+
+function getHistoryAgentFilter() {
+  return activeHistoryAgent
+}
+
+function setSessionsAgentFilter(nextAgentInput) {
+  const nextAgent = normalizeHistoryAgentFilterUi(nextAgentInput)
+  if (nextAgent === activeSessionsAgent) return
+  activeSessionsAgent = nextAgent
+  if (lastState) {
+    renderSessions(lastState.sessions || [], lastState.selectedKey, I18N.dict(activeLang))
+  }
+}
+
+function getSessionsAgentFilter() {
+  return activeSessionsAgent
 }
 
 /* ========== Heatmap (Incremental Patching + Custom Scroll Interactions) ========== */
@@ -1430,6 +1582,7 @@ function buildDayModelShareEntries(day, lang, showValue) {
     totalTokens: m.totalTokens,
     estimatedCostUsd: m.estimatedCostUsd,
     hasOfficialRate: m.hasOfficialRate,
+    isCustomRate: Boolean(m.isCustomRate),
     isPartial: false,
     colorCls: `model-color-${colors.get(m.model)}`
   }))
@@ -1439,11 +1592,15 @@ function buildDayModelShareEntries(day, lang, showValue) {
     let restCost = 0
     let pricedCount = 0
     let unpricedCount = 0
+    let customCount = 0
+    let officialCount = 0
     for (const r of rest) {
       restTokens += r.totalTokens
       if (r.hasOfficialRate && r.estimatedCostUsd != null) {
         restCost += r.estimatedCostUsd
         pricedCount++
+        if (r.isCustomRate) customCount++
+        else officialCount++
       } else {
         unpricedCount++
       }
@@ -1454,6 +1611,8 @@ function buildDayModelShareEntries(day, lang, showValue) {
       totalTokens: restTokens,
       estimatedCostUsd: pricedCount > 0 ? restCost : null,
       hasOfficialRate: pricedCount > 0,
+      isCustomRate: customCount > 0 && officialCount === 0,
+      isMixedRate: customCount > 0 && officialCount > 0,
       isPartial: pricedCount > 0 && unpricedCount > 0,
       colorCls: 'model-color-other'
     })
@@ -2081,9 +2240,10 @@ function renderProjects(projects, opts = {}) {
         if (pCov && pCov.pricedTokens === 0 && p.totalTokens > 0) {
           costPart = `<span>${escapeHtml(d.cardCost)} <span class="unpriced-tag" title="${escapeHtml(d.noPublicRatesTitle)}">${escapeHtml(d.unpricedModelCard)}</span></span>`
         } else if (p.estimatedCostUsd != null) {
+          const pRateSource = I18N.resolvePricingRateSource(p)
           const partialNote =
             pCov && pCov.coveragePct > 0 && pCov.coveragePct < 100
-              ? ` <span class="cov-note" title="${escapeHtml(I18N.formatPricingCoverageTitle(pCov.coveragePct, fmtTokens(pCov.pricedTokens), fmtTokens(p.totalTokens), pCov.unpricedModelCount, activeLang))}">${escapeHtml(I18N.formatProjectPartialCoverage(pCov.coveragePct, activeLang))}</span>`
+              ? ` <span class="cov-note" title="${escapeHtml(I18N.formatPricingCoverageTitle(pCov.coveragePct, fmtTokens(pCov.pricedTokens), fmtTokens(p.totalTokens), pCov.unpricedModelCount, activeLang, pRateSource))}">${escapeHtml(I18N.formatProjectPartialCoverage(pCov.coveragePct, activeLang))}</span>`
               : ''
           costPart = `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(p.estimatedCostUsd))}</strong>${partialNote}</span>`
         }
@@ -2166,17 +2326,18 @@ function renderModels(models, agents, opts = {}) {
       let ratePart = ''
       if (showValue) {
         if (m.estimatedCostUsd != null) {
+          const isCustom = Boolean(m.isCustomRate)
           const rateTitle = m.officialRate
-            ? I18N.formatOfficialModelRateTitle(m.officialRate, activeLang)
+            ? I18N.formatOfficialModelRateTitle(m.officialRate, activeLang, isCustom)
             : ''
           const rateShort = m.officialRate
-            ? I18N.formatOfficialModelRateShort(m.officialRate, activeLang)
+            ? I18N.formatOfficialModelRateShort(m.officialRate, activeLang, isCustom)
             : ''
           costPart = rateTitle
             ? `<span>${escapeHtml(d.cardCost)} <strong class="model-cost-val" title="${escapeHtml(rateTitle)}">${escapeHtml(fmtCost(m.estimatedCostUsd))}</strong></span>`
             : `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(m.estimatedCostUsd))}</strong></span>`
           if (rateShort) {
-            ratePart = `<span class="model-rate-note" title="${escapeHtml(rateTitle)}">${escapeHtml(rateShort)}</span>`
+            ratePart = `<span class="model-rate-note${isCustom ? ' is-custom-rate' : ''}" title="${escapeHtml(rateTitle)}">${escapeHtml(rateShort)}</span>`
           }
         } else if (m.totalTokens > 0) {
           costPart = `<span>${escapeHtml(d.cardCost)} <span class="unpriced-tag" title="${escapeHtml(d.noPublicRatesTitle)}">${escapeHtml(d.unpricedModelCard)}</span></span>`
@@ -2213,15 +2374,38 @@ function renderModels(models, agents, opts = {}) {
 
 function renderHistory(data, opts = {}) {
   if (!data) return
-  lastHistory = data
+  const displayOnly = Boolean(opts.displayOnly)
+  if (!displayOnly) {
+    lastHistory = data
+  }
   const immediate = Boolean(opts.immediate)
   const animateReveal = Boolean(opts.animateReveal)
   const lang = activeLang
   const d = I18N.dict(lang)
   const normRange = normalizeHistoryRangeUi(data.range)
+  const normAgent = normalizeHistoryAgentFilterUi(data.agentFilter ?? activeHistoryAgent)
+  if (!displayOnly) {
+    activeRange = normRange
+    activeHistoryAgent = normAgent
+    historyCustomRatesSig = opts.ratesSig !== undefined ? opts.ratesSig : latestCustomRatesSig
+  }
+  const uiActiveRange = displayOnly ? activeRange : normRange
+  const uiActiveAgent = displayOnly ? activeHistoryAgent : normAgent
+  const availableAgents = Array.isArray(data.availableAgents)
+    ? data.availableAgents
+    : Array.isArray(data.agents)
+      ? data.agents.map((a) => a.source).filter(Boolean)
+      : []
+  renderAgentFilterBar(
+    el('historyAgentFilter'),
+    availableAgents,
+    uiActiveAgent,
+    d.historyAgentFilterAria,
+    lang
+  )
 
   for (const btn of el('rangeCtrl').querySelectorAll('button')) {
-    btn.classList.toggle('on', normalizeHistoryRangeUi(btn.dataset.range) === normRange)
+    btn.classList.toggle('on', normalizeHistoryRangeUi(btn.dataset.range) === uiActiveRange)
   }
 
   const showValue = valueDisplayMode !== 'tokens-only'
@@ -2281,8 +2465,13 @@ function renderHistory(data, opts = {}) {
 
   const cov = data.pricingCoverage
   const totalTok = data.totalTokens || 0
+  const histRateSource = I18N.resolvePricingRateSource(data)
+  const costLabelEl = el('kpiCostLabel') || (costTile && typeof costTile.querySelector === 'function' ? costTile.querySelector('.k') : null)
   const costSubEl = el('hCostSub')
   if (showValue) {
+    if (costLabelEl) {
+      setTextIfChanged(costLabelEl, histRateSource === 'custom' ? d.kpiCostCustom : d.kpiCost)
+    }
     if (totalTok <= 0) {
       tweener.setNumber('hCost', el('hCost'), null, (v) => fmtCost(v), {
         duration: kpiDuration,
@@ -2318,14 +2507,16 @@ function renderHistory(data, opts = {}) {
         const subText = I18N.formatPricingCoverageSub(
           cov.coveragePct,
           cov.unpricedModelCount,
-          lang
+          lang,
+          histRateSource
         )
         const titleText = I18N.formatPricingCoverageTitle(
           cov.coveragePct,
           fmtTokens(cov.pricedTokens),
           fmtTokens(totalTok),
           cov.unpricedModelCount,
-          lang
+          lang,
+          histRateSource
         )
         if (costSubEl) {
           setStylePropIfChanged(costSubEl, 'display', 'block')
@@ -2335,11 +2526,29 @@ function renderHistory(data, opts = {}) {
         if (costTile) setTitleIfChanged(costTile, titleText)
       } else {
         if (costSubEl) {
-          setStylePropIfChanged(costSubEl, 'display', 'none')
-          costSubEl.classList.remove('is-partial')
-          setTextIfChanged(costSubEl, '')
+          if (histRateSource === 'custom') {
+            setStylePropIfChanged(costSubEl, 'display', 'block')
+            costSubEl.classList.remove('is-partial')
+            setTextIfChanged(costSubEl, d.customRateUsedSub)
+          } else if (histRateSource === 'mixed') {
+            setStylePropIfChanged(costSubEl, 'display', 'block')
+            costSubEl.classList.remove('is-partial')
+            setTextIfChanged(costSubEl, d.mixedRateUsedSub)
+          } else {
+            setStylePropIfChanged(costSubEl, 'display', 'none')
+            costSubEl.classList.remove('is-partial')
+            setTextIfChanged(costSubEl, '')
+          }
         }
-        if (costTile) setTitleIfChanged(costTile, d.fullPricingCoverageTitle)
+        if (costTile) {
+          const fullTitle =
+            histRateSource === 'custom'
+              ? d.fullPricingCoverageCustomTitle
+              : histRateSource === 'mixed'
+                ? d.fullPricingCoverageMixedTitle
+                : d.fullPricingCoverageTitle
+          setTitleIfChanged(costTile, fullTitle)
+        }
       }
     } else {
       tweener.setNumber('hCost', el('hCost'), null, (v) => fmtCost(v), {
@@ -2405,18 +2614,19 @@ function renderHistory(data, opts = {}) {
 
   const scopeNoteEl = el('historyScopeNote')
   if (scopeNoteEl) {
+    const scopeAgentName = normAgent !== 'all' ? getSourceMeta(normAgent).name : ''
     setTextIfChanged(
       scopeNoteEl,
       I18N.formatHistoryScopeNote(
         data.scanWindowDays || 365,
         data.perSourceSessionCap || 400,
-        lang
+        lang,
+        scopeAgentName
       )
     )
   }
 
-  const exportBtn = el('exportCsvBtn')
-  if (exportBtn) exportBtn.disabled = false
+  syncExportCsvAvailability()
 
   renderHeatmap(data.heatmapDays || [], { animateReveal })
   renderProjects(data.projects || [], { animateReveal, immediate })
@@ -2458,7 +2668,7 @@ function syncValueModeButtons() {
 function applyValueDisplayModeUi() {
   syncValueModeButtons()
   if (lastHistory) {
-    renderHistory(lastHistory, { immediate: true })
+    renderHistory(lastHistory, { immediate: true, displayOnly: true })
   }
   if (cacheHealthBase) {
     renderCacheHealth(cacheHealthBase)
@@ -2556,8 +2766,10 @@ function formatCsvRow(cells) {
 }
 
 function buildOverviewCsvLines(historyData, normRange, includeCost) {
+  const activeAgent = normalizeHistoryAgentFilterUi(historyData.agentFilter)
   const headers = [
     'range',
+    'agent_filter',
     'scan_window_days',
     'per_source_session_cap',
     'sessions',
@@ -2582,13 +2794,15 @@ function buildOverviewCsvLines(historyData, normRange, includeCost) {
       'pricing_coverage_pct',
       'priced_tokens',
       'unpriced_tokens',
-      'unpriced_model_count'
+      'unpriced_model_count',
+      'pricing_rate_source'
     )
   }
   const cov = historyData.pricingCoverage
   const totalTok = historyData.totalTokens || 0
   const row = [
     normRange,
+    activeAgent,
     historyData.scanWindowDays || 365,
     historyData.perSourceSessionCap || 400,
     historyData.sessionCount || 0,
@@ -2613,7 +2827,8 @@ function buildOverviewCsvLines(historyData, normRange, includeCost) {
       totalTok > 0 && cov ? cov.coveragePct : '',
       cov ? cov.pricedTokens : 0,
       cov ? cov.unpricedTokens : 0,
-      cov ? cov.unpricedModelCount : 0
+      cov ? cov.unpricedModelCount : 0,
+      I18N.resolvePricingRateSource(historyData)
     )
   }
   return [formatCsvRow(headers), formatCsvRow(row)]
@@ -2803,7 +3018,7 @@ function buildModelsCsvLines(historyData, normRange, includeCost, lang) {
         rate ? formatCsvRate(rate.cacheWrite) : '',
         rate ? formatCsvRate(rate.output) : '',
         isPriced ? formatCsvUsd(m.estimatedCostUsd) : '',
-        isPriced ? 'priced' : 'unpriced'
+        isPriced ? (m.isCustomRate ? 'custom' : 'priced') : 'unpriced'
       )
     }
     lines.push(formatCsvRow(cells))
@@ -2853,8 +3068,9 @@ function buildHistoryCsv(historyData, opts = {}) {
   } else if (scope === 'models') {
     lines = buildModelsCsvLines(historyData, normRange, includeCost, lang)
   } else {
+    const activeAgent = normalizeHistoryAgentFilterUi(historyData.agentFilter)
     lines = [
-      formatCsvRow(['section', 'Overview', 'range', normRange, 'value_mode', mode]),
+      formatCsvRow(['section', 'Overview', 'range', normRange, 'value_mode', mode, 'agent_filter', activeAgent]),
       ...buildOverviewCsvLines(historyData, normRange, includeCost),
       '',
       formatCsvRow(['section', 'Daily']),
@@ -2944,10 +3160,16 @@ async function exportHistoryCsv(scopeInput = 'all') {
     showExportFeedback('exportCsvNoData', 'err')
     return { status: 'empty', scope: normScope }
   }
+  if (!isHistoryAlignedForExport()) {
+    showExportFeedback('exportCsvPending', 'err')
+    return { status: 'stale', scope: normScope }
+  }
   const normRange = normalizeHistoryRangeUi(lastHistory.range)
+  const activeAgent = normalizeHistoryAgentFilterUi(lastHistory.agentFilter)
   const allDays = Array.isArray(lastHistory.heatmapDays) ? lastHistory.heatmapDays : []
   const lastDate = allDays.length > 0 && allDays[allDays.length - 1]?.date ? allDays[allDays.length - 1].date : 'export'
-  const suggestedName = `turn-metrics-${normRange}-${normScope}-${lastDate}.csv`
+  const agentPart = activeAgent !== 'all' ? `-${activeAgent}` : ''
+  const suggestedName = `turn-metrics${agentPart}-${normRange}-${normScope}-${lastDate}.csv`
   // Build CSV synchronously inside the click handler before awaiting so host files.saveAs keeps user activation.
   const csvText = buildHistoryCsv(lastHistory, {
     scope: normScope,
@@ -3051,7 +3273,9 @@ function computeClientCacheHealth(base, nowMs) {
   }
 
   let status
-  if (idleMs >= ttlMs) {
+  if (idleMs >= ttlMs + CACHE_DORMANT_AFTER_EXPIRY_MS) {
+    status = 'dormant'
+  } else if (idleMs >= ttlMs) {
     status = 'cold'
   } else if (remainingMs > 0 && remainingMs <= Math.min(60_000, ttlMs * 0.25)) {
     status = 'expiring'
@@ -3062,7 +3286,7 @@ function computeClientCacheHealth(base, nowMs) {
   const compactRecommendK = base.compactRecommendK || 0
   const suggestCompact =
     compactRecommendK > 0 &&
-    (status === 'cold' || status === 'expiring') &&
+    (status === 'cold' || status === 'dormant' || status === 'expiring') &&
     base.coldResendTokens >= compactRecommendK * 1000
 
   return {
@@ -3159,7 +3383,7 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
     if (coldStr !== '-' && warmStr !== '-') {
       setStylePropIfChanged(costEl, 'display', 'inline')
       setTextIfChanged(costEl, I18N.formatCacheCostCompare(live.status, coldStr, warmStr, lang))
-      setTitleIfChanged(costEl, d.cacheEstimateNoteTitle)
+      setTitleIfChanged(costEl, live.isCustomRate ? d.cacheEstimateNoteCustomTitle : d.cacheEstimateNoteTitle)
     } else {
       setStylePropIfChanged(costEl, 'display', 'none')
     }
@@ -3342,6 +3566,244 @@ function syncCacheHealthTimer() {
   cacheHealthTimer = setTimeout(tick, 1000)
 }
 
+function stopLiveRuntimeTimer() {
+  if (liveRuntimeTimer !== null) {
+    clearTimeout(liveRuntimeTimer)
+    liveRuntimeTimer = null
+  }
+}
+
+function monotonicNowMs() {
+  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+    return performance.now()
+  }
+  return Date.now()
+}
+
+function computeClientLiveRuntime(base, session, nowMsOverride) {
+  if (!session) {
+    return {
+      active: false,
+      activeTurnElapsedMs: null,
+      latestTurnWallMs: null,
+      completedRuntimeMs: null,
+      sessionActiveRuntimeMs: null,
+      timedTurnCount: 0,
+      totalTurnCount: 0
+    }
+  }
+  const hasBase = Boolean(base && typeof base === 'object')
+  const timedTurnCount = hasBase
+    ? Math.max(0, Number(base.timedTurnCount || 0))
+    : Math.max(0, Number(session.timedTurnCount || 0))
+  const totalTurnCount = hasBase
+    ? Math.max(0, Number(base.totalTurnCount || 0))
+    : Math.max(0, Number(session.runtimeTurnCount ?? session.turnCount ?? 0))
+  const completedRuntimeMs =
+    hasBase && base.completedRuntimeMs != null && Number.isFinite(base.completedRuntimeMs) && base.completedRuntimeMs >= 0
+      ? base.completedRuntimeMs
+      : !hasBase && session.activeRuntimeMs != null && Number.isFinite(session.activeRuntimeMs) && session.activeRuntimeMs >= 0
+        ? session.activeRuntimeMs
+        : null
+
+  if (hasBase && base.active && typeof base.startedAt === 'number' && Number.isFinite(base.startedAt) && base.startedAt > 0) {
+    let activeTurnElapsedMs
+    const turnKey = `${base.sessionKey || session.key}:${base.turnIndex || 0}`
+    if (typeof nowMsOverride === 'number' && Number.isFinite(nowMsOverride)) {
+      activeTurnElapsedMs = Math.max(0, Math.round(nowMsOverride - base.startedAt))
+    } else if (liveRuntimeMonoAnchor && liveRuntimeMonoAnchor.key === turnKey) {
+      const monoNow = monotonicNowMs()
+      const rawElapsed =
+        liveRuntimeMonoAnchor.baseElapsedMs +
+        Math.max(0, monoNow - liveRuntimeMonoAnchor.anchorMonoMs)
+      activeTurnElapsedMs = Math.max(liveRuntimeMonoAnchor.maxElapsedMs, Math.round(rawElapsed))
+      liveRuntimeMonoAnchor.maxElapsedMs = activeTurnElapsedMs
+    } else if (
+      typeof base.activeTurnElapsedMs === 'number' &&
+      Number.isFinite(base.activeTurnElapsedMs) &&
+      base.activeTurnElapsedMs >= 0
+    ) {
+      activeTurnElapsedMs = Math.round(base.activeTurnElapsedMs)
+    } else {
+      activeTurnElapsedMs = Math.max(0, Math.round(Date.now() - base.startedAt))
+    }
+    return {
+      ...base,
+      active: true,
+      activeTurnElapsedMs,
+      latestTurnWallMs: activeTurnElapsedMs,
+      completedRuntimeMs,
+      sessionActiveRuntimeMs: (completedRuntimeMs ?? 0) + activeTurnElapsedMs,
+      timedTurnCount,
+      totalTurnCount: Math.max(totalTurnCount, base.turnIndex || 0)
+    }
+  }
+
+  const staticSessionMs =
+    hasBase && base.sessionActiveRuntimeMs != null && Number.isFinite(base.sessionActiveRuntimeMs) && base.sessionActiveRuntimeMs >= 0
+      ? base.sessionActiveRuntimeMs
+      : session.activeRuntimeMs != null && Number.isFinite(session.activeRuntimeMs) && session.activeRuntimeMs >= 0
+        ? session.activeRuntimeMs
+        : null
+  const staticTurnMs =
+    hasBase && base.latestTurnWallMs != null && Number.isFinite(base.latestTurnWallMs) && base.latestTurnWallMs >= 0
+      ? base.latestTurnWallMs
+      : session.latestTurn?.wallMs != null && Number.isFinite(session.latestTurn.wallMs) && session.latestTurn.wallMs >= 0
+        ? session.latestTurn.wallMs
+        : null
+
+  return {
+    active: false,
+    sessionKey: session.key,
+    activeTurnElapsedMs: null,
+    latestTurnWallMs: staticTurnMs,
+    completedRuntimeMs: staticSessionMs,
+    sessionActiveRuntimeMs: staticSessionMs,
+    timedTurnCount,
+    totalTurnCount
+  }
+}
+
+function renderLiveRuntimeUi(nowMsOverride) {
+  const s = lastState?.active || null
+  const lang = activeLang
+  const d = I18N.dict(lang)
+  const live = computeClientLiveRuntime(liveRuntimeBase, s, nowMsOverride)
+  const scope = lastState?.config?.tokenScope || 'session'
+  const preset =
+    pendingSectionMutations > 0 && optimisticPreset !== null
+      ? optimisticPreset
+      : normalizeStatusBarPresetUi(lastState?.config?.statusBarPreset)
+  const showDurSection = currentEffectiveSections.includes('duration')
+  const scopedRuntimeMs =
+    scope === 'turn'
+      ? live.active
+        ? live.activeTurnElapsedMs
+        : live.latestTurnWallMs
+      : live.sessionActiveRuntimeMs
+
+  const mDurEl = el('mDuration')
+  const mDurSep = el('mDurationSep')
+  const shouldShowHeroDur = Boolean(
+    s && showDurSection && (preset === 'custom' || (scopedRuntimeMs != null && scopedRuntimeMs >= 0))
+  )
+  if (mDurEl && mDurSep) {
+    if (shouldShowHeroDur) {
+      setStylePropIfChanged(mDurSep, 'display', 'inline-block')
+      setStylePropIfChanged(mDurEl, 'display', 'inline-block')
+      setTextIfChanged(mDurEl, I18N.formatRuntimeStatusBar(scopedRuntimeMs, Boolean(live.active)))
+    } else {
+      setStylePropIfChanged(mDurSep, 'display', 'none')
+      setStylePropIfChanged(mDurEl, 'display', 'none')
+    }
+  }
+
+  const updatedAtEl = el('updatedAt')
+  const sessRuntimeEl = el('sessionRuntime')
+  if (!s) {
+    if (updatedAtEl) {
+      updatedAtEl.classList?.remove('is-live-timer')
+      setTitleIfChanged(updatedAtEl, '')
+    }
+    if (sessRuntimeEl) {
+      setStylePropIfChanged(sessRuntimeEl, 'display', 'none')
+      sessRuntimeEl.classList?.remove('is-live')
+      setTextIfChanged(sessRuntimeEl, '')
+      setTitleIfChanged(sessRuntimeEl, '')
+    }
+    return live
+  }
+
+  if (updatedAtEl) {
+    if (live.active && live.activeTurnElapsedMs != null) {
+      updatedAtEl.classList?.add('is-live-timer')
+      setTextIfChanged(updatedAtEl, I18N.formatActiveTurnHeader(live.activeTurnElapsedMs, live.source, lang))
+      setTitleIfChanged(updatedAtEl, I18N.formatActiveTurnHeaderTitle(live.source, lang))
+    } else {
+      updatedAtEl.classList?.remove('is-live-timer')
+      setTextIfChanged(updatedAtEl, fmtRelTime(s.updatedAt))
+      setTitleIfChanged(updatedAtEl, '')
+    }
+  }
+
+  if (sessRuntimeEl) {
+    const shouldShowRow = Boolean(live.active || live.sessionActiveRuntimeMs != null || (s.turnCount || 0) > 0)
+    if (shouldShowRow) {
+      setStylePropIfChanged(sessRuntimeEl, 'display', 'block')
+      sessRuntimeEl.classList?.toggle('is-live', Boolean(live.active))
+      setTextIfChanged(
+        sessRuntimeEl,
+        I18N.formatSessionActiveRuntime(
+          live.sessionActiveRuntimeMs,
+          live.timedTurnCount,
+          live.totalTurnCount,
+          live.active,
+          live.source,
+          lang
+        )
+      )
+      setTitleIfChanged(
+        sessRuntimeEl,
+        I18N.formatSessionActiveRuntimeTitle(
+          live.sessionActiveRuntimeMs,
+          live.timedTurnCount,
+          live.totalTurnCount,
+          live.active,
+          live.source,
+          lang
+        )
+      )
+    } else {
+      setStylePropIfChanged(sessRuntimeEl, 'display', 'none')
+      sessRuntimeEl.classList?.remove('is-live')
+      setTextIfChanged(sessRuntimeEl, '')
+      setTitleIfChanged(sessRuntimeEl, '')
+    }
+  }
+
+  // Patch live turn wall duration cell in place on 1s ticks without rebuilding rows
+  if (live.active && live.activeTurnElapsedMs != null) {
+    const turnList = el('turnList')
+    const firstRow = turnList?.children?.[0]
+    if (firstRow && firstRow._refs?.wallSpan && firstRow._turnIndex === live.turnIndex) {
+      setTextIfChanged(firstRow._refs.wallSpan, I18N.formatTurnWallDuration(live.activeTurnElapsedMs, true))
+      setTitleIfChanged(
+        firstRow._refs.wallSpan,
+        live.source === 'observed' ? d.turnWallLiveObservedTooltip : d.turnWallLiveLogTooltip
+      )
+    }
+  }
+
+  return live
+}
+
+function shouldRunLiveRuntimeTimer() {
+  if (panelDisposed) return false
+  if (activeMainTab !== 'live') return false
+  if (document.hidden || document.visibilityState === 'hidden') return false
+  return Boolean(
+    liveRuntimeBase &&
+      liveRuntimeBase.active &&
+      typeof liveRuntimeBase.startedAt === 'number' &&
+      liveRuntimeBase.startedAt > 0
+  )
+}
+
+function syncLiveRuntimeTimer() {
+  if (!shouldRunLiveRuntimeTimer()) {
+    stopLiveRuntimeTimer()
+    return
+  }
+  if (liveRuntimeTimer !== null) return
+  const tick = () => {
+    liveRuntimeTimer = null
+    if (!shouldRunLiveRuntimeTimer()) return
+    renderLiveRuntimeUi()
+    liveRuntimeTimer = setTimeout(tick, 1000)
+  }
+  liveRuntimeTimer = setTimeout(tick, 1000)
+}
+
 /* ========== Turn & Session Incremental Patchers ========== */
 
 function createTurnRowEl() {
@@ -3378,15 +3840,24 @@ function createTurnRowEl() {
   tokWrap.appendChild(reasBadge)
   tokWrap.appendChild(coldBadge)
 
+  const metricsWrap = document.createElement('span')
+  metricsWrap.className = 'turn-metrics'
+
+  const wallSpan = document.createElement('span')
+  wallSpan.className = 'muted turn-wall'
+
   const ttftSpan = document.createElement('span')
   ttftSpan.className = 'muted'
 
   const tpsSpan = document.createElement('span')
 
+  metricsWrap.appendChild(wallSpan)
+  metricsWrap.appendChild(ttftSpan)
+  metricsWrap.appendChild(tpsSpan)
+
   row.appendChild(idxWrap)
   row.appendChild(tokWrap)
-  row.appendChild(ttftSpan)
-  row.appendChild(tpsSpan)
+  row.appendChild(metricsWrap)
 
   row._refs = {
     liveDot,
@@ -3397,6 +3868,8 @@ function createTurnRowEl() {
     deltaBadge,
     reasBadge,
     coldBadge,
+    metricsWrap,
+    wallSpan,
     ttftSpan,
     tpsSpan
   }
@@ -3408,10 +3881,37 @@ function isCacheExpiryWarningActive(cfg) {
   return cfg.enableCacheExpiryWarning !== false
 }
 
-function renderTurns(session, d) {
+function renderTurns(session, d, liveRuntime) {
   const turnList = el('turnList')
   const missSummaryEl = el('turnMissSummary')
-  if (!session || !session.turns || !session.turns.length) {
+  const rawTurns = Array.isArray(session?.turns) ? session.turns : []
+  const hasPendingLiveTurn = Boolean(
+    session &&
+      liveRuntime?.active &&
+      typeof liveRuntime.turnIndex === 'number' &&
+      liveRuntime.turnIndex > 0 &&
+      (rawTurns.length === 0 || liveRuntime.turnIndex > rawTurns[0].turnIndex)
+  )
+  const displayTurns = hasPendingLiveTurn
+    ? [
+        {
+          __pendingLive: true,
+          turnIndex: liveRuntime.turnIndex,
+          input: 0,
+          cached: 0,
+          cacheWrite: 0,
+          output: 0,
+          reasoning: 0,
+          ttftMs: null,
+          tps: null,
+          wallMs: liveRuntime.activeTurnElapsedMs,
+          live: true
+        },
+        ...rawTurns
+      ]
+    : rawTurns
+
+  if (!session || !displayTurns.length) {
     setEmptyState(turnList, d.emptyTurns)
     if (missSummaryEl) setStylePropIfChanged(missSummaryEl, 'display', 'none')
     return
@@ -3421,7 +3921,7 @@ function renderTurns(session, d) {
   let missCount = 0
   let missTotal = 0
   if (showCacheMisses) {
-    for (const t of session.turns) {
+    for (const t of rawTurns) {
       if (t.cacheExpiredTokens && t.cacheExpiredTokens > 0) {
         missCount += 1
         missTotal += t.cacheExpiredTokens
@@ -3444,68 +3944,98 @@ function renderTurns(session, d) {
 
   reconcileKeyedChildren(
     turnList,
-    session.turns,
+    displayTurns,
     (t) => `${session.key}:${t.turnIndex}`,
     createTurnRowEl,
     (row, t, idx) => {
       const r = row._refs
-      const total = t.input + t.cached + t.cacheWrite + t.output
-      const cp = calcCachePct(t.input, t.cached, t.cacheWrite)
-      const isLiveTurn = Boolean(t.live || (session.running && idx === 0))
-      const hasColdMiss = Boolean(showCacheMisses && t.cacheExpiredTokens && t.cacheExpiredTokens > 0)
+      row._turnIndex = t.turnIndex
+      const isPendingLive = Boolean(t.__pendingLive)
+      const isActiveTimedTurn = Boolean(
+        liveRuntime?.active && liveRuntime.turnIndex === t.turnIndex && liveRuntime.activeTurnElapsedMs != null
+      )
+      const isLiveTurn = Boolean(isPendingLive || isActiveTimedTurn || t.live || (session.running && idx === 0))
+      const hasColdMiss = Boolean(!isPendingLive && showCacheMisses && t.cacheExpiredTokens && t.cacheExpiredTokens > 0)
 
       row.classList.toggle('is-live', isLiveTurn)
       row.classList.toggle('has-cache-miss', hasColdMiss)
       setStylePropIfChanged(r.liveDot, 'display', isLiveTurn ? 'inline-block' : 'none')
       setTextIfChanged(r.idxText, `#${t.turnIndex}`)
-      setTextIfChanged(r.tokVal, `${fmtTokens(total)} `)
-      setTextIfChanged(r.cacheSpan, `· ${I18N.formatCacheShort(cp, activeLang)}`)
-      const delta =
-        typeof t.contextDeltaTokens === 'number' && Number.isFinite(t.contextDeltaTokens)
-          ? t.contextDeltaTokens
-          : null
-      if (delta != null && Math.abs(delta) >= 10_000) {
-        const signedStr = fmtSignedTokens(delta)
-        const deltaCls =
-          delta >= 30_000
-            ? 'turn-delta-badge is-surge'
-            : delta <= -10_000
-              ? 'turn-delta-badge is-shrink'
-              : 'turn-delta-badge is-grow'
-        setStylePropIfChanged(r.deltaBadge, 'display', 'inline-flex')
-        setClassIfChanged(r.deltaBadge, deltaCls)
-        setTextIfChanged(r.deltaBadge, signedStr)
-        setTitleIfChanged(r.deltaBadge, I18N.formatTurnDeltaTitle(delta, signedStr, activeLang))
+
+      if (isPendingLive) {
+        setTextIfChanged(r.tokVal, d.runtimeRunningLabel)
+        setTextIfChanged(
+          r.cacheSpan,
+          liveRuntime.source === 'observed' ? ` · ${d.runtimeObservedTag}` : ''
+        )
+        setStylePropIfChanged(r.deltaBadge, 'display', 'none')
+        setStylePropIfChanged(r.reasBadge, 'display', 'none')
+        setStylePropIfChanged(r.coldBadge, 'display', 'none')
         setTitleIfChanged(r.tokWrap, '')
       } else {
-        setStylePropIfChanged(r.deltaBadge, 'display', 'none')
-        if (delta != null && delta !== 0) {
-          setTitleIfChanged(
-            r.tokWrap,
-            I18N.formatTurnDeltaTitle(delta, fmtSignedTokens(delta), activeLang)
-          )
-        } else {
+        const total = t.input + t.cached + t.cacheWrite + t.output
+        const cp = calcCachePct(t.input, t.cached, t.cacheWrite)
+        setTextIfChanged(r.tokVal, `${fmtTokens(total)} `)
+        setTextIfChanged(r.cacheSpan, `· ${I18N.formatCacheShort(cp, activeLang)}`)
+        const delta =
+          typeof t.contextDeltaTokens === 'number' && Number.isFinite(t.contextDeltaTokens)
+            ? t.contextDeltaTokens
+            : null
+        if (delta != null && Math.abs(delta) >= 10_000) {
+          const signedStr = fmtSignedTokens(delta)
+          const deltaCls =
+            delta >= 30_000
+              ? 'turn-delta-badge is-surge'
+              : delta <= -10_000
+                ? 'turn-delta-badge is-shrink'
+                : 'turn-delta-badge is-grow'
+          setStylePropIfChanged(r.deltaBadge, 'display', 'inline-flex')
+          setClassIfChanged(r.deltaBadge, deltaCls)
+          setTextIfChanged(r.deltaBadge, signedStr)
+          setTitleIfChanged(r.deltaBadge, I18N.formatTurnDeltaTitle(delta, signedStr, activeLang))
           setTitleIfChanged(r.tokWrap, '')
+        } else {
+          setStylePropIfChanged(r.deltaBadge, 'display', 'none')
+          if (delta != null && delta !== 0) {
+            setTitleIfChanged(
+              r.tokWrap,
+              I18N.formatTurnDeltaTitle(delta, fmtSignedTokens(delta), activeLang)
+            )
+          } else {
+            setTitleIfChanged(r.tokWrap, '')
+          }
+        }
+        const turnReas = Math.max(0, t.reasoning || 0)
+        if (turnReas > 0) {
+          const rp = calcReasoningPct(t.output, turnReas)
+          const reasStr = fmtTokens(turnReas)
+          const outStr = fmtTokens(Math.max(t.output || 0, turnReas))
+          setStylePropIfChanged(r.reasBadge, 'display', 'inline-flex')
+          setTextIfChanged(r.reasBadge, I18N.formatTurnReasoningBadge(reasStr, rp, activeLang))
+          setTitleIfChanged(r.reasBadge, I18N.formatTurnReasoningTitle(reasStr, outStr, rp, activeLang))
+        } else {
+          setStylePropIfChanged(r.reasBadge, 'display', 'none')
+        }
+        if (hasColdMiss) {
+          const expStr = fmtTokens(t.cacheExpiredTokens)
+          setStylePropIfChanged(r.coldBadge, 'display', 'inline-flex')
+          setTextIfChanged(r.coldBadge, I18N.formatTurnColdBadge(expStr, activeLang))
+          setTitleIfChanged(r.coldBadge, I18N.formatTurnColdTitle(expStr, activeLang))
+        } else {
+          setStylePropIfChanged(r.coldBadge, 'display', 'none')
         }
       }
-      const turnReas = Math.max(0, t.reasoning || 0)
-      if (turnReas > 0) {
-        const rp = calcReasoningPct(t.output, turnReas)
-        const reasStr = fmtTokens(turnReas)
-        const outStr = fmtTokens(Math.max(t.output || 0, turnReas))
-        setStylePropIfChanged(r.reasBadge, 'display', 'inline-flex')
-        setTextIfChanged(r.reasBadge, I18N.formatTurnReasoningBadge(reasStr, rp, activeLang))
-        setTitleIfChanged(r.reasBadge, I18N.formatTurnReasoningTitle(reasStr, outStr, rp, activeLang))
+
+      if (isActiveTimedTurn) {
+        setTextIfChanged(r.wallSpan, I18N.formatTurnWallDuration(liveRuntime.activeTurnElapsedMs, true))
+        setTitleIfChanged(
+          r.wallSpan,
+          liveRuntime.source === 'observed' ? d.turnWallLiveObservedTooltip : d.turnWallLiveLogTooltip
+        )
       } else {
-        setStylePropIfChanged(r.reasBadge, 'display', 'none')
-      }
-      if (hasColdMiss) {
-        const expStr = fmtTokens(t.cacheExpiredTokens)
-        setStylePropIfChanged(r.coldBadge, 'display', 'inline-flex')
-        setTextIfChanged(r.coldBadge, I18N.formatTurnColdBadge(expStr, activeLang))
-        setTitleIfChanged(r.coldBadge, I18N.formatTurnColdTitle(expStr, activeLang))
-      } else {
-        setStylePropIfChanged(r.coldBadge, 'display', 'none')
+        const hasWall = typeof t.wallMs === 'number' && Number.isFinite(t.wallMs) && t.wallMs >= 0
+        setTextIfChanged(r.wallSpan, I18N.formatTurnWallDuration(hasWall ? t.wallMs : null, false))
+        setTitleIfChanged(r.wallSpan, hasWall ? d.turnWallTooltip : d.turnWallUnavailableTooltip)
       }
       setTextIfChanged(r.ttftSpan, fmtTtft(t.ttftMs))
       setTitleIfChanged(r.ttftSpan, d.ttftTooltip)
@@ -3551,6 +4081,19 @@ function renderLiveCostStrip(activeSession, activeCost, opts = {}) {
   setStylePropIfChanged(strip, 'display', 'flex')
   const cov = activeCost.pricingCoverage
   const isUnpriced = activeCost.pricedTokens <= 0 || activeCost.estimatedCostUsd == null
+  const rateSource = I18N.resolvePricingRateSource(activeCost)
+  const labelEl =
+    el('liveCostLabel') ||
+    (typeof strip.querySelector === 'function' ? strip.querySelector('.live-cost-label') : null)
+  if (labelEl) {
+    const nextLabel =
+      !isUnpriced && rateSource === 'custom'
+        ? d.liveCostLabelCustom
+        : !isUnpriced && rateSource === 'mixed'
+          ? d.liveCostLabelMixed
+          : d.liveCostLabel
+    setTextIfChanged(labelEl, nextLabel)
+  }
 
   if (isUnpriced) {
     if (valEl) {
@@ -3596,10 +4139,17 @@ function renderLiveCostStrip(activeSession, activeCost, opts = {}) {
   }
 
   if (noteEl) {
-    if (cov && cov.coveragePct > 0 && cov.coveragePct < 100) {
+    const isPartial = Boolean(cov && cov.coveragePct > 0 && cov.coveragePct < 100)
+    const hasCustom = Boolean(activeCost.hasCustomRates)
+    if (isPartial) {
       setStylePropIfChanged(noteEl, 'display', 'inline-flex')
       noteEl.classList.add('is-partial')
-      setTextIfChanged(noteEl, I18N.formatLiveCostCoverageShort(cov.coveragePct, lang))
+      const baseText = I18N.formatLiveCostCoverageShort(cov.coveragePct, lang)
+      setTextIfChanged(noteEl, hasCustom ? `${baseText} · ${d.customRateBadge}` : baseText)
+    } else if (hasCustom) {
+      setStylePropIfChanged(noteEl, 'display', 'inline-flex')
+      noteEl.classList.remove('is-partial')
+      setTextIfChanged(noteEl, d.customRateBadge)
     } else {
       setStylePropIfChanged(noteEl, 'display', 'none')
       noteEl.classList.remove('is-partial')
@@ -3656,15 +4206,38 @@ function createSessionRowEl() {
 
 function renderSessions(sessions, selectedKey, d) {
   const sessList = el('sessList')
-  setTextIfChanged(el('sessionCount'), I18N.formatSessionCount(sessions.length, activeLang))
-  if (!sessions.length) {
+  const allSessions = Array.isArray(sessions) ? sessions : []
+  const presentAgents = []
+  const seenAgents = new Set()
+  for (const item of allSessions) {
+    if (item && item.source && !seenAgents.has(item.source)) {
+      seenAgents.add(item.source)
+      presentAgents.push(item.source)
+    }
+  }
+  if (activeSessionsAgent !== 'all' && !seenAgents.has(activeSessionsAgent)) {
+    activeSessionsAgent = 'all'
+  }
+  renderAgentFilterBar(
+    el('sessionsAgentFilter'),
+    presentAgents,
+    activeSessionsAgent,
+    d.sessionsAgentFilterAria,
+    activeLang
+  )
+  const visibleSessions =
+    activeSessionsAgent === 'all'
+      ? allSessions
+      : allSessions.filter((item) => item.source === activeSessionsAgent)
+  setTextIfChanged(el('sessionCount'), I18N.formatSessionCount(visibleSessions.length, activeLang))
+  if (!visibleSessions.length) {
     setEmptyState(sessList, d.emptySessions)
     return
   }
 
   reconcileKeyedChildren(
     sessList,
-    sessions,
+    visibleSessions,
     (item) => item.key,
     createSessionRowEl,
     (btn, item) => {
@@ -3892,8 +4465,18 @@ function renderContextWindowRow(session, lang) {
 
 function render(state, opts = {}) {
   if (!state || panelDisposed) return
+  const incomingGen =
+    typeof state.workerGeneration === 'string' && state.workerGeneration.trim()
+      ? state.workerGeneration.trim()
+      : null
+  const generationChanged = Boolean(incomingGen && incomingGen !== lastAppliedWorkerGen)
+  if (generationChanged) {
+    lastAppliedWorkerGen = incomingGen
+    lastAppliedStateSeq = 0
+  }
   if (
     !opts.forceStateSeq &&
+    !generationChanged &&
     typeof state.stateSeq === 'number' &&
     state.stateSeq > 0 &&
     state.stateSeq < lastAppliedStateSeq
@@ -3905,6 +4488,21 @@ function render(state, opts = {}) {
   }
   lastState = state
   setLiveSkeletonState(false)
+
+  const nextCustomRatesSig =
+    typeof state.config?.customModelRates === 'string' ? state.config.customModelRates.trim() : ''
+  const customRatesChanged =
+    latestCustomRatesSig !== null && nextCustomRatesSig !== latestCustomRatesSig
+  if (latestCustomRatesSig === null && lastHistory && historyCustomRatesSig === null) {
+    historyCustomRatesSig = nextCustomRatesSig
+  }
+  latestCustomRatesSig = nextCustomRatesSig
+  if (customRatesChanged) {
+    syncExportCsvAvailability()
+    if (lastHistory || activeMainTab === 'history') {
+      void loadHistory(false, { immediate: true })
+    }
+  }
 
   if (state.config?.panelTheme && normalizeThemeMode(state.config.panelTheme) !== activeThemeMode) {
     applyPanelTheme(state.config.panelTheme)
@@ -3924,7 +4522,7 @@ function render(state, opts = {}) {
     }
     if (nextPref !== activeLangPref || nextResolved !== activeLang) {
       langChanged = applyPanelLanguage(nextPref, nextResolved)
-      if (lastHistory) renderHistory(lastHistory, { immediate: true })
+      if (lastHistory) renderHistory(lastHistory, { immediate: true, displayOnly: true })
     } else {
       syncLangButton()
     }
@@ -3946,7 +4544,7 @@ function render(state, opts = {}) {
       valueDisplayMode = nextValueMode
       persistValueDisplayModeLocal(nextValueMode)
       syncValueModeButtons()
-      if (lastHistory) renderHistory(lastHistory, { immediate: true })
+      if (lastHistory) renderHistory(lastHistory, { immediate: true, displayOnly: true })
     } else {
       syncValueModeButtons()
     }
@@ -3960,7 +4558,48 @@ function render(state, opts = {}) {
 
   const s = state.active
   const scope = state.config?.tokenScope || 'session'
-  const isLive = Boolean(s?.running || s?.latestTurn?.live)
+  liveRuntimeBase = state.liveRuntime || null
+  if (!s || !liveRuntimeBase || !liveRuntimeBase.active) {
+    liveRuntimeMonoAnchor = null
+  } else if (!opts.preserveClockOffset) {
+    const turnKey = `${liveRuntimeBase.sessionKey || s.key}:${liveRuntimeBase.turnIndex || 0}`
+    const incomingElapsedMs =
+      typeof liveRuntimeBase.activeTurnElapsedMs === 'number' &&
+      Number.isFinite(liveRuntimeBase.activeTurnElapsedMs) &&
+      liveRuntimeBase.activeTurnElapsedMs >= 0
+        ? Math.round(liveRuntimeBase.activeTurnElapsedMs)
+        : typeof state.updatedAt === 'number' &&
+            typeof liveRuntimeBase.startedAt === 'number' &&
+            state.updatedAt >= liveRuntimeBase.startedAt
+          ? Math.round(state.updatedAt - liveRuntimeBase.startedAt)
+          : 0
+    const monoNow = monotonicNowMs()
+    if (!liveRuntimeMonoAnchor || liveRuntimeMonoAnchor.key !== turnKey) {
+      liveRuntimeMonoAnchor = {
+        key: turnKey,
+        anchorMonoMs: monoNow,
+        baseElapsedMs: incomingElapsedMs,
+        maxElapsedMs: incomingElapsedMs
+      }
+    } else {
+      const currentLocalElapsed = Math.max(
+        liveRuntimeMonoAnchor.maxElapsedMs,
+        Math.round(
+          liveRuntimeMonoAnchor.baseElapsedMs +
+            Math.max(0, monoNow - liveRuntimeMonoAnchor.anchorMonoMs)
+        )
+      )
+      // Never rewind an active turn when a delayed snapshot arrives late; only catch up forward.
+      if (incomingElapsedMs > currentLocalElapsed) {
+        liveRuntimeMonoAnchor.anchorMonoMs = monoNow
+        liveRuntimeMonoAnchor.baseElapsedMs = incomingElapsedMs
+        liveRuntimeMonoAnchor.maxElapsedMs = incomingElapsedMs
+      } else {
+        liveRuntimeMonoAnchor.maxElapsedMs = currentLocalElapsed
+      }
+    }
+  }
+  const isLive = Boolean(liveRuntimeBase?.active || s?.running || s?.latestTurn?.live)
 
   setStylePropIfChanged(el('liveBadge'), 'display', isLive ? 'inline-flex' : 'none')
   const heroBar = el('heroBar')
@@ -4065,13 +4704,17 @@ function render(state, opts = {}) {
   )
 
   const pill = el('agentPill')
+  const liveRuntimeNow = renderLiveRuntimeUi()
+  syncLiveRuntimeTimer()
   if (s) {
     const meta = getSourceMeta(s.source)
     setTextIfChanged(pill, meta.name)
     setClassIfChanged(pill, `agent-pill ${meta.cls}`)
 
     setTextIfChanged(el('modelName'), s.model || d.defaultModel)
-    setTextIfChanged(el('updatedAt'), fmtRelTime(s.updatedAt))
+    if (!liveRuntimeNow.active) {
+      setTextIfChanged(el('updatedAt'), fmtRelTime(s.updatedAt))
+    }
     setTextIfChanged(
       el('sessionTitle'),
       I18N.translateSessionTitle(s.title, s.sessionId, lang)
@@ -4133,10 +4776,10 @@ function render(state, opts = {}) {
     renderLiveCostStrip(s, state.activeCost, { immediate })
     setTextIfChanged(
       el('turnSummary'),
-      I18N.formatTurnSummary(s.turns.length, s.turnCount, lang)
+      I18N.formatTurnSummary(s.turns.length, Math.max(s.turnCount, liveRuntimeNow.totalTurnCount || 0), lang)
     )
 
-    renderTurns(s, d)
+    renderTurns(s, d, liveRuntimeNow)
   } else {
     const wsName = state.focusedWorkspace?.name || ''
     const wsBranch = state.focusedWorkspace?.branch || ''
@@ -4186,7 +4829,7 @@ function render(state, opts = {}) {
     renderLiveCostStrip(null, null, { immediate: true })
     setTextIfChanged(el('turnSummary'), '')
     renderContextWindowRow(null, lang)
-    renderTurns(null, d)
+    renderTurns(null, d, null)
   }
 
   renderSessions(state.sessions || [], state.selectedKey, d)
@@ -4221,7 +4864,7 @@ function setupLanguageListeners() {
               }
               render(lastState, { immediate: true, preserveClockOffset: true })
             }
-            if (lastHistory) renderHistory(lastHistory, { immediate: true })
+            if (lastHistory) renderHistory(lastHistory, { immediate: true, displayOnly: true })
           }
         } else {
           syncLangButton()
@@ -4316,6 +4959,7 @@ function disposePanel() {
   panelDisposed = true
   tweener.dispose()
   stopCacheHealthTimer()
+  stopLiveRuntimeTimer()
   if (launchFeedbackTimer) {
     clearTimeout(launchFeedbackTimer)
     launchFeedbackTimer = null
@@ -4355,6 +4999,10 @@ window.TurnMetricsUI = {
   setChConfigEditorOpen,
   syncCacheHealthTimer,
   stopCacheHealthTimer,
+  computeClientLiveRuntime,
+  renderLiveRuntimeUi,
+  syncLiveRuntimeTimer,
+  stopLiveRuntimeTimer,
   render,
   renderHistory,
   renderLiveCostStrip,
@@ -4363,6 +5011,10 @@ window.TurnMetricsUI = {
   showHeatmapTip,
   setMainTab,
   setHistorySub,
+  setHistoryAgentFilter,
+  getHistoryAgentFilter,
+  setSessionsAgentFilter,
+  getSessionsAgentFilter,
   applyPanelTheme,
   applyPanelLanguage,
   toggleCollapsedSection,
@@ -4373,6 +5025,7 @@ window.TurnMetricsUI = {
   escapeCsvCell,
   normalizeCsvScope,
   setExportMenuOpen,
+  isHistoryAlignedForExport,
   buildHistoryCsv,
   exportHistoryCsv,
   tweener,
@@ -4393,9 +5046,12 @@ async function init() {
       if (document.hidden || document.visibilityState === 'hidden') {
         tweener.snapAll()
         stopCacheHealthTimer()
+        stopLiveRuntimeTimer()
       } else if (activeMainTab === 'live') {
         renderCacheHealth(cacheHealthBase)
         syncCacheHealthTimer()
+        renderLiveRuntimeUi()
+        syncLiveRuntimeTimer()
       }
     }
     document.addEventListener('visibilitychange', onVisChange)
@@ -4482,7 +5138,7 @@ async function init() {
       render(lastState, { immediate: true, preserveClockOffset: true })
     }
     if (lastHistory) {
-      renderHistory(lastHistory, { immediate: true })
+      renderHistory(lastHistory, { immediate: true, displayOnly: true })
     }
 
     if (bridge.canRequest()) {
@@ -4572,14 +5228,34 @@ async function init() {
     const btn = ev.target.closest('button[data-range]')
     if (!btn) return
     const nextRange = normalizeHistoryRangeUi(btn.dataset.range)
-    if (nextRange === activeRange && lastHistory) return
+    const loadedRange = lastHistory ? normalizeHistoryRangeUi(lastHistory.range) : null
+    if (nextRange === activeRange && loadedRange === nextRange && !historyLoading) return
     activeRange = nextRange
+    syncExportCsvAvailability()
     // Optimistically highlight selected range immediately for instant feedback
     for (const b of el('rangeCtrl').querySelectorAll('button')) {
       b.classList.toggle('on', normalizeHistoryRangeUi(b.dataset.range) === activeRange)
     }
     void loadHistory(false, { animateReveal: true })
   })
+
+  const historyAgentFilterEl = el('historyAgentFilter')
+  if (historyAgentFilterEl) {
+    historyAgentFilterEl.addEventListener('click', (ev) => {
+      const btn = typeof ev.target?.closest === 'function' ? ev.target.closest('button[data-agent]') : null
+      if (!btn) return
+      setHistoryAgentFilter(btn.dataset.agent)
+    })
+  }
+
+  const sessionsAgentFilterEl = el('sessionsAgentFilter')
+  if (sessionsAgentFilterEl) {
+    sessionsAgentFilterEl.addEventListener('click', (ev) => {
+      const btn = typeof ev.target?.closest === 'function' ? ev.target.closest('button[data-agent]') : null
+      if (!btn) return
+      setSessionsAgentFilter(btn.dataset.agent)
+    })
+  }
 
   const valueModeCtrlEl = el('valueModeCtrl')
   if (valueModeCtrlEl) {
@@ -4596,6 +5272,7 @@ async function init() {
   if (exportCsvBtnEl) {
     exportCsvBtnEl.addEventListener('click', (ev) => {
       ev.stopPropagation?.()
+      if (!isHistoryAlignedForExport()) return
       setExportMenuOpen(!exportMenuOpen)
     })
   }
@@ -4669,6 +5346,7 @@ async function init() {
         b.classList.toggle('on', b.dataset.preset === nextPreset)
       }
       syncSectionPills(nextPreset, customSectionsSource, activeLang)
+      if (lastState) renderLiveRuntimeUi()
       try {
         const updated = await bridge.request('setStatusBarPreset', { preset: nextPreset })
         clearSettingsNotice()
@@ -4729,6 +5407,7 @@ async function init() {
         }
       }
       syncSectionPills('custom', nextSections, activeLang)
+      if (lastState) renderLiveRuntimeUi()
       try {
         const updated = await bridge.request('setStatusBarSections', {
           preset: 'custom',

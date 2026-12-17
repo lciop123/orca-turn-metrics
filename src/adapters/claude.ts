@@ -17,7 +17,8 @@ import {
   rootsCacheKey,
   selectPriorityFiles,
   type AdapterPriorityInput,
-  type RawStep
+  type RawStep,
+  type TurnWallBound
 } from './common.ts'
 
 function extractUserText(content: unknown): string | null {
@@ -37,6 +38,40 @@ function extractUserText(content: unknown): string | null {
   return '用户消息'
 }
 
+function isClaudeToolResultContent(content: unknown): boolean {
+  if (!Array.isArray(content)) return false
+  return content.some(
+    (p) => p && typeof p === 'object' && (p as Record<string, unknown>).type === 'tool_result'
+  )
+}
+
+function isClaudeToolUseMessage(msg: Record<string, unknown>): boolean {
+  const sr = String(msg.stop_reason ?? msg.stopReason ?? '').trim().toLowerCase()
+  if (sr === 'tool_use' || sr === 'tooluse' || sr === 'tool_calls' || sr === 'toolcalls') {
+    return true
+  }
+  const content = msg.content
+  if (Array.isArray(content)) {
+    for (const part of content) {
+      if (!part || typeof part !== 'object') continue
+      const t = String((part as Record<string, unknown>).type || '').trim().toLowerCase()
+      if (t === 'tool_use' || t === 'server_tool_use') return true
+    }
+  }
+  return false
+}
+
+function isClaudeTerminalStopReason(msg: Record<string, unknown>): boolean {
+  const sr = String(msg.stop_reason ?? msg.stopReason ?? '').trim().toLowerCase()
+  return (
+    sr === 'end_turn' ||
+    sr === 'stop_sequence' ||
+    sr === 'max_tokens' ||
+    sr === 'refusal' ||
+    sr === 'stop'
+  )
+}
+
 type GroupAcc = {
   turnIndex: number
   firstTs: number
@@ -48,6 +83,7 @@ type GroupAcc = {
   cacheWrite: number
   output: number
   reasoning: number
+  hasToolUse?: boolean
 }
 
 interface ClaudeParseState {
@@ -60,8 +96,19 @@ interface ClaudeParseState {
   lastReqTs: number
   lastReqId: string
   lastReqModel?: string
+  openTurnActivityMs: number
+  openTurnStartMs: number
+  openTurnIndex: number
   reqById: Map<string, { ts: number; model?: string }>
+  turnUserTs: Map<number, number>
   groups: Map<string, GroupAcc>
+}
+
+interface ClaudeCacheResult {
+  session: SessionMetrics | null
+  openTurnActivityMs: number
+  openTurnStartMs: number
+  openTurnIndex: number
 }
 
 function createClaudeState(filePath: string): ClaudeParseState {
@@ -72,7 +119,11 @@ function createClaudeState(filePath: string): ClaudeParseState {
     lastEventTs: 0,
     lastReqTs: 0,
     lastReqId: '',
+    openTurnActivityMs: 0,
+    openTurnStartMs: 0,
+    openTurnIndex: 0,
     reqById: new Map(),
+    turnUserTs: new Map(),
     groups: new Map()
   }
 }
@@ -81,6 +132,7 @@ function cloneClaudeState(state: ClaudeParseState): ClaudeParseState {
   return {
     ...state,
     reqById: new Map(state.reqById),
+    turnUserTs: new Map(state.turnUserTs),
     groups: new Map([...state.groups.entries()].map(([k, v]) => [k, { ...v }]))
   }
 }
@@ -130,6 +182,17 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
       state.lastReqId = rid
       state.lastReqTs = ts
       state.lastReqModel = rm
+      if (state.openTurnStartMs > 0 && ts > state.openTurnActivityMs) {
+        state.openTurnActivityMs = ts
+      }
+    }
+    return
+  }
+
+  if (row.type === 'progress') {
+    if (ts > 0 && state.openTurnStartMs > 0 && ts > state.openTurnActivityMs) {
+      markEventTs()
+      state.openTurnActivityMs = ts
     }
     return
   }
@@ -141,12 +204,26 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
       const userText = extractUserText(msg?.content)
       if (userText) {
         state.turnCount++
+        if (ts > 0) {
+          state.turnUserTs.set(state.turnCount, ts)
+          state.openTurnStartMs = ts
+          state.openTurnActivityMs = ts
+          state.openTurnIndex = state.turnCount
+        }
         if (!state.title && userText !== '用户消息') {
           const cleaned = extractCleanTitleFromParts(
             msg?.content,
             (s) => s.startsWith('<local-command') || s.startsWith('<command-name')
           )
           if (cleaned) state.title = cleaned
+        }
+      } else if (isClaudeToolResultContent(msg?.content) && ts > 0) {
+        // Tool execution finished inside the current turn; keep open turn alive until final assistant reply.
+        const tIdx = Math.max(1, state.turnCount)
+        state.openTurnIndex = tIdx
+        if (ts > state.openTurnActivityMs) state.openTurnActivityMs = ts
+        if (state.openTurnStartMs <= 0) {
+          state.openTurnStartMs = state.turnUserTs.get(tIdx) || ts
         }
       }
       if (ts) state.lastReqTs = ts
@@ -157,12 +234,26 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
   if (row.type !== 'assistant') return
   const msg = (row.message || {}) as Record<string, unknown>
   const usage = msg.usage as Record<string, unknown> | undefined
+  const isToolUse = isClaudeToolUseMessage(msg)
+  const isTerminal = isClaudeTerminalStopReason(msg)
   if (!usage) {
     const content = msg.content
     const hasContent =
       (typeof content === 'string' && content.trim().length > 0) ||
       (Array.isArray(content) && content.length > 0)
     if (hasContent) markEventTs()
+    if (isToolUse && ts > 0) {
+      const tIdx = Math.max(1, state.turnCount)
+      state.openTurnIndex = tIdx
+      if (ts > state.openTurnActivityMs) state.openTurnActivityMs = ts
+      if (state.openTurnStartMs <= 0) {
+        state.openTurnStartMs = state.turnUserTs.get(tIdx) || ts
+      }
+    } else if (isTerminal) {
+      state.openTurnActivityMs = 0
+      state.openTurnStartMs = 0
+      state.openTurnIndex = 0
+    }
     return
   }
   markEventTs()
@@ -190,10 +281,12 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
   // Anthropic output_tokens already includes thinking_tokens (subset-style)
   const output = Math.max(Math.max(0, Number(usage.output_tokens || 0)), reasoning)
 
+  const turnIdx = Math.max(1, state.turnCount)
   const prev = state.groups.get(dedupId)
+  const groupHasToolUse = Boolean((prev?.hasToolUse || isToolUse) && !isTerminal)
   if (!prev) {
     state.groups.set(dedupId, {
-      turnIndex: Math.max(1, state.turnCount),
+      turnIndex: turnIdx,
       firstTs: ts,
       lastTs: ts,
       startTs: reqInfo?.ts,
@@ -202,7 +295,8 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
       cached,
       cacheWrite,
       output,
-      reasoning
+      reasoning,
+      hasToolUse: groupHasToolUse
     })
   } else {
     prev.lastTs = Math.max(prev.lastTs, ts)
@@ -211,13 +305,53 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
     prev.cacheWrite = Math.max(prev.cacheWrite, cacheWrite)
     prev.output = Math.max(prev.output, output)
     prev.reasoning = Math.max(prev.reasoning, reasoning)
+    prev.hasToolUse = groupHasToolUse
     if (model) prev.model = model
+  }
+  if (groupHasToolUse) {
+    if (ts > 0) {
+      state.openTurnIndex = turnIdx
+      if (ts > state.openTurnActivityMs) state.openTurnActivityMs = ts
+      if (state.openTurnStartMs <= 0) {
+        state.openTurnStartMs = state.turnUserTs.get(turnIdx) || reqInfo?.ts || ts
+      }
+    }
+  } else {
+    state.openTurnActivityMs = 0
+    state.openTurnStartMs = 0
+    state.openTurnIndex = 0
   }
   if (ts) state.lastReqTs = ts
 }
 
+function hydrateClaudeResult(cached: ClaudeCacheResult | null, nowMs = Date.now()): SessionMetrics | null {
+  if (!cached?.session) return null
+  const openActive =
+    cached.openTurnActivityMs > 0 &&
+    cached.openTurnStartMs > 0 &&
+    nowMs - cached.openTurnActivityMs < 120_000
+  const running = nowMs - cached.session.updatedAt < 8000 || openActive
+  const copy = cloneSessionMetrics(cached.session, running)!
+  copy.hasLogRunningSignal = openActive
+  if (openActive) {
+    copy.openTurnStartedAt = cached.openTurnStartMs
+    copy.openTurnIndex = cached.openTurnIndex
+  } else {
+    delete copy.openTurnStartedAt
+    delete copy.openTurnIndex
+  }
+  if (copy.latestTurn) {
+    const isLatestTurnLive = Boolean(openActive && copy.latestTurn.turnIndex === cached.openTurnIndex)
+    copy.latestTurn.live = isLatestTurnLive
+    if (copy.turns.length > 0 && copy.turns[0].turnIndex === copy.latestTurn.turnIndex) {
+      copy.turns[0].live = isLatestTurnLive
+    }
+  }
+  return copy
+}
+
 function createClaudeFamilyCache(source: AgentSource, fallbackLabel: string) {
-  return new IncrementalJsonlCache<ClaudeParseState, SessionMetrics | null>({
+  return new IncrementalJsonlCache<ClaudeParseState, ClaudeCacheResult>({
     maxEntries: 150,
     createState: createClaudeState,
     cloneState: cloneClaudeState,
@@ -234,10 +368,16 @@ function createClaudeFamilyCache(source: AgentSource, fallbackLabel: string) {
         const ttftMs =
           hasStreamSpan && g.startTs && g.firstTs >= g.startTs ? g.firstTs - g.startTs : null
         const genMs = hasStreamSpan ? chunkSpan : durMs
+        const wallEnd = Math.max(g.firstTs, g.lastTs)
+        const wallStart = g.startTs || (g.lastTs > g.firstTs ? g.firstTs : 0)
+        const hasStepWall = wallStart > 0 && wallEnd > wallStart
         return {
           turnIndex: g.turnIndex,
           startedAt: g.startTs || g.firstTs,
-          endedAt: Math.max(g.firstTs, g.lastTs),
+          endedAt: wallEnd,
+          wallStartedAt: hasStepWall ? wallStart : undefined,
+          wallEndedAt: wallEnd > 0 ? wallEnd : undefined,
+          unreliableWallTime: !hasStepWall && !(state.turnUserTs.get(g.turnIndex) && wallEnd > (state.turnUserTs.get(g.turnIndex) || 0)),
           model: g.model,
           input: g.input,
           cached: g.cached,
@@ -249,8 +389,17 @@ function createClaudeFamilyCache(source: AgentSource, fallbackLabel: string) {
           genMs
         }
       })
+      const turnWallBounds = new Map<number, TurnWallBound>()
+      for (const [tNum, uTs] of state.turnUserTs.entries()) {
+        if (uTs > 0) turnWallBounds.set(tNum, { startedAt: uTs })
+      }
+      const nowMs = Date.now()
+      const logOpen =
+        state.openTurnActivityMs > 0 &&
+        state.openTurnStartMs > 0 &&
+        nowMs - state.openTurnActivityMs < 120_000
       const updatedAt = resolveEffectiveUpdatedAt(steps, mtimeMs, state.lastEventTs)
-      return buildSessionMetrics({
+      const session = buildSessionMetrics({
         source,
         sessionId: state.sessionId,
         title: resolveSessionTitle(
@@ -261,13 +410,22 @@ function createClaudeFamilyCache(source: AgentSource, fallbackLabel: string) {
         cwd: state.cwd,
         branch: state.branch,
         updatedAt,
-        running: Date.now() - updatedAt < 8000,
+        running: nowMs - updatedAt < 8000 || logOpen,
         turnCount: state.turnCount,
-        steps
+        steps,
+        turnWallBounds,
+        openTurnStartedAt: logOpen ? state.openTurnStartMs : 0,
+        openTurnIndex: logOpen ? state.openTurnIndex : 0,
+        hasLogRunningSignal: logOpen
       })
+      return {
+        session,
+        openTurnActivityMs: state.openTurnActivityMs,
+        openTurnStartMs: state.openTurnStartMs,
+        openTurnIndex: state.openTurnIndex
+      }
     },
-    refreshHit: (session) =>
-      cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
+    refreshHit: (cached) => cached
   })
 }
 
@@ -280,7 +438,7 @@ const qoderDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const qoderInternalIdIndex = new InternalFileIdIndex(2048)
 
 export function parseClaudeFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  const session = claudeCache.parse(filePath, mtimeMs)
+  const session = hydrateClaudeResult(claudeCache.parse(filePath, mtimeMs))
   if (session?.sessionId) {
     claudeInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
   }
@@ -288,7 +446,7 @@ export function parseClaudeFile(filePath: string, mtimeMs: number): SessionMetri
 }
 
 export function parseQoderFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  const session = qoderCache.parse(filePath, mtimeMs)
+  const session = hydrateClaudeResult(qoderCache.parse(filePath, mtimeMs))
   if (session?.sessionId) {
     qoderInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
   }

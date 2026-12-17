@@ -21,7 +21,8 @@ import {
   statBigIntSafe,
   statSafe,
   type AdapterPriorityInput,
-  type RawStep
+  type RawStep,
+  type TurnWallBound
 } from './common.ts'
 
 export type StepTiming = { startMs?: number; firstMs?: number; endMs?: number; ttftMs?: number; genMs?: number; durMs?: number }
@@ -239,7 +240,13 @@ function discoverBrainDirs(homeDir: string): string[] {
 
 const sessionCache = new LruCache<
   string,
-  { sig: string; liveStepStartMs: number; session: SessionMetrics | null }
+  {
+    sig: string
+    openTurnActivityMs: number
+    openTurnStartMs: number
+    openTurnIndex: number
+    session: SessionMetrics | null
+  }
 >(150)
 const agyDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 
@@ -251,10 +258,10 @@ export function clearAntigravityCache(): void {
 
 function isAntigravitySessionRunning(
   updatedAt: number,
-  liveStepStartMs: number,
+  openTurnActivityMs: number,
   nowMs = Date.now()
 ): boolean {
-  if (liveStepStartMs > 0 && nowMs - liveStepStartMs < 120_000) return true
+  if (openTurnActivityMs > 0 && nowMs - openTurnActivityMs < 120_000) return true
   return updatedAt > 0 && nowMs - updatedAt < 8000
 }
 
@@ -271,12 +278,29 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   const sig = `${st.size}:${Math.round(st.mtimeMs)}:${dbSt?.size || 0}:${Math.round(dbSt?.mtimeMs || 0)}:${walSt?.size || 0}:${Math.round(walSt?.mtimeMs || 0)}`
   const cached = sessionCache.get(filePath)
   if (cached && cached.sig === sig) {
-    return cloneSessionMetrics(
+    const nowMs = Date.now()
+    const logOpen = Boolean(
+      cached.openTurnActivityMs > 0 &&
+        cached.openTurnStartMs > 0 &&
+        nowMs - cached.openTurnActivityMs < 120_000
+    )
+    const copy = cloneSessionMetrics(
       cached.session,
       cached.session
-        ? isAntigravitySessionRunning(cached.session.updatedAt, cached.liveStepStartMs)
+        ? isAntigravitySessionRunning(cached.session.updatedAt, cached.openTurnActivityMs, nowMs)
         : undefined
     )
+    if (copy) {
+      copy.hasLogRunningSignal = logOpen
+      if (logOpen) {
+        copy.openTurnStartedAt = cached.openTurnStartMs
+        copy.openTurnIndex = cached.openTurnIndex
+      } else {
+        delete copy.openTurnStartedAt
+        delete copy.openTurnIndex
+      }
+    }
+    return copy
   }
 
   const dbInfo = readAntigravityDb(filePath, convId)
@@ -286,7 +310,14 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   let turnCount = 0
   let model: string | undefined
   let prevStepTs = 0
+  let prevStepTurnIndex = 0
   let lastEventTs = 0
+  let lastUsageTurnIdx = 0
+  let lastPlannerStepIdx = -1
+  let lastToolStepIdx = -1
+  let lastToolStepTurnIdx = 0
+  let lastToolStepTs = 0
+  const turnStartByNum = new Map<number, number>()
   const steps: RawStep[] = []
 
   let latestCompletedEndMs = 0
@@ -356,19 +387,42 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
         const t = extractRequestTitle(row, trimmed)
         if (t) title = t
       }
-      if (ts) prevStepTs = ts
+      const genuineUserTs = dbt?.startMs || createdMs || 0
+      if (genuineUserTs > 0) {
+        turnStartByNum.set(turnCount, genuineUserTs)
+      }
+      if (ts) {
+        prevStepTs = ts
+        prevStepTurnIndex = turnCount
+      }
       continue
     }
 
     const hasUsage = Boolean(row.model && (row.input_tokens || row.output_tokens || row.cache_read_tokens))
     if (!hasUsage) {
-      if (ts) prevStepTs = ts
+      const tIdx = Math.max(1, turnCount)
+      const rowType = String(row.type || '').toUpperCase()
+      if (rowType && rowType !== 'PLANNER_RESPONSE' && rowType !== 'CORTEX_STEP_TYPE_PLANNER_RESPONSE') {
+        if (stepIdx >= lastToolStepIdx) {
+          lastToolStepIdx = stepIdx >= 0 ? stepIdx : lastToolStepIdx + 1
+          lastToolStepTurnIdx = tIdx
+          lastToolStepTs = Math.max(lastToolStepTs, rowEventTs || ts || 0)
+        }
+      }
+      if (ts) {
+        prevStepTs = ts
+        prevStepTurnIndex = tIdx
+      }
       continue
     }
 
     const rowModel = normalizeModelName(String(row.model || ''))
     if (rowModel) model = rowModel
     const turnIdx = Math.max(1, turnCount)
+    lastUsageTurnIdx = Math.max(lastUsageTurnIdx, turnIdx)
+    if (stepIdx >= 0 && stepIdx > lastPlannerStepIdx) {
+      lastPlannerStepIdx = stepIdx
+    }
     const hasExplicitStartWithoutEnd = Boolean(dbt?.startMs && !dbt?.endMs && !dbt?.durMs)
     const fallbackDur =
       !dbt?.durMs &&
@@ -386,10 +440,37 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
       liveStepStartMs = 0
     }
 
+    // Wall timing honesty: guard against unfinished steps (startMs without endMs) and stale prevStepTs fallbacks.
+    let wallStartedAt: number | undefined
+    let wallEndedAt: number | undefined
+    let unreliableWallTime = false
+    if (hasExplicitStartWithoutEnd) {
+      unreliableWallTime = true
+    } else if (dbt?.startMs && dbt?.endMs && dbt.endMs >= dbt.startMs) {
+      wallStartedAt = dbt.startMs
+      wallEndedAt = dbt.endMs
+    } else if (dbt?.startMs && dbt?.durMs && dbt.durMs > 0) {
+      wallStartedAt = dbt.startMs
+      wallEndedAt = dbt.startMs + dbt.durMs
+    } else if (
+      createdMs > 0 &&
+      prevStepTs > 0 &&
+      prevStepTurnIndex === turnIdx &&
+      createdMs > prevStepTs
+    ) {
+      wallStartedAt = prevStepTs
+      wallEndedAt = createdMs
+    } else {
+      unreliableWallTime = true
+    }
+
     steps.push({
       turnIndex: turnIdx,
       startedAt: stepStartTs,
       endedAt: endTs,
+      wallStartedAt,
+      wallEndedAt,
+      unreliableWallTime,
       model: rowModel,
       input: Math.max(0, Number(row.input_tokens || 0)),
       cached: Math.max(0, Number(row.cache_read_tokens || 0)),
@@ -400,16 +481,50 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
       durMs: durMs ?? null,
       genMs: dbt?.genMs ?? null
     })
-    if (endTs) prevStepTs = endTs
+    if (endTs) {
+      prevStepTs = endTs
+      prevStepTurnIndex = turnIdx
+    }
   }
 
   // Exclude Orca's single-turn internal background utility prompts (auto branch naming,
   // auto chat titling, voice cleanup) so they never pollute Live Session or Recent Sessions.
   if (turnCount <= 1 && firstRawUserRequest && isInternalOrcaHelperPrompt(firstRawUserRequest)) {
-    sessionCache.set(filePath, { sig, liveStepStartMs: 0, session: null })
+    sessionCache.set(filePath, {
+      sig,
+      openTurnActivityMs: 0,
+      openTurnStartMs: 0,
+      openTurnIndex: 0,
+      session: null
+    })
     return null
   }
 
+  const turnWallBounds = new Map<number, TurnWallBound>()
+  for (const [tNum, start] of turnStartByNum.entries()) {
+    if (start > 0) turnWallBounds.set(tNum, { startedAt: start })
+  }
+
+  const nowMs = Date.now()
+  const activeTurnIdx = Math.max(1, turnCount)
+  const latestUserTs = turnStartByNum.get(activeTurnIdx) || 0
+  const hasPendingUserTurn = turnCount > lastUsageTurnIdx && latestUserTs > 0
+  const hasTrailingToolStep =
+    turnCount > 0 &&
+    lastToolStepTurnIdx === turnCount &&
+    lastToolStepIdx > lastPlannerStepIdx &&
+    lastToolStepTs > 0
+  const openTurnActivityMs =
+    liveStepStartMs > 0
+      ? Math.max(liveStepStartMs, lastEventTs)
+      : hasTrailingToolStep
+        ? Math.max(lastToolStepTs, lastEventTs)
+        : hasPendingUserTurn
+          ? Math.max(latestUserTs, lastEventTs)
+          : 0
+  const logOpen = Boolean(openTurnActivityMs > 0 && nowMs - openTurnActivityMs < 120_000)
+  const openTurnIndex = logOpen ? activeTurnIdx : 0
+  const openTurnStartMs = logOpen ? latestUserTs || liveStepStartMs || lastToolStepTs : 0
   const transcriptMtimeMs = Math.max(mtimeMs, st.mtimeMs)
   const effectiveUpdatedAt = resolveEffectiveUpdatedAt(steps, transcriptMtimeMs, lastEventTs)
   const session = buildSessionMetrics({
@@ -419,12 +534,16 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     cwd,
     model,
     updatedAt: effectiveUpdatedAt,
-    running: isAntigravitySessionRunning(effectiveUpdatedAt, liveStepStartMs),
+    running: isAntigravitySessionRunning(effectiveUpdatedAt, openTurnActivityMs, nowMs),
     turnCount,
-    steps
+    steps,
+    turnWallBounds,
+    openTurnStartedAt: openTurnStartMs,
+    openTurnIndex,
+    hasLogRunningSignal: logOpen
   })
 
-  sessionCache.set(filePath, { sig, liveStepStartMs, session })
+  sessionCache.set(filePath, { sig, openTurnActivityMs, openTurnStartMs, openTurnIndex, session })
   return cloneSessionMetrics(session)
 }
 

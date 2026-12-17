@@ -3,6 +3,7 @@ import {
   SOURCE_LABELS,
   STATUS_BAR_TOOLTIP_MAX_LEN,
   calcReasoningPct,
+  fmtRuntimeStatusBar,
   fmtTokens,
   fmtTps,
   type CacheHealthInfo,
@@ -10,6 +11,7 @@ import {
   type FocusedAgentInfo,
   type FollowMode,
   type LanguagePreference,
+  type LiveRuntimeInfo,
   type ResolvedLanguage,
   type SessionMetrics,
   type TokenScope
@@ -127,6 +129,9 @@ function formatTooltipCacheFreshness(
     }
     const idle = formatDurationShort(cacheHealth.idleMs, { lang })
     const compactPart = cacheHealth.suggestCompact ? ', try /compact' : ''
+    if (cacheHealth.status === 'dormant') {
+      return `Cache cold (${idle} idle, resuming may recompute ~${tok}${costPart}${compactPart})`
+    }
     return `Cache likely expired (idle ${idle}, may recompute ~${tok}${costPart}${compactPart})`
   }
 
@@ -144,7 +149,48 @@ function formatTooltipCacheFreshness(
   }
   const idle = formatDurationShort(cacheHealth.idleMs, { lang })
   const compactPart = cacheHealth.suggestCompact ? ', 建议/compact' : ''
+  if (cacheHealth.status === 'dormant') {
+    return `缓存已失效(已间隔${idle}, 续聊预计重算~${tok}${costPart}${compactPart})`
+  }
   return `缓存可能已过期(已间隔${idle}, 续聊预计重算~${tok}${costPart}${compactPart})`
+}
+
+function formatTooltipRuntime(
+  session: SessionMetrics | null | undefined,
+  liveRuntime: LiveRuntimeInfo | null | undefined,
+  lang: ResolvedLanguage
+): string {
+  if (!session) return ''
+  const sessionMs =
+    liveRuntime && liveRuntime.sessionActiveRuntimeMs != null
+      ? liveRuntime.sessionActiveRuntimeMs
+      : session.activeRuntimeMs ?? null
+  const turnMs = liveRuntime?.active
+    ? liveRuntime.activeTurnElapsedMs
+    : liveRuntime && liveRuntime.latestTurnWallMs != null
+      ? liveRuntime.latestTurnWallMs
+      : session.latestTurn?.wallMs ?? null
+  if (sessionMs == null && turnMs == null) return ''
+  const isObs = Boolean(liveRuntime?.active && liveRuntime.source === 'observed')
+  const isLive = Boolean(liveRuntime?.active)
+  if (lang === 'en') {
+    const sessPart = sessionMs != null ? `Active ${fmtRuntimeStatusBar(sessionMs, isLive)}` : ''
+    const turnPart =
+      turnMs != null
+        ? isLive
+          ? `This turn ${fmtRuntimeStatusBar(turnMs, true)}${isObs ? ' (Observed)' : ''}`
+          : `Last turn ${fmtRuntimeStatusBar(turnMs, false)}`
+        : ''
+    return sessPart && turnPart ? `${sessPart}, ${turnPart}` : sessPart || turnPart
+  }
+  const sessPart = sessionMs != null ? `累计 ${fmtRuntimeStatusBar(sessionMs, isLive)}` : ''
+  const turnPart =
+    turnMs != null
+      ? isLive
+        ? `本轮 ${fmtRuntimeStatusBar(turnMs, true)}${isObs ? '（已观察）' : ''}`
+        : `最近回合 ${fmtRuntimeStatusBar(turnMs, false)}`
+      : ''
+  return sessPart && turnPart ? `${sessPart}，${turnPart}` : sessPart || turnPart
 }
 
 export function buildStatusBarTooltip(
@@ -156,10 +202,13 @@ export function buildStatusBarTooltip(
   lang: ResolvedLanguage = 'zh',
   cacheHealth?: CacheHealthInfo | null,
   hideCostEstimates = false,
-  focusedAgent?: FocusedAgentInfo | null
+  focusedAgent?: FocusedAgentInfo | null,
+  liveRuntime?: LiveRuntimeInfo | null
 ): string {
   const safeFocused = focusedName ? clampTooltipSegment(focusedName, 80) : undefined
   const freshness = session ? formatTooltipCacheFreshness(cacheHealth, lang, hideCostEstimates) : ''
+  const runtimeSeg = session ? formatTooltipRuntime(session, liveRuntime, lang) : ''
+  const runtimePart = runtimeSeg ? ` · ${runtimeSeg}` : ''
   const isNonSessionScope = scope !== 'session'
 
   if (lang === 'en') {
@@ -194,20 +243,33 @@ export function buildStatusBarTooltip(
     const avg = session.avgTps ? ` · Avg ${fmtTps(session.avgTps)}` : ''
     const candidates = freshness
       ? [
+          ...(reas > 0 && runtimePart ? [`${head} | ${breakdownWithReas}${avg}${runtimePart} · ${freshness} · ${actionHint}`] : []),
           ...(reas > 0 ? [`${head} | ${breakdownWithReas}${avg} · ${freshness} · ${actionHint}`] : []),
+          ...(reas > 0 && isNonSessionScope && runtimePart ? [`${head} | ${shortWithReas}${avg}${runtimePart} · ${freshness} · ${actionHint}`] : []),
           ...(reas > 0 && isNonSessionScope ? [`${head} | ${shortWithReas}${avg} · ${freshness} · ${actionHint}`] : []),
+          ...(reas > 0 && runtimePart ? [`${head} | ${shortWithReas}${runtimePart} · ${freshness} · ${actionHint}`] : []),
           ...(reas > 0 ? [`${head} | ${shortWithReas} · ${freshness} · ${actionHint}`] : []),
+          ...(runtimePart ? [`${head} | ${baseBreakdown}${avg}${runtimePart} · ${freshness} · ${actionHint}`] : []),
           `${head} | ${baseBreakdown}${avg} · ${freshness} · ${actionHint}`,
+          ...(isNonSessionScope && runtimePart ? [`${head} | ${shortBreakdown}${runtimePart} · ${freshness} · ${actionHint}`] : []),
           ...(isNonSessionScope ? [`${head} | ${shortBreakdown}${avg} · ${freshness} · ${actionHint}`] : []),
+          ...(runtimePart ? [`${head} | ${shortBreakdown}${runtimePart} · ${freshness} · ${actionHint}`] : []),
           `${head} | ${shortBreakdown} · ${freshness} · ${actionHint}`,
+          ...(runtimePart ? [`${meta.name} | ${shortBreakdown}${runtimePart} · ${freshness} · ${actionHint}`] : []),
           `${meta.name} | ${shortBreakdown} · ${freshness} · ${actionHint}`,
+          ...(runtimePart ? [`${meta.name}${runtimePart} · ${freshness} · ${actionHint}`] : []),
           `${meta.name} · ${freshness} · ${actionHint}`
         ]
       : [
+          ...(reas > 0 && runtimePart ? [`${head} | ${breakdownWithReas}${avg}${runtimePart} · ${actionHint}`] : []),
           ...(reas > 0 ? [`${head} | ${breakdownWithReas}${avg} · ${actionHint}`] : []),
+          ...(reas > 0 && isNonSessionScope && runtimePart ? [`${head} | ${shortWithReas}${avg}${runtimePart} · ${actionHint}`] : []),
           ...(reas > 0 && isNonSessionScope ? [`${head} | ${shortWithReas}${avg} · ${actionHint}`] : []),
+          ...(runtimePart ? [`${head} | ${baseBreakdown}${avg}${runtimePart} · ${actionHint}`] : []),
           `${head} | ${baseBreakdown}${avg} · ${actionHint}`,
-          ...(isNonSessionScope ? [`${head} | ${shortBreakdown}${avg} · ${actionHint}`] : [])
+          ...(isNonSessionScope && runtimePart ? [`${head} | ${shortBreakdown}${runtimePart} · ${actionHint}`] : []),
+          ...(isNonSessionScope ? [`${head} | ${shortBreakdown}${avg} · ${actionHint}`] : []),
+          ...(runtimePart ? [`${meta.name} | ${shortBreakdown}${runtimePart} · ${actionHint}`] : [])
         ]
     for (const c of candidates) {
       const clean = c.replace(/[\r\n]+/g, ' ').trim()
@@ -242,16 +304,25 @@ export function buildStatusBarTooltip(
   const avg = session.avgTps ? ` · 均速 ${fmtTps(session.avgTps)}` : ''
   const candidates = freshness
     ? [
+        ...(reas > 0 && runtimePart ? [`${head} ｜ ${breakdownWithReas}${avg}${runtimePart} · ${freshness} · ${actionHint}`] : []),
         ...(reas > 0 ? [`${head} ｜ ${breakdownWithReas}${avg} · ${freshness} · ${actionHint}`] : []),
+        ...(reas > 0 && runtimePart ? [`${head} ｜ ${breakdownWithReas}${runtimePart} · ${freshness} · ${actionHint}`] : []),
         ...(reas > 0 ? [`${head} ｜ ${breakdownWithReas} · ${freshness} · ${actionHint}`] : []),
+        ...(runtimePart ? [`${head} ｜ ${baseBreakdown}${avg}${runtimePart} · ${freshness} · ${actionHint}`] : []),
         `${head} ｜ ${baseBreakdown}${avg} · ${freshness} · ${actionHint}`,
+        ...(runtimePart ? [`${head} ｜ ${baseBreakdown}${runtimePart} · ${freshness} · ${actionHint}`] : []),
         `${head} ｜ ${baseBreakdown} · ${freshness} · ${actionHint}`,
+        ...(runtimePart ? [`${meta.name} ｜ ${baseBreakdown}${runtimePart} · ${freshness} · ${actionHint}`] : []),
         `${meta.name} ｜ ${baseBreakdown} · ${freshness} · ${actionHint}`,
+        ...(runtimePart ? [`${meta.name}${runtimePart} · ${freshness} · ${actionHint}`] : []),
         `${meta.name} · ${freshness} · ${actionHint}`
       ]
     : [
+        ...(reas > 0 && runtimePart ? [`${head} ｜ ${breakdownWithReas}${avg}${runtimePart} · ${actionHint}`] : []),
         ...(reas > 0 ? [`${head} ｜ ${breakdownWithReas}${avg} · ${actionHint}`] : []),
-        `${head} ｜ ${baseBreakdown}${avg} · ${actionHint}`
+        ...(runtimePart ? [`${head} ｜ ${baseBreakdown}${avg}${runtimePart} · ${actionHint}`] : []),
+        `${head} ｜ ${baseBreakdown}${avg} · ${actionHint}`,
+        ...(runtimePart ? [`${meta.name} ｜ ${baseBreakdown}${runtimePart} · ${actionHint}`] : [])
       ]
   for (const c of candidates) {
     const clean = c.replace(/[\r\n]+/g, ' ').trim()

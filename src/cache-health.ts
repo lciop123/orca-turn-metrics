@@ -1,4 +1,9 @@
-import { estimateColdVsWarmCost, estimateCostUsd, lookupModelPrice } from './pricing.ts'
+import {
+  estimateColdVsWarmCost,
+  estimateCostUsd,
+  lookupModelPrice,
+  type CustomModelRateMap
+} from './pricing.ts'
 import {
   normalizeModelName,
   type AgentSource,
@@ -20,6 +25,8 @@ function visibleCarryOverOutput(output: number | undefined, reasoning: number | 
 
 export const DEFAULT_CACHE_TTL_MINUTES = 0
 export const DEFAULT_COMPACT_RECOMMEND_K = 120
+/** Sessions idle >= 6 hours past TTL expiry shift from red `cold` alert to calm neutral `dormant`. */
+export const CACHE_DORMANT_AFTER_EXPIRY_MS = 6 * 3_600_000
 
 interface AutoTtlRule {
   pattern: RegExp
@@ -145,6 +152,7 @@ export interface ComputeCacheHealthOptions {
   enableCacheExpiryWarning?: boolean
   cacheTtlMinutes: number
   compactRecommendK: number
+  customRates?: CustomModelRateMap | null
 }
 
 export const CACHE_EXPIRY_MIN_PREV_CONTEXT = 4000
@@ -216,6 +224,8 @@ export function computeCacheHealth(
   let status: CacheFreshnessStatus
   if (!enabled || coldResendTokens <= 0 || lastActivityAt <= 0) {
     status = 'disabled'
+  } else if (idleMs >= ttlMs + CACHE_DORMANT_AFTER_EXPIRY_MS) {
+    status = 'dormant'
   } else if (idleMs >= ttlMs) {
     status = 'cold'
   } else if (isRunning) {
@@ -234,11 +244,11 @@ export function computeCacheHealth(
       : 0
 
   const costEst =
-    coldResendTokens > 0 ? estimateColdVsWarmCost(model, coldResendTokens) : null
+    coldResendTokens > 0 ? estimateColdVsWarmCost(model, coldResendTokens, opts.customRates) : null
 
   const suggestCompact =
     compactRecommendK > 0 &&
-    (status === 'cold' || status === 'expiring') &&
+    (status === 'cold' || status === 'dormant' || status === 'expiring') &&
     coldResendTokens >= compactRecommendK * 1000
 
   return {
@@ -257,6 +267,7 @@ export function computeCacheHealth(
     coldCostUsd: costEst ? costEst.coldCostUsd : null,
     warmCostUsd: costEst ? costEst.warmCostUsd : null,
     extraCostUsd: costEst ? costEst.extraCostUsd : null,
+    ...(costEst?.isCustomRate ? { isCustomRate: true } : {}),
     suggestCompact,
     model
   }

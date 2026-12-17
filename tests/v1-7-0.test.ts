@@ -2840,7 +2840,7 @@ test('Item #2 & #3: panel section pills toggle to custom, guard last active sect
     const call = rpcCalls.find((c) => c.name === 'setStatusBarSections')
     assert.ok(call)
     assert.equal(call.input.preset, 'custom')
-    assert.deepEqual(Array.from(call.input.sections), ['tokens', 'cache', 'reasoning', 'ttft', 'speed'])
+    assert.deepEqual(Array.from(call.input.sections), ['tokens', 'cache', 'reasoning', 'ttft', 'speed', 'duration'])
     assert.equal(presetCtrl.children[3].classList.contains('on'), true)
     assert.equal(sectionButtons.get('turns').classList.contains('on'), false)
 
@@ -3133,7 +3133,7 @@ test('Item #7 (P2): multi-key write 2nd-key failure rolls back cleanly when roll
     const settingsStore: Record<string, unknown> = {
       language: 'en',
       statusBarPreset: 'full',
-      statusBarSections: 'tokens,cache,reasoning,turns,ttft,speed',
+      statusBarSections: 'tokens,cache,reasoning,turns,ttft,speed,duration',
       enableAntigravity: false,
       enableClaude: false,
       enableCodex: false,
@@ -3659,7 +3659,7 @@ test('P2 #1: rapid multi-section pill toggles (turns off -> cache off -> interme
     const p2 = sectionCtrl.dispatch('click', { target: sectionButtons.get('cache') })
 
     // 3. Intermediate broadcast from RPC #1 arrives while RPC #2 is still in flight (cache still ON in broadcast!)
-    const broadcastFromClick1 = makeState('custom', ['tokens', 'cache', 'reasoning', 'ttft', 'speed'])
+    const broadcastFromClick1 = makeState('custom', ['tokens', 'cache', 'reasoning', 'ttft', 'speed', 'duration'])
     for (const fn of eventHandlers.get('metrics.updated') || []) fn(broadcastFromClick1)
     // Cache pill MUST stay OFF despite intermediate broadcast
     assert.equal(sectionButtons.get('cache').classList.contains('on'), false)
@@ -3669,13 +3669,13 @@ test('P2 #1: rapid multi-section pill toggles (turns off -> cache off -> interme
     await p1
     assert.equal(sectionButtons.get('cache').classList.contains('on'), false)
 
-    // 4. Click 'speed' OFF -> must submit ['tokens', 'reasoning', 'ttft'] (cache STILL OFF!)
+    // 4. Click 'speed' OFF -> must submit ['tokens', 'reasoning', 'ttft', 'duration'] (cache STILL OFF!)
     const p3 = sectionCtrl.dispatch('click', { target: sectionButtons.get('speed') })
 
     assert.equal(submittedSections.length, 3)
-    assert.deepEqual(submittedSections[0], ['tokens', 'cache', 'reasoning', 'ttft', 'speed'])
-    assert.deepEqual(submittedSections[1], ['tokens', 'reasoning', 'ttft', 'speed'])
-    assert.deepEqual(submittedSections[2], ['tokens', 'reasoning', 'ttft'])
+    assert.deepEqual(submittedSections[0], ['tokens', 'cache', 'reasoning', 'ttft', 'speed', 'duration'])
+    assert.deepEqual(submittedSections[1], ['tokens', 'reasoning', 'ttft', 'speed', 'duration'])
+    assert.deepEqual(submittedSections[2], ['tokens', 'reasoning', 'ttft', 'duration'])
 
     // Settle RPC #2 and RPC #3
     resolvers[1]()
@@ -4279,8 +4279,8 @@ test('Final P2 #5: panel preserves pending custom section edits across Custom ->
     const p4 = sectionCtrl.dispatch('click', { target: sectionButtons.get('speed') })
 
     assert.equal(sectionSubmissions.length, 2)
-    assert.deepEqual(sectionSubmissions[0], ['tokens', 'reasoning', 'turns', 'ttft', 'speed'])
-    assert.deepEqual(sectionSubmissions[1], ['tokens', 'reasoning', 'turns', 'ttft'])
+    assert.deepEqual(sectionSubmissions[0], ['tokens', 'reasoning', 'turns', 'ttft', 'speed', 'duration'])
+    assert.deepEqual(sectionSubmissions[1], ['tokens', 'reasoning', 'turns', 'ttft', 'duration'])
 
     // Settle all 4 RPCs in order
     for (const r of resolvers) r()

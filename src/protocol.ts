@@ -31,7 +31,7 @@ export type TokenScope = 'session' | 'turn' | 'context'
 
 export type StatusBarPreset = 'minimal' | 'standard' | 'full' | 'custom'
 
-export type StatusBarSection = 'tokens' | 'cache' | 'reasoning' | 'turns' | 'ttft' | 'speed'
+export type StatusBarSection = 'tokens' | 'cache' | 'reasoning' | 'turns' | 'ttft' | 'speed' | 'duration'
 
 export type CollapsibleSectionId = 'controls' | 'cacheHealth' | 'turns' | 'sessions'
 
@@ -96,7 +96,8 @@ export const ALL_STATUS_BAR_SECTIONS: readonly StatusBarSection[] = [
   'reasoning',
   'turns',
   'ttft',
-  'speed'
+  'speed',
+  'duration'
 ] as const
 
 export const DEFAULT_STATUS_BAR_SECTIONS: readonly StatusBarSection[] = [
@@ -105,7 +106,8 @@ export const DEFAULT_STATUS_BAR_SECTIONS: readonly StatusBarSection[] = [
   'reasoning',
   'turns',
   'ttft',
-  'speed'
+  'speed',
+  'duration'
 ] as const
 
 export const PRESET_STATUS_BAR_SECTIONS: Record<
@@ -114,7 +116,7 @@ export const PRESET_STATUS_BAR_SECTIONS: Record<
 > = {
   minimal: ['speed'],
   standard: ['tokens', 'cache', 'ttft', 'speed'],
-  full: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed']
+  full: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed', 'duration']
 }
 
 const VALID_SECTION_SET = new Set<string>(ALL_STATUS_BAR_SECTIONS)
@@ -313,7 +315,7 @@ export function resolveOrcaAgentDisplayName(rawAgent?: string | null): string {
   return clean
 }
 
-export type CacheFreshnessStatus = 'disabled' | 'running' | 'warm' | 'expiring' | 'cold'
+export type CacheFreshnessStatus = 'disabled' | 'running' | 'warm' | 'expiring' | 'cold' | 'dormant'
 
 export interface CacheHealthInfo {
   enabled: boolean
@@ -335,6 +337,7 @@ export interface CacheHealthInfo {
   coldCostUsd: number | null
   warmCostUsd: number | null
   extraCostUsd: number | null
+  isCustomRate?: boolean
   suggestCompact: boolean
   model?: string
 }
@@ -355,6 +358,8 @@ export interface TurnMetric {
   genMs: number | null
   /** Total step/turn wall duration (ms). */
   durMs: number | null
+  /** Full reliable wall-clock turn duration (thinking + tool waits + output, in ms); null when timestamps are unreliable/synthetic. */
+  wallMs?: number | null
   tps: number | null
   live: boolean
   /** First model call prompt tokens of this turn (used for accurate cache-miss detection). */
@@ -436,6 +441,8 @@ export interface ModelPricePerM {
   output: number
 }
 
+export type PricingRateSource = 'none' | 'official' | 'custom' | 'mixed'
+
 export interface PricingCoverage {
   pricedTokens: number
   unpricedTokens: number
@@ -449,6 +456,7 @@ export interface SessionCostModelBreakdown {
   estimatedCostUsd: number | null
   savedUsd: number
   hasPublicRate: boolean
+  isCustomRate?: boolean
   officialRate: ModelPricePerM | null
 }
 
@@ -459,8 +467,13 @@ export interface SessionCostSummary {
   totalTokens: number
   pricingCoverage: PricingCoverage
   hasUnpricedModels: boolean
-  /** Official per-1M unit rate for the primary priced model in this session, if any. */
+  hasCustomRates?: boolean
+  hasOfficialRates?: boolean
+  pricingRateSource?: PricingRateSource
+  /** Official or custom per-1M unit rate for the primary priced model in this session, if any. */
   officialRate: ModelPricePerM | null
+  /** True when `officialRate` comes from user-configured offline customModelRates. */
+  primaryRateIsCustom?: boolean
   /** Primary model name associated with `officialRate`. */
   primaryModel?: string
   /** Per-model breakdown ordered by token volume descending. */
@@ -501,6 +514,43 @@ export interface SessionMetrics {
   hasMeasuredContext?: boolean
   /** Whether this session belongs to the currently focused workspace. */
   inFocusedWorkspace?: boolean
+  /** Cumulative active runtime across all completed reliable turns (merged intervals, excluding idle gaps), computed before 30-turn display truncation. */
+  activeRuntimeMs?: number | null
+  /** Merged active runtime of completed reliable turns strictly prior to latestTurn (prevents double-counting when latestTurn is still active). */
+  priorActiveRuntimeMs?: number | null
+  /** Number of completed turns with reliable wall-clock timing included in activeRuntimeMs. */
+  timedTurnCount?: number
+  /** Total turn denominator for runtime coverage (matches turnCount). */
+  runtimeTurnCount?: number
+  /** Verified log start epoch ms of a genuinely in-progress turn (never populated from a completed turn). */
+  openTurnStartedAt?: number
+  /** Turn index corresponding to openTurnStartedAt. */
+  openTurnIndex?: number
+  /** True only when adapter logs show an unclosed/in-progress turn (false for post-completion file-mtime tails). */
+  hasLogRunningSignal?: boolean
+}
+
+export type LiveRuntimeSource = 'log' | 'observed'
+
+export interface LiveRuntimeInfo {
+  /** True only while a turn is genuinely running (unclosed log turn or explicit host working status). */
+  active: boolean
+  sessionKey?: string
+  turnIndex?: number
+  /** Epoch ms anchor when the active turn started (verified log start or first host observation). */
+  startedAt?: number
+  /** 'log' when anchored to a verified turn start in logs; 'observed' when anchored to first host working observation. */
+  source?: LiveRuntimeSource
+  /** Active turn elapsed ms at state.updatedAt (null when idle). */
+  activeTurnElapsedMs: number | null
+  /** Active turn elapsed ms while running, otherwise latest completed turn wallMs (null if unavailable). */
+  latestTurnWallMs: number | null
+  /** Completed reliable turns runtime baseline excluding the active turn (never double-counts). */
+  completedRuntimeMs: number | null
+  /** Total session active runtime at state.updatedAt (completedRuntimeMs + activeTurnElapsedMs when active). */
+  sessionActiveRuntimeMs: number | null
+  timedTurnCount: number
+  totalTurnCount: number
 }
 
 export interface PluginConfig {
@@ -522,11 +572,15 @@ export interface PluginConfig {
   hermesStatePath: string
   dshSessionsPath?: string
   zcodeDbPath?: string
+  /** Optional offline custom per-1M token API rate overrides (JSON or model=in,cacheRead[,cacheWrite],out). */
+  customModelRates?: string
   enabledSources: Partial<Record<AgentSource, boolean>>
 }
 
 export interface MetricsStatePayload {
   updatedAt: number
+  /** Unique ID per worker process startup so plugin restarts reset panel stateSeq ordering cleanly. */
+  workerGeneration?: string
   /** Monotonic state revision assigned by worker so out-of-order replies/broadcasts never overwrite newer UI state. */
   stateSeq?: number
   focusedWorkspace: {
@@ -545,6 +599,8 @@ export interface MetricsStatePayload {
   active: SessionMetrics | null
   /** Consumed official API cost estimate for the active live session (parity with Usage History). */
   activeCost?: SessionCostSummary | null
+  /** Live session & active turn runtime timer snapshot (honest log vs observed source). */
+  liveRuntime?: LiveRuntimeInfo | null
   cacheHealth: CacheHealthInfo
   sessions: SessionMetrics[]
   /** Persisted collapsed section IDs in Live Session view (stored via plugin storage:own). */
@@ -561,6 +617,7 @@ export interface DailyModelBreakdown {
   sharePct: number
   estimatedCostUsd: number | null
   hasOfficialRate: boolean
+  isCustomRate?: boolean
 }
 
 export interface DailyHeatmapCell {
@@ -579,6 +636,7 @@ export interface DailyHeatmapCell {
   modelBreakdown?: DailyModelBreakdown[]
   estimatedCostUsd: number | null
   pricingCoverage: PricingCoverage
+  pricingRateSource?: PricingRateSource
   level: 0 | 1 | 2 | 3 | 4
 }
 
@@ -598,6 +656,7 @@ export interface ModelUsageSummary {
   avgTps: number | null
   estimatedCostUsd: number | null
   hasPublicRate: boolean
+  isCustomRate?: boolean
   officialRate: ModelPricePerM | null
   pricingCoverage: PricingCoverage
   sharePct: number
@@ -632,12 +691,19 @@ export interface ProjectUsageSummary {
   avgTps: number | null
   estimatedCostUsd: number | null
   pricingCoverage: PricingCoverage
+  pricingRateSource?: PricingRateSource
   sharePct: number
 }
+
+export type HistoryAgentFilter = 'all' | AgentSource
 
 export interface UsageHistoryPayload {
   generatedAt: number
   range: HistoryRange
+  /** Active per-agent filter ('all' or a specific AgentSource). */
+  agentFilter?: HistoryAgentFilter
+  /** Agents that have sessions/activity in this range (for zero-clutter filter pills). */
+  availableAgents?: AgentSource[]
   scanWindowDays: number
   perSourceSessionCap: number
   sessionCount: number
@@ -655,6 +721,9 @@ export interface UsageHistoryPayload {
   longestStreakDays: number
   estimatedCostUsd: number | null
   pricingCoverage: PricingCoverage
+  hasCustomRates?: boolean
+  hasOfficialRates?: boolean
+  pricingRateSource?: PricingRateSource
   unattributedTokens: number
   unattributedSessions: number
   heatmapDays: DailyHeatmapCell[]
@@ -702,6 +771,61 @@ export function fmtTtft(ms: number | null | undefined): string {
 export function fmtTps(tps: number | null | undefined, live = false): string {
   if (tps == null || !Number.isFinite(tps) || tps <= 0) return '-- tok/s'
   return `${live ? '~' : ''}${tps.toFixed(1)} tok/s`
+}
+
+/** Compact runtime formatting for bottom status bar (`7.9s`, `42s`, `1m24s`, `1h05m`). */
+export function fmtRuntimeStatusBar(
+  ms: number | null | undefined,
+  isLive = false
+): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return '--'
+  if (!isLive) {
+    if (ms > 0 && ms < 1000) return `${Math.round(ms)}ms`
+    if (ms < 59_950) {
+      const sec1 = Math.round(ms / 100) / 10
+      return Number.isInteger(sec1) ? `${sec1}s` : `${sec1.toFixed(1)}s`
+    }
+    const totalSec = Math.round(ms / 1000)
+    const totalMin = Math.floor(totalSec / 60)
+    if (totalMin < 60) {
+      const sec = totalSec % 60
+      return `${totalMin}m${String(sec).padStart(2, '0')}s`
+    }
+    const totalHours = Math.floor(totalMin / 60)
+    const remMin = totalMin % 60
+    return `${totalHours}h${String(remMin).padStart(2, '0')}m`
+  }
+  const totalSec = Math.floor(ms / 1000)
+  if (totalSec < 60) return `${totalSec}s`
+  const totalMin = Math.floor(totalSec / 60)
+  if (totalMin < 60) {
+    const sec = totalSec % 60
+    return `${totalMin}m${String(sec).padStart(2, '0')}s`
+  }
+  const totalHours = Math.floor(totalMin / 60)
+  const remMin = totalMin % 60
+  return `${totalHours}h${String(remMin).padStart(2, '0')}m`
+}
+
+/** Resolves status-bar runtime ms according to tokenScope: session/context -> session active runtime, turn -> latest/active turn runtime. */
+export function resolveScopedRuntimeMs(
+  session: SessionMetrics | null | undefined,
+  scope: TokenScope,
+  liveRuntime?: LiveRuntimeInfo | null
+): number | null {
+  if (scope === 'turn') {
+    if (liveRuntime?.active && liveRuntime.activeTurnElapsedMs != null) {
+      return liveRuntime.activeTurnElapsedMs
+    }
+    if (liveRuntime && liveRuntime.latestTurnWallMs != null) {
+      return liveRuntime.latestTurnWallMs
+    }
+    return session?.latestTurn?.wallMs ?? null
+  }
+  if (liveRuntime && liveRuntime.sessionActiveRuntimeMs != null) {
+    return liveRuntime.sessionActiveRuntimeMs
+  }
+  return session?.activeRuntimeMs ?? null
 }
 
 export function pickScopeNumbers(
@@ -771,6 +895,8 @@ function composeSectionCandidates(params: {
   tpsStr: string
   tpsShort: string
   tpsTight: string
+  durationMs: number | null
+  durationLive?: boolean
 }): string[] {
   const set = new Set<StatusBarSection>(params.sections)
   const hasTok = set.has('tokens')
@@ -779,6 +905,11 @@ function composeSectionCandidates(params: {
   const hasTurns = set.has('turns')
   const hasTtft = set.has('ttft')
   const hasSpeed = set.has('speed')
+  const hasMeasuredDur = params.durationMs != null && Number.isFinite(params.durationMs) && params.durationMs >= 0
+  const hasDur = set.has('duration') && (params.isCustom || hasMeasuredDur)
+  const durStr = hasMeasuredDur
+    ? fmtRuntimeStatusBar(params.durationMs, Boolean(params.durationLive))
+    : '--'
   const { lang, prefix, tok, cachePct, isCold, reasoning, reasoningPct, turns, ttftStr, ttftShort, tpsStr, tpsShort, tpsTight } = params
 
   const buildTier = (tier: number): string => {
@@ -854,6 +985,19 @@ function composeSectionCandidates(params: {
       parts.push(tier <= 1 ? tpsStr : tier <= 3 ? tpsShort : tpsTight)
     }
 
+    if (hasDur) {
+      const isSolePart = parts.length === 0
+      if (hasMeasuredDur) {
+        if (isSolePart) {
+          parts.push(lang === 'en' ? (tier <= 3 ? `Time ${durStr}` : durStr) : tier <= 3 ? `时长 ${durStr}` : durStr)
+        } else {
+          parts.push(durStr)
+        }
+      } else {
+        parts.push(lang === 'en' ? (tier <= 3 ? 'Time --' : '--') : tier <= 3 ? '时长 --' : '--')
+      }
+    }
+
     return `${prefix}${parts.join(sep)}`
   }
 
@@ -868,7 +1012,8 @@ export function formatStatusBarText(
   cacheHealth?: CacheHealthInfo | null,
   preset: StatusBarPreset = 'full',
   customSections?: readonly StatusBarSection[] | string,
-  focusedAgent?: FocusedAgentInfo | null
+  focusedAgent?: FocusedAgentInfo | null,
+  liveRuntime?: LiveRuntimeInfo | null
 ): string {
   const effectivePreset = normalizeStatusBarPreset(preset)
   if (!session) {
@@ -912,7 +1057,8 @@ export function formatStatusBarText(
         ttftShort: 'T --',
         tpsStr: '-- tok/s',
         tpsShort: '-- t/s',
-        tpsTight: '--t/s'
+        tpsTight: '--t/s',
+        durationMs: null
       })
       for (const candidate of candidates) {
         if (candidate.length <= STATUS_BAR_TEXT_MAX_LEN) return candidate
@@ -948,12 +1094,14 @@ export function formatStatusBarText(
   const tpsStr = fmtTps(tpsRaw, Boolean(latest?.live))
   const tpsShort = tpsStr.replace(/ tok\/s$/, ' t/s')
   const tpsTight = tpsShort.replace(/ t\/s$/, 't/s')
+  const durationMs = resolveScopedRuntimeMs(session, scope, liveRuntime)
+  const hasRuntime = durationMs != null && Number.isFinite(durationMs) && durationMs >= 0
   const prefix = showAgentPrefix ? `[${SOURCE_LABELS[session.source].tag}] ` : ''
   const isCold = cacheHealth?.status === 'cold'
 
   // Orca enforces a 64-character max length on statusBar.update `text`.
   // Step through progressively tighter formats so neither English nor Chinese
-  // (with or without agent prefix, reasoning share, or cold alert) is ever rejected by the host.
+  // (with or without agent prefix, reasoning share, runtime, or cold alert) is ever rejected by the host.
   let candidates: string[]
   if (effectivePreset === 'minimal') {
     if (isCold) {
@@ -1007,10 +1155,12 @@ export function formatStatusBarText(
       ttftShort,
       tpsStr,
       tpsShort,
-      tpsTight
+      tpsTight,
+      durationMs,
+      durationLive: Boolean(liveRuntime?.active)
     })
-  } else if (reasoning > 0) {
-    // Full preset with logged reasoning tokens -> include compact reasoning ratio segment
+  } else if (reasoning > 0 || hasRuntime) {
+    // Full preset with logged reasoning tokens or measured/live runtime -> compose all active sections cleanly
     candidates = composeSectionCandidates({
       sections: PRESET_STATUS_BAR_SECTIONS.full,
       isCustom: false,
@@ -1026,7 +1176,9 @@ export function formatStatusBarText(
       ttftShort,
       tpsStr,
       tpsShort,
-      tpsTight
+      tpsTight,
+      durationMs,
+      durationLive: Boolean(liveRuntime?.active)
     })
   } else {
     // Full preset without logged reasoning tokens -> preserve exact compact v1.6.0 layout

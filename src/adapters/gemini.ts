@@ -18,7 +18,8 @@ import {
   selectPriorityFiles,
   statSafe,
   type AdapterPriorityInput,
-  type RawStep
+  type RawStep,
+  type TurnWallBound
 } from './common.ts'
 
 const geminiCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
@@ -118,10 +119,12 @@ function parseGeminiFamilyFile(
   let title = ''
   let model: string | undefined
   let prevTs = startTime
+  const turnUserTs = new Map<number, number>()
   const steps: RawStep[] = []
 
   for (const m of messages) {
-    const ts = parseIsoMs(m.timestamp) || prevTs
+    const rawTs = parseIsoMs(m.timestamp)
+    const ts = rawTs || prevTs
     const mType = String(m.type || m.role || '')
     const msgInner = (m.message && typeof m.message === 'object' ? m.message : null) as Record<
       string,
@@ -129,6 +132,7 @@ function parseGeminiFamilyFile(
     > | null
     if (mType === 'user') {
       turnCount++
+      if (rawTs > 0) turnUserTs.set(turnCount, rawTs)
       if (!title) {
         const cleaned = extractCleanTitleFromParts(m.content ?? msgInner?.parts ?? msgInner?.content)
         if (cleaned) title = cleaned
@@ -157,11 +161,17 @@ function parseGeminiFamilyFile(
       continue
     }
     const durMs = prevTs && ts > prevTs && ts - prevTs < 600_000 ? ts - prevTs : undefined
+    const turnIdx = Math.max(1, turnCount)
+    const turnStart = turnUserTs.get(turnIdx) || 0
+    const hasReliableWall = rawTs > 0 && ((prevTs > 0 && rawTs > prevTs) || (turnStart > 0 && rawTs > turnStart))
 
     steps.push({
-      turnIndex: Math.max(1, turnCount),
+      turnIndex: turnIdx,
       startedAt: prevTs || ts,
       endedAt: ts,
+      wallStartedAt: hasReliableWall ? (prevTs > 0 && rawTs > prevTs ? prevTs : turnStart) : undefined,
+      wallEndedAt: rawTs > 0 ? rawTs : undefined,
+      unreliableWallTime: !hasReliableWall,
       model: mModel,
       input,
       cached,
@@ -174,6 +184,11 @@ function parseGeminiFamilyFile(
     if (ts) prevTs = ts
   }
 
+  const turnWallBounds = new Map<number, TurnWallBound>()
+  for (const [tNum, uTs] of turnUserTs.entries()) {
+    if (uTs > 0) turnWallBounds.set(tNum, { startedAt: uTs })
+  }
+
   const updatedAt = resolveEffectiveUpdatedAt(steps, mtimeMs, prevTs)
   const session = buildSessionMetrics({
     source,
@@ -184,7 +199,8 @@ function parseGeminiFamilyFile(
     updatedAt,
     running: Date.now() - updatedAt < 8000,
     turnCount,
-    steps
+    steps,
+    turnWallBounds
   })
 
   cache.set(filePath, { sig, session })

@@ -21,7 +21,8 @@ import {
   selectPriorityFiles,
   statSafe,
   type AdapterPriorityInput,
-  type RawStep
+  type RawStep,
+  type TurnWallBound
 } from './common.ts'
 
 const UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
@@ -101,6 +102,10 @@ interface CodexParseState {
   firstVisibleTextTs: number
   lastTotalTokens: number
   seenTotals: Set<number>
+  turnStartByNum: Map<number, number>
+  turnEndByNum: Map<number, number>
+  openTurnStartMs: number
+  openTurnIndex: number
   steps: RawStep[]
 }
 
@@ -117,6 +122,10 @@ function createCodexState(filePath: string): CodexParseState {
     firstVisibleTextTs: 0,
     lastTotalTokens: 0,
     seenTotals: new Set<number>(),
+    turnStartByNum: new Map<number, number>(),
+    turnEndByNum: new Map<number, number>(),
+    openTurnStartMs: 0,
+    openTurnIndex: 0,
     steps: []
   }
 }
@@ -125,6 +134,8 @@ function cloneCodexState(state: CodexParseState): CodexParseState {
   return {
     ...state,
     seenTotals: new Set(state.seenTotals),
+    turnStartByNum: new Map(state.turnStartByNum),
+    turnEndByNum: new Map(state.turnEndByNum),
     steps: [...state.steps]
   }
 }
@@ -159,9 +170,24 @@ function feedCodexLine(state: CodexParseState, line: string): void {
     markEventTs()
     state.sawTaskStarted = true
     state.turnCount++
-    if (ts) state.lastCallStartTs = ts
+    if (ts) {
+      state.lastCallStartTs = ts
+      state.turnStartByNum.set(state.turnCount, ts)
+      state.openTurnStartMs = ts
+      state.openTurnIndex = state.turnCount
+    }
     state.firstActivityTs = 0
     state.firstVisibleTextTs = 0
+    return
+  }
+
+  if (row.type === 'event_msg' && (payload.type === 'task_complete' || payload.type === 'turn_aborted')) {
+    markEventTs()
+    if (ts > 0 && state.turnCount > 0) {
+      state.turnEndByNum.set(state.turnCount, ts)
+    }
+    state.openTurnStartMs = 0
+    state.openTurnIndex = 0
     return
   }
 
@@ -172,7 +198,12 @@ function feedCodexLine(state: CodexParseState, line: string): void {
       const cleaned = extractCleanSessionTitle(payload.message)
       if (cleaned) state.title = cleaned
     }
-    if (ts) state.lastCallStartTs = ts
+    if (ts) {
+      state.lastCallStartTs = ts
+      if (!state.turnStartByNum.has(state.turnCount)) {
+        state.turnStartByNum.set(state.turnCount, ts)
+      }
+    }
     state.firstActivityTs = 0
     state.firstVisibleTextTs = 0
     return
@@ -235,7 +266,12 @@ function feedCodexLine(state: CodexParseState, line: string): void {
         if (cleaned) state.title = cleaned
       }
       if (!state.sawTaskStarted && txt) state.turnCount++
-      if (ts) state.lastCallStartTs = ts
+      if (ts) {
+        state.lastCallStartTs = ts
+        if (state.turnCount > 0 && !state.turnStartByNum.has(state.turnCount)) {
+          state.turnStartByNum.set(state.turnCount, ts)
+        }
+      }
       state.firstActivityTs = 0
       state.firstVisibleTextTs = 0
     } else if (pt.endsWith('_output')) {
@@ -318,10 +354,15 @@ function feedCodexLine(state: CodexParseState, line: string): void {
   state.firstActivityTs = 0
   state.firstVisibleTextTs = 0
 
+  const turnIdx = Math.max(1, state.turnCount)
+  const hasGenuineStepWall = startTs > 0 && ts > startTs
   state.steps.push({
-    turnIndex: Math.max(1, state.turnCount),
+    turnIndex: turnIdx,
     startedAt: startTs || ts,
     endedAt: ts,
+    wallStartedAt: hasGenuineStepWall ? startTs : undefined,
+    wallEndedAt: ts > 0 ? ts : undefined,
+    unreliableWallTime: !hasGenuineStepWall && !(state.turnStartByNum.get(turnIdx) && ts > (state.turnStartByNum.get(turnIdx) || 0)),
     model: state.model,
     input: Math.max(0, rawIn - cached),
     cached,
@@ -340,6 +381,17 @@ const codexCache = new IncrementalJsonlCache<CodexParseState, SessionMetrics | n
   cloneState: cloneCodexState,
   feedLine: feedCodexLine,
   buildResult: (state, _filePath, mtimeMs) => {
+    const turnWallBounds = new Map<number, TurnWallBound>()
+    const allTurnNums = new Set<number>([...state.turnStartByNum.keys(), ...state.turnEndByNum.keys()])
+    for (const tNum of allTurnNums) {
+      const start = state.turnStartByNum.get(tNum) || 0
+      const end = state.turnEndByNum.get(tNum) || 0
+      if (start > 0 && end >= start) turnWallBounds.set(tNum, { startedAt: start, endedAt: end })
+      else if (start > 0) turnWallBounds.set(tNum, { startedAt: start })
+      else if (end > 0) turnWallBounds.set(tNum, { endedAt: end })
+    }
+    const nowMs = Date.now()
+    const logOpen = state.openTurnStartMs > 0 && nowMs - Math.max(state.openTurnStartMs, state.lastEventTs) < 120_000
     const updatedAt = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.lastEventTs)
     const boundContextWindow =
       state.contextWindowTokens !== undefined &&
@@ -357,13 +409,31 @@ const codexCache = new IncrementalJsonlCache<CodexParseState, SessionMetrics | n
       model: state.model,
       contextWindowTokens: boundContextWindow,
       updatedAt,
-      running: Date.now() - updatedAt < 8000,
+      running: nowMs - updatedAt < 8000 || logOpen,
       turnCount: state.turnCount,
-      steps: state.steps
+      steps: state.steps,
+      turnWallBounds,
+      openTurnStartedAt: logOpen ? state.openTurnStartMs : 0,
+      openTurnIndex: logOpen ? state.openTurnIndex : 0,
+      hasLogRunningSignal: logOpen
     })
   },
-  refreshHit: (session) =>
-    cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
+  refreshHit: (session) => {
+    if (!session) return null
+    const nowMs = Date.now()
+    const logOpen = Boolean(
+      session.hasLogRunningSignal &&
+        session.openTurnStartedAt &&
+        nowMs - Math.max(session.openTurnStartedAt, session.updatedAt) < 120_000
+    )
+    const copy = cloneSessionMetrics(session, nowMs - session.updatedAt < 8000 || logOpen)!
+    if (!logOpen) {
+      copy.hasLogRunningSignal = false
+      delete copy.openTurnStartedAt
+      delete copy.openTurnIndex
+    }
+    return copy
+  }
 })
 
 const codexDiscovery = new DirectoryDiscoveryCache(16, 10_000)
