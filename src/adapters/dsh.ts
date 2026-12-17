@@ -22,7 +22,8 @@ import {
   selectPriorityFiles,
   statSafe,
   type AdapterPriorityInput,
-  type RawStep
+  type RawStep,
+  type TurnWallBound
 } from './common.ts'
 
 const DSH_SESSION_FILE_RE = /^session(?:\.v(\d+))?\.jsonl(\.zstd)?$/i
@@ -146,7 +147,7 @@ function readDshText(filePath: string): string | null {
 
 const dshCache = new LruCache<
   string,
-  { sig: string; openTurnStartMs: number; session: SessionMetrics | null }
+  { sig: string; openTurnStartMs: number; openTurnIndex: number; session: SessionMetrics | null }
 >(150)
 const dshDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const dshInternalIdIndex = new InternalFileIdIndex(2048)
@@ -168,10 +169,23 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
   const sig = `${st.size}:${Math.round(st.mtimeMs)}`
   const hit = dshCache.get(filePath)
   if (hit && hit.sig === sig) {
-    return cloneSessionMetrics(
+    const nowMs = Date.now()
+    const logOpen = Boolean(hit.openTurnStartMs > 0 && nowMs - hit.openTurnStartMs < 120_000)
+    const copy = cloneSessionMetrics(
       hit.session,
-      hit.session ? isDshRunning(hit.session.updatedAt, hit.openTurnStartMs) : undefined
+      hit.session ? isDshRunning(hit.session.updatedAt, hit.openTurnStartMs, nowMs) : undefined
     )
+    if (copy) {
+      copy.hasLogRunningSignal = logOpen
+      if (logOpen) {
+        copy.openTurnStartedAt = hit.openTurnStartMs
+        copy.openTurnIndex = hit.openTurnIndex
+      } else {
+        delete copy.openTurnStartedAt
+        delete copy.openTurnIndex
+      }
+    }
+    return copy
   }
 
   const text = readDshText(filePath)
@@ -190,9 +204,11 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
   let currentTurn = 0
   let lastEventTs = 0
   let openTurnStartMs = 0
+  let openTurnIndex = 0
   let isSubagent = false
   const stepStartByKey = new Map<string, number>()
   const turnStartByNum = new Map<number, number>()
+  const turnEndByNum = new Map<number, number>()
   const steps: RawStep[] = []
 
   const addAlias = (raw?: string) => {
@@ -297,12 +313,18 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
       if (evTime > 0) {
         turnStartByNum.set(currentTurn, evTime)
         openTurnStartMs = evTime
+        openTurnIndex = currentTurn
       }
       continue
     }
 
     if (evType === 'turn/end') {
+      const tNum = Number(data.turn || currentTurn || 0)
+      if (tNum > 0 && evTime > 0) {
+        turnEndByNum.set(Math.round(tNum), evTime)
+      }
       openTurnStartMs = 0
+      openTurnIndex = 0
       continue
     }
 
@@ -438,8 +460,22 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
   }
 
   if (isSubagent) {
-    dshCache.set(filePath, { sig, openTurnStartMs: 0, session: null })
+    dshCache.set(filePath, { sig, openTurnStartMs: 0, openTurnIndex: 0, session: null })
     return null
+  }
+
+  const turnWallBounds = new Map<number, TurnWallBound>()
+  const allTurnNums = new Set<number>([...turnStartByNum.keys(), ...turnEndByNum.keys()])
+  for (const tNum of allTurnNums) {
+    const start = turnStartByNum.get(tNum) || 0
+    const end = turnEndByNum.get(tNum) || 0
+    if (start > 0 && end >= start) {
+      turnWallBounds.set(tNum, { startedAt: start, endedAt: end })
+    } else if (start > 0) {
+      turnWallBounds.set(tNum, { startedAt: start })
+    } else if (end > 0) {
+      turnWallBounds.set(tNum, { endedAt: end })
+    }
   }
 
   const dirBase = path.basename(path.dirname(filePath))
@@ -453,6 +489,8 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
       ? contextWindowTokens
       : undefined
 
+  const nowMs = Date.now()
+  const logOpen = Boolean(openTurnStartMs > 0 && nowMs - openTurnStartMs < 120_000)
   const updatedAt = resolveEffectiveUpdatedAt(steps, Math.max(mtimeMs, st.mtimeMs), lastEventTs)
   const session = buildSessionMetrics({
     source: 'dsh',
@@ -467,12 +505,16 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
     model,
     contextWindowTokens: boundContextWindow,
     updatedAt,
-    running: isDshRunning(updatedAt, openTurnStartMs),
+    running: isDshRunning(updatedAt, openTurnStartMs, nowMs),
     turnCount,
-    steps
+    steps,
+    turnWallBounds,
+    openTurnStartedAt: logOpen ? openTurnStartMs : 0,
+    openTurnIndex: logOpen ? openTurnIndex : 0,
+    hasLogRunningSignal: logOpen
   })
 
-  dshCache.set(filePath, { sig, openTurnStartMs, session })
+  dshCache.set(filePath, { sig, openTurnStartMs, openTurnIndex, session })
   if (session) {
     dshInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
     for (const a of session.sessionIdAliases || []) {

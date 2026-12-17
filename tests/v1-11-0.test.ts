@@ -6,13 +6,20 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import vm from 'node:vm'
+import { DatabaseSync } from 'node:sqlite'
+import { clearAntigravityCache, parseAntigravityFile } from '../src/adapters/antigravity.ts'
+import { clearClaudeCache, parseClaudeFile } from '../src/adapters/claude.ts'
+import { buildSessionMetrics, type RawStep } from '../src/adapters/common.ts'
 import { clearCopilotCache, parseCopilotFile } from '../src/adapters/copilot.ts'
+import { clearDshCache, parseDshFile } from '../src/adapters/dsh.ts'
 import {
   clearExtraAgentsCache,
   parseDevinFile,
+  parseDroidFile,
   parseJcodeFile,
   parseKimiStateFile
 } from '../src/adapters/extra-agents.ts'
+import { clearOpenCodeCache, scanOpenCodeSessions } from '../src/adapters/opencode.ts'
 import {
   clearPiCache,
   parseOmpFile,
@@ -21,6 +28,7 @@ import {
   parsePrimeAgentFile,
   scanPiSessions
 } from '../src/adapters/pi.ts'
+import { clearZcodeCache, scanZcodeSessions } from '../src/adapters/zcode.ts'
 import {
   CACHE_DORMANT_AFTER_EXPIRY_MS,
   computeCacheHealth
@@ -36,13 +44,18 @@ import {
   parseCustomModelRates
 } from '../src/pricing.ts'
 import {
+  ALL_STATUS_BAR_SECTIONS,
+  PRESET_STATUS_BAR_SECTIONS,
   STATUS_BAR_TEXT_MAX_LEN,
   STATUS_BAR_TOOLTIP_MAX_LEN,
+  fmtRuntimeStatusBar,
   formatStatusBarText,
   toLocalDateKey,
+  type LiveRuntimeInfo,
   type MetricsStatePayload,
   type SessionMetrics
 } from '../src/protocol.ts'
+import { ActiveRuntimeTracker, mergeTimeIntervalsMs } from '../src/runtime.ts'
 import activate, { deactivate } from '../src/worker.ts'
 
 const REPO_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -1837,6 +1850,976 @@ test('v1.11.0 Review Fix #5: display-only re-render (Tokens Only / API Value / l
     assert.ok(!savedExports[0].data.includes('0.9435'), 'Must not contain stale $0.9435')
   } finally {
     h.dispose()
+  }
+})
+
+/* ============================================================================
+ * Session & Per-Turn Runtime Timer + Toggleable Status Bar Runtime (v1.11.0)
+ * ========================================================================== */
+
+test('v1.11.0 Runtime: aggregates activeRuntimeMs across 35 turns BEFORE 30-turn display truncation, excludes overnight idle gaps, and merges overlaps', () => {
+  const base = Date.UTC(2026, 11, 16, 9, 0, 0)
+  const steps: RawStep[] = []
+  for (let i = 1; i <= 35; i++) {
+    // 10-hour overnight gap between turn 15 and turn 16!
+    const dayShift = i > 15 ? 10 * 3_600_000 : 0
+    // 15-minute idle gap between each turn
+    const start = base + dayShift + (i - 1) * 15 * 60_000
+    const wall = 20_000 // 20s wall time per turn
+    steps.push({
+      turnIndex: i,
+      startedAt: start,
+      endedAt: start + wall,
+      wallStartedAt: start,
+      wallEndedAt: start + wall,
+      model: 'gpt-5.4',
+      input: 1000,
+      cached: 500,
+      cacheWrite: 0,
+      output: 200,
+      reasoning: 0,
+      ttftMs: 500,
+      durMs: 2000,
+      genMs: 1500
+    })
+  }
+  // Add an overlapping parallel step inside turn 20 (starts 5s into turn 20, ends 25s after turn 20 start -> extends turn 20 by +5s, NOT +20s)
+  const t20Start = base + 10 * 3_600_000 + 19 * 15 * 60_000
+  steps.push({
+    turnIndex: 20,
+    startedAt: t20Start + 5_000,
+    endedAt: t20Start + 25_000,
+    wallStartedAt: t20Start + 5_000,
+    wallEndedAt: t20Start + 25_000,
+    model: 'gpt-5.4',
+    input: 200,
+    cached: 0,
+    cacheWrite: 0,
+    output: 100,
+    reasoning: 0,
+    ttftMs: null,
+    durMs: 1000,
+    genMs: 1000
+  })
+
+  const sess = buildSessionMetrics({
+    key: 'codex:runtime-35',
+    source: 'codex',
+    sessionId: 'runtime-35',
+    title: 'Long 35-turn session',
+    cwd: '/proj/app',
+    updatedAt: base + 20 * 3_600_000,
+    running: false,
+    turnCount: 35,
+    steps
+  })
+
+  // Display list is truncated to latest 30 turns
+  assert.equal(sess.turnCount, 35)
+  assert.equal(sess.turns.length, 30)
+  // Full 35 turns aggregated BEFORE truncation: 34 × 20s + 1 × 25s = 705_000 ms (overnight 10h gap strictly excluded!)
+  assert.equal(sess.activeRuntimeMs, 34 * 20_000 + 25_000)
+  assert.equal(sess.timedTurnCount, 35)
+  assert.equal(sess.runtimeTurnCount, 35)
+  // Turn 20 wallMs is 25s (merged overlap), other turns 20s
+  const turn20 = sess.turns.find((t) => t.turnIndex === 20)!
+  assert.equal(turn20.wallMs, 25_000)
+  const turn35 = sess.turns.find((t) => t.turnIndex === 35)!
+  assert.equal(turn35.wallMs, 20_000)
+
+  // Standalone mergeTimeIntervalsMs verification
+  assert.equal(
+    mergeTimeIntervalsMs([
+      [1000, 5000],
+      [3000, 8000],
+      [20000, 25000],
+      [22000, 24000]
+    ]),
+    7000 + 5000
+  )
+})
+
+test('v1.11.0 Runtime: tool-wait wallMs stays strictly separate from pure generation tok/s (DSH explicit turn bounds + Claude multi-step)', async () => {
+  await withTempDir((dir) => {
+    // 1. DSH with explicit turn/start .. turn/end spanning 45s (including 43s tool wait) while model generation is 2s
+    const dshFile = path.join(dir, 'dsh-tool-wait.jsonl')
+    const t0 = Date.UTC(2026, 11, 17, 10, 0, 0)
+    const lines = [
+      JSON.stringify({
+        type: 'session',
+        id: 'dsh-tool-1',
+        cwd: '/proj/dsh',
+        time: new Date(t0).toISOString()
+      }),
+      JSON.stringify({
+        type: 'turn/start',
+        time: new Date(t0 + 1_000).toISOString(),
+        data: { turn: 1 }
+      }),
+      JSON.stringify({
+        type: 'step/start',
+        time: new Date(t0 + 1_000).toISOString(),
+        data: { turn: 1, step: 1 }
+      }),
+      JSON.stringify({
+        type: 'assistant/message',
+        time: new Date(t0 + 3_000).toISOString(),
+        data: {
+          turn: 1,
+          step: 1,
+          message: { source: { provider: 'deepseek', model: 'deepseek-reasoner' } },
+          usage: { inputTokens: 2000, cacheReadTokens: 2000, outputTokens: 400, totalTokens: 4400 },
+          stream: {
+            startTime: new Date(t0 + 1_000).toISOString(),
+            firstTokenTime: new Date(t0 + 1_400).toISOString(),
+            endTime: new Date(t0 + 3_000).toISOString()
+          }
+        }
+      }),
+      // 43s later, tool finishes and turn ends
+      JSON.stringify({
+        type: 'turn/end',
+        time: new Date(t0 + 46_000).toISOString(),
+        data: { turn: 1 }
+      })
+    ]
+    fs.writeFileSync(dshFile, lines.join('\n') + '\n', 'utf8')
+    clearDshCache()
+    const dshSess = parseDshFile(dshFile, t0 + 46_000)!
+    assert.ok(dshSess)
+    assert.equal(dshSess.turns.length, 1)
+    assert.equal(dshSess.turns[0].wallMs, 45_000, 'wallMs must reflect full turn/start -> turn/end span including tool wait')
+    assert.equal(dshSess.activeRuntimeMs, 45_000)
+    // Pure generation tok/s MUST remain based on 2000ms (400 / 2.0 = 200 tok/s), NOT diluted by 45s tool wait!
+    assert.equal(dshSess.turns[0].genMs, 2000)
+    assert.equal(Math.round(dshSess.turns[0].tps!), 200)
+
+    // 2. Claude multi-step tool-calling turn (user -> step 1 -> 30s tool -> step 2)
+    const claudeFile = path.join(dir, 'claude-tool.jsonl')
+    const claudeLines = [
+      JSON.stringify({
+        type: 'user',
+        sessionId: 'cl-tool-1',
+        cwd: '/proj/cl',
+        timestamp: new Date(t0).toISOString(),
+        message: { role: 'user', content: 'Inspect logs' }
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'cl-tool-1',
+        timestamp: new Date(t0 + 4_000).toISOString(),
+        message: {
+          id: 'm1',
+          model: 'claude-sonnet-4-5',
+          usage: { input_tokens: 2000, cache_read_input_tokens: 1000, output_tokens: 200 }
+        }
+      }),
+      JSON.stringify({
+        type: 'user',
+        sessionId: 'cl-tool-1',
+        timestamp: new Date(t0 + 34_000).toISOString(),
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'ok' }] }
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'cl-tool-1',
+        timestamp: new Date(t0 + 38_000).toISOString(),
+        message: {
+          id: 'm2',
+          model: 'claude-sonnet-4-5',
+          usage: { input_tokens: 2500, cache_read_input_tokens: 1000, output_tokens: 200 }
+        }
+      })
+    ]
+    fs.writeFileSync(claudeFile, claudeLines.join('\n') + '\n', 'utf8')
+    clearClaudeCache()
+    const clSess = parseClaudeFile(claudeFile, t0 + 38_000)!
+    assert.ok(clSess)
+    assert.equal(clSess.turns.length, 1)
+    assert.equal(clSess.turns[0].wallMs, 38_000)
+    assert.equal(clSess.activeRuntimeMs, 38_000)
+    // Pure generation time excludes the 30s tool wait: 4s + 4s = 8s
+    assert.equal(clSess.turns[0].durMs, 8_000)
+  })
+})
+
+test('v1.11.0 Runtime: synthetic, unfinished, and missing-timestamp adapters yield null wallMs (no fabricated numbers) and honest partial coverage', async () => {
+  await withTempDir((dir) => {
+    const t0 = Date.UTC(2026, 11, 17, 11, 0, 0)
+
+    // 1. Droid synthetic session summary -> wallMs: null, activeRuntimeMs: null
+    const droidJsonl = path.join(dir, 'droid-1.jsonl')
+    const droidSettings = path.join(dir, 'droid-1.settings.json')
+    fs.writeFileSync(
+      droidJsonl,
+      [
+        JSON.stringify({ type: 'session_start', id: 'droid-1', title: 'Droid run', cwd: '/proj/d' }),
+        JSON.stringify({ type: 'message', timestamp: new Date(t0).toISOString(), message: { role: 'user', content: 'Hi' } }),
+        JSON.stringify({ type: 'message', timestamp: new Date(t0 + 5_000).toISOString(), message: { role: 'assistant', content: 'Done' } })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    fs.writeFileSync(
+      droidSettings,
+      JSON.stringify({
+        model: 'claude-sonnet-4-5',
+        tokenUsage: { inputTokens: 1000, outputTokens: 200, cacheReadTokens: 500, cacheCreationTokens: 0 }
+      }),
+      'utf8'
+    )
+    clearExtraAgentsCache()
+    const droidSess = parseDroidFile(droidJsonl, t0 + 5_000)!
+    assert.ok(droidSess)
+    assert.equal(droidSess.activeRuntimeMs, null)
+    assert.equal(droidSess.turns[0].wallMs, null)
+
+    // 2. Copilot shutdown-only summary -> wallMs: null, activeRuntimeMs: null
+    const cplFile = path.join(dir, 'events.jsonl')
+    fs.writeFileSync(
+      cplFile,
+      [
+        JSON.stringify({ type: 'session.start', timestamp: new Date(t0).toISOString(), data: { sessionId: 'cpl-1', cwd: '/proj/c' } }),
+        JSON.stringify({ type: 'user.message', timestamp: new Date(t0 + 1000).toISOString(), data: { content: 'Help' } }),
+        JSON.stringify({
+          type: 'session.shutdown',
+          timestamp: new Date(t0 + 10_000).toISOString(),
+          data: {
+            modelMetrics: {
+              'gpt-5.4': { requests: { count: 2 }, usage: { inputTokens: 2000, outputTokens: 300, cacheReadTokens: 1000 } }
+            }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    clearCopilotCache()
+    const cplSess = parseCopilotFile(cplFile, t0 + 10_000)!
+    assert.ok(cplSess)
+    assert.equal(cplSess.activeRuntimeMs, null)
+    assert.equal(cplSess.turns[0].wallMs, null)
+
+    // 3. Antigravity unfinished step (DB startMs without endMs) -> wallMs: null, hasLogRunningSignal: true
+    const encodeVarint = (n: number): number[] => {
+      const out: number[] = []
+      let v = BigInt(n)
+      do {
+        let b = Number(v & 0x7fn)
+        v >>= 7n
+        if (v > 0n) b |= 0x80
+        out.push(b)
+      } while (v > 0n)
+      return out
+    }
+    const encodeTsMsg = (ms: number): Buffer => {
+      const sec = Math.floor(ms / 1000)
+      const nanos = Math.round((ms - sec * 1000) * 1e6)
+      return Buffer.from([
+        (1 << 3) | 0,
+        ...encodeVarint(sec),
+        ...(nanos > 0 ? [(2 << 3) | 0, ...encodeVarint(nanos)] : [])
+      ])
+    }
+    const convId = 'agy-unfin-runtime-1'
+    const agyLogsDir = path.join(dir, 'brain', convId, '.system_generated', 'logs')
+    const agyConvDir = path.join(dir, 'conversations')
+    fs.mkdirSync(agyLogsDir, { recursive: true })
+    fs.mkdirSync(agyConvDir, { recursive: true })
+    const agyNow = Date.now()
+    const agyStart = agyNow - 15_000
+    const agyFile = path.join(agyLogsDir, 'transcript_full.jsonl')
+    fs.writeFileSync(
+      agyFile,
+      [
+        JSON.stringify({ step_index: 0, type: 'USER_INPUT', created_at: new Date(agyStart - 1000).toISOString() }),
+        JSON.stringify({
+          step_index: 1,
+          type: 'PLANNER_RESPONSE',
+          model: 'gemini-3-pro',
+          input_tokens: 5000,
+          cache_read_tokens: 2000,
+          output_tokens: 300,
+          created_at: new Date(agyStart).toISOString()
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    const agyDb = new DatabaseSync(path.join(agyConvDir, `${convId}.db`))
+    agyDb.exec(`
+      CREATE TABLE trajectory_metadata_blob (id TEXT PRIMARY KEY, data BLOB);
+      CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+    `)
+    const subTs = encodeTsMsg(agyStart)
+    agyDb.prepare('INSERT INTO steps VALUES (?, ?)').run(1, Buffer.concat([Buffer.from([(1 << 3) | 2, ...encodeVarint(subTs.length)]), subTs]))
+    agyDb.close()
+    clearAntigravityCache()
+    const agySess = parseAntigravityFile(agyFile, agyNow)!
+    assert.ok(agySess)
+    assert.equal(agySess.turns[0].wallMs, null, 'unfinished Antigravity step must NOT fabricate wallMs')
+    assert.equal(agySess.hasLogRunningSignal, true)
+    assert.equal(agySess.openTurnStartedAt, agyStart - 1000)
+
+    // 4. OpenCode unfinished message (completed missing) -> must NOT fall back to session time_updated
+    const recentNow = Date.now()
+    const ocStart = recentNow - 20_000
+    const ocDbPath = path.join(dir, 'opencode.db')
+    const ocDb = new DatabaseSync(ocDbPath)
+    ocDb.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, model TEXT, time_created INTEGER, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+      CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT);
+    `)
+    ocDb.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run('oc-unfin', '/proj/oc', 'OC test', 'gpt-5.4', ocStart, recentNow, ocStart, null)
+    ocDb.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)').run(
+      'u1',
+      'oc-unfin',
+      'user',
+      ocStart,
+      ocStart,
+      JSON.stringify({ role: 'user', time: { created: ocStart } })
+    )
+    ocDb.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)').run(
+      'a1',
+      'oc-unfin',
+      'assistant',
+      ocStart + 500,
+      recentNow,
+      JSON.stringify({
+        role: 'assistant',
+        parentID: 'u1',
+        modelID: 'gpt-5.4',
+        time: { created: ocStart + 500 }, // completed omitted!
+        tokens: { input: 2000, output: 100, cache: { read: 500, write: 0 } }
+      })
+    )
+    ocDb.close()
+    clearOpenCodeCache()
+    const ocSessions = scanOpenCodeSessions(dir, ocDbPath)
+    assert.equal(ocSessions.length, 1)
+    assert.equal(ocSessions[0].turns[0].wallMs, null, 'OpenCode missing completed must NOT use session time_updated')
+    assert.equal(ocSessions[0].hasLogRunningSignal, true)
+
+    // 5. ZCode running message (completed_at NULL) -> wallMs: null, openTurnStartedAt set
+    const zcStart = recentNow - 15_000
+    const zcDbPath = path.join(dir, 'zcode.sqlite')
+    const zcDb = new DatabaseSync(zcDbPath)
+    zcDb.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, time_deleted INTEGER, parent_id TEXT);
+      CREATE TABLE model_usage (
+        session_id TEXT, turn_id TEXT, provider_id TEXT, model_id TEXT, status TEXT,
+        started_at INTEGER, first_token_at INTEGER, completed_at INTEGER,
+        duration_ms INTEGER, time_to_first_token_ms INTEGER,
+        input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER,
+        cache_creation_input_tokens INTEGER, cache_read_input_tokens INTEGER, computed_total_tokens INTEGER
+      );
+    `)
+    zcDb.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, NULL, NULL)').run('zc-run', '/proj/zc', 'ZCode run', zcStart, recentNow)
+    zcDb.prepare('INSERT INTO model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      'zc-run', 't1', 'anthropic', 'claude-sonnet-4-5', 'running',
+      zcStart, zcStart + 300, null,
+      null, 300,
+      2000, 150, 0,
+      0, 500, 2650
+    )
+    zcDb.close()
+    clearZcodeCache()
+    const zcSessions = scanZcodeSessions(dir, zcDbPath)
+    assert.equal(zcSessions.length, 1)
+    assert.equal(zcSessions[0].turns[0].wallMs, null, 'running ZCode step must NOT fabricate completed wallMs')
+    assert.equal(zcSessions[0].hasLogRunningSignal, true)
+    assert.equal(zcSessions[0].openTurnStartedAt, zcStart)
+
+    // 6. Partial coverage: 2 timed turns + 1 untimed turn -> timedTurnCount === 2, runtimeTurnCount === 3
+    const partialSess = buildSessionMetrics({
+      key: 'codex:partial-cov',
+      source: 'codex',
+      sessionId: 'partial-cov',
+      title: 'Partial coverage',
+      cwd: '/proj/p',
+      updatedAt: t0 + 60_000,
+      running: false,
+      steps: [
+        {
+          turnIndex: 1,
+          startedAt: t0,
+          endedAt: t0 + 10_000,
+          wallStartedAt: t0,
+          wallEndedAt: t0 + 10_000,
+          model: 'gpt-5.4',
+          input: 1000,
+          cached: 0,
+          cacheWrite: 0,
+          output: 100,
+          reasoning: 0,
+          ttftMs: 200,
+          durMs: 1000,
+          genMs: 800
+        },
+        {
+          turnIndex: 2,
+          startedAt: t0 + 20_000,
+          endedAt: t0 + 20_000,
+          unreliableWallTime: true,
+          model: 'gpt-5.4',
+          input: 1000,
+          cached: 0,
+          cacheWrite: 0,
+          output: 100,
+          reasoning: 0,
+          ttftMs: null,
+          durMs: null,
+          genMs: null
+        },
+        {
+          turnIndex: 3,
+          startedAt: t0 + 40_000,
+          endedAt: t0 + 55_000,
+          wallStartedAt: t0 + 40_000,
+          wallEndedAt: t0 + 55_000,
+          model: 'gpt-5.4',
+          input: 1000,
+          cached: 0,
+          cacheWrite: 0,
+          output: 100,
+          reasoning: 0,
+          ttftMs: 200,
+          durMs: 1000,
+          genMs: 800
+        }
+      ]
+    })
+    assert.equal(partialSess.activeRuntimeMs, 25_000)
+    assert.equal(partialSess.timedTurnCount, 2)
+    assert.equal(partialSess.runtimeTurnCount, 3)
+    assert.equal(partialSess.turns.find((t) => t.turnIndex === 2)!.wallMs, null)
+  })
+})
+
+test('v1.11.0 Runtime: ActiveRuntimeTracker handles delayed log flush (observed), reload, 8s mtime tail ignore, session isolation, immediate stop, and anti-double-count', () => {
+  const tracker = new ActiveRuntimeTracker()
+  const t0 = Date.UTC(2026, 11, 17, 12, 0, 0)
+
+  const makeSess = (overrides: Partial<SessionMetrics> = {}): SessionMetrics => ({
+    key: 'codex:sess-a',
+    source: 'codex',
+    sessionId: 'sess-a',
+    title: 'Session A',
+    cwd: '/proj/a',
+    model: 'gpt-5.4',
+    updatedAt: t0 - 60_000,
+    running: false,
+    turnCount: 2,
+    totals: { input: 2000, cached: 1000, cacheWrite: 0, output: 300, reasoning: 0, totalTokens: 3300, cachePct: 33 },
+    latestTurn: {
+      turnIndex: 2,
+      startedAt: t0 - 80_000,
+      endedAt: t0 - 60_000,
+      model: 'gpt-5.4',
+      input: 1000,
+      cached: 500,
+      cacheWrite: 0,
+      output: 150,
+      reasoning: 0,
+      ttftMs: 300,
+      genMs: 1500,
+      durMs: 1800,
+      wallMs: 20_000,
+      tps: 100,
+      live: false
+    },
+    latestContext: { input: 1000, cached: 500, cacheWrite: 0, output: 150, reasoning: 0, totalTokens: 1650, cachePct: 33 },
+    avgTps: 100,
+    avgTtftMs: 300,
+    activeRuntimeMs: 50_000,
+    priorActiveRuntimeMs: 30_000,
+    timedTurnCount: 2,
+    runtimeTurnCount: 2,
+    turns: [],
+    ...overrides
+  })
+
+  // 1. Post-completion 8s mtime tail (running: true, hasLogRunningSignal: false, hostWorking: false) MUST NOT start stopwatch!
+  const tailSess = makeSess({ key: 'antigravity:tail-1', source: 'antigravity', running: true, hasLogRunningSignal: false })
+  const tailInfo = tracker.resolve(tailSess, { hostWorking: false, nowMs: t0 })
+  assert.equal(tailInfo.active, false, '8s recent-mtime tail without hostWorking or log running signal must NOT start stopwatch')
+  assert.equal(tailInfo.activeTurnElapsedMs, null)
+  assert.equal(tailInfo.sessionActiveRuntimeMs, 50_000)
+
+  // 2. Host reports working BEFORE new turn flushes to log -> observed anchor, turnIndex = 3, NEVER inherits turn 2 startedAt!
+  const sessA = makeSess({ key: 'codex:sess-a', turnCount: 2, activeRuntimeMs: 50_000 })
+  const obs1 = tracker.resolve(sessA, { hostWorking: true, nowMs: t0 })
+  assert.equal(obs1.active, true)
+  assert.equal(obs1.source, 'observed')
+  assert.equal(obs1.turnIndex, 3)
+  assert.equal(obs1.startedAt, t0, 'must anchor at observation time, NOT previous completed turn startedAt')
+  assert.equal(obs1.activeTurnElapsedMs, 0)
+  assert.equal(obs1.sessionActiveRuntimeMs, 50_000)
+
+  // 15s later still flushing -> elapsed 15s, total 65s
+  const obs2 = tracker.resolve(sessA, { hostWorking: true, nowMs: t0 + 15_000 })
+  assert.equal(obs2.active, true)
+  assert.equal(obs2.source, 'observed')
+  assert.equal(obs2.activeTurnElapsedMs, 15_000)
+  assert.equal(obs2.sessionActiveRuntimeMs, 65_000)
+
+  // 3. Mid-turn partial step flushes into session.turns (turnCount=3, openTurnStartedAt=t0-2000, activeRuntimeMs=60s, priorActiveRuntimeMs=50s)
+  //    MUST upgrade cleanly to source='log' and use priorActiveRuntimeMs (50s) + activeTurnElapsedMs (22s) = 72s (ZERO double-counting!)
+  const sessAFlushed = makeSess({
+    key: 'codex:sess-a',
+    turnCount: 3,
+    activeRuntimeMs: 60_000,
+    priorActiveRuntimeMs: 50_000,
+    timedTurnCount: 3,
+    runtimeTurnCount: 3,
+    hasLogRunningSignal: true,
+    openTurnStartedAt: t0 - 2_000,
+    openTurnIndex: 3,
+    latestTurn: { ...sessA.latestTurn!, turnIndex: 3, startedAt: t0 - 2_000, endedAt: t0 + 8_000, wallMs: 10_000 }
+  })
+  const logLive = tracker.resolve(sessAFlushed, { hostWorking: true, nowMs: t0 + 20_000 })
+  assert.equal(logLive.active, true)
+  assert.equal(logLive.source, 'log')
+  assert.equal(logLive.turnIndex, 3)
+  assert.equal(logLive.startedAt, t0 - 2_000)
+  assert.equal(logLive.activeTurnElapsedMs, 22_000)
+  assert.equal(logLive.completedRuntimeMs, 50_000)
+  assert.equal(logLive.sessionActiveRuntimeMs, 72_000, 'must NOT double-count active turn already in session.turns')
+
+  // 4. Session switch isolation: Session B (idle) has completely independent runtime
+  const sessB = makeSess({ key: 'claude:sess-b', source: 'claude', activeRuntimeMs: 120_000, priorActiveRuntimeMs: 90_000 })
+  const bIdle = tracker.resolve(sessB, { hostWorking: false, nowMs: t0 + 25_000 })
+  assert.equal(bIdle.active, false)
+  assert.equal(bIdle.sessionActiveRuntimeMs, 120_000)
+
+  // 5. Immediate stop on completion/cancel
+  const sessADone = makeSess({
+    key: 'codex:sess-a',
+    turnCount: 3,
+    activeRuntimeMs: 75_000,
+    priorActiveRuntimeMs: 50_000,
+    hasLogRunningSignal: false,
+    openTurnStartedAt: null,
+    openTurnIndex: null
+  })
+  const stopped = tracker.resolve(sessADone, { hostWorking: false, nowMs: t0 + 26_000 })
+  assert.equal(stopped.active, false)
+  assert.equal(stopped.activeTurnElapsedMs, null)
+  assert.equal(stopped.sessionActiveRuntimeMs, 75_000)
+
+  // 6. Plugin reload (brand-new tracker instance) without log start -> anchors cleanly to reload observation time
+  const reloadedTracker = new ActiveRuntimeTracker()
+  const reloadedObs = reloadedTracker.resolve(sessA, { hostWorking: true, nowMs: t0 + 100_000 })
+  assert.equal(reloadedObs.active, true)
+  assert.equal(reloadedObs.source, 'observed')
+  assert.equal(reloadedObs.startedAt, t0 + 100_000)
+  assert.equal(reloadedObs.activeTurnElapsedMs, 0)
+})
+
+test('v1.11.0 Runtime Status Bar: duration pill toggle, scope switching, presets, 64-char budget, tooltip coverage & worker persistence', async () => {
+  assert.ok(ALL_STATUS_BAR_SECTIONS.includes('duration'))
+  assert.ok(PRESET_STATUS_BAR_SECTIONS.full.includes('duration'))
+  assert.equal(PRESET_STATUS_BAR_SECTIONS.standard.includes('duration'), false)
+  assert.equal(PRESET_STATUS_BAR_SECTIONS.minimal.includes('duration'), false)
+
+  assert.equal(fmtRuntimeStatusBar(42_000), '42s')
+  assert.equal(fmtRuntimeStatusBar(84_000), '1m24s')
+  assert.equal(fmtRuntimeStatusBar(3_900_000), '1h05m')
+  assert.equal(fmtRuntimeStatusBar(null), '--')
+
+  const now = Date.UTC(2026, 11, 17, 14, 0, 0)
+  const sess: SessionMetrics = {
+    key: 'codex:sb-dur',
+    source: 'codex',
+    sessionId: 'sb-dur',
+    title: 'Runtime status bar test',
+    cwd: '/proj/runtime-test',
+    model: 'gpt-5.4-codex',
+    updatedAt: now - 10 * 60_000,
+    running: true,
+    turnCount: 12,
+    totals: { input: 240_000, cached: 640_000, cacheWrite: 0, output: 18_500, reasoning: 6_000, totalTokens: 898_500, cachePct: 73 },
+    latestTurn: {
+      turnIndex: 12,
+      startedAt: now - 84_000,
+      endedAt: now,
+      model: 'gpt-5.4-codex',
+      input: 40_000,
+      cached: 120_000,
+      cacheWrite: 0,
+      output: 2_500,
+      reasoning: 800,
+      ttftMs: 1_800,
+      genMs: 12_500,
+      durMs: 14_300,
+      wallMs: 84_000,
+      tps: 200.4,
+      live: true
+    },
+    latestContext: { input: 40_000, cached: 120_000, cacheWrite: 0, output: 2_500, reasoning: 800, totalTokens: 162_500, cachePct: 75 },
+    avgTps: 187.3,
+    avgTtftMs: 1_400,
+    activeRuntimeMs: 754_000, // 12m34s
+    priorActiveRuntimeMs: 670_000,
+    timedTurnCount: 12,
+    runtimeTurnCount: 12,
+    turns: []
+  }
+
+  const liveObserved: LiveRuntimeInfo = {
+    active: true,
+    source: 'observed',
+    turnIndex: 12,
+    startedAt: now - 84_000,
+    activeTurnElapsedMs: 84_000, // 1m24s
+    latestTurnWallMs: 84_000,
+    completedRuntimeMs: 670_000,
+    sessionActiveRuntimeMs: 754_000, // 12m34s
+    timedTurnCount: 12,
+    totalTurnCount: 12
+  }
+
+  // 1. Scope switching: session & context -> 12m34s; turn -> 1m24s
+  const sbSession = formatStatusBarText(sess, 'session', false, 'en', null, 'custom', ['tokens', 'speed', 'duration'], null, liveObserved)
+  const sbContext = formatStatusBarText(sess, 'context', false, 'en', null, 'custom', ['tokens', 'speed', 'duration'], null, liveObserved)
+  const sbTurn = formatStatusBarText(sess, 'turn', false, 'en', null, 'custom', ['tokens', 'speed', 'duration'], null, liveObserved)
+  assert.ok(sbSession.includes('12m34s'), `session scope expected 12m34s, got: ${sbSession}`)
+  assert.ok(sbContext.includes('12m34s'), `context scope expected 12m34s, got: ${sbContext}`)
+  assert.ok(sbTurn.includes('1m24s'), `turn scope expected 1m24s, got: ${sbTurn}`)
+
+  // 2. Toggle duration OFF removes it cleanly
+  const sbOff = formatStatusBarText(sess, 'session', false, 'en', null, 'custom', ['tokens', 'speed'], null, liveObserved)
+  assert.ok(!sbOff.includes('12m34s'), `Expected 12m34s omitted when duration OFF, got: ${sbOff}`)
+
+  // 3. All 7 sections + agent prefix + cold alert stays <= 64 chars AND preserves speed in both EN and ZH!
+  const coldHealth = computeCacheHealth(sess, { nowMs: now, cacheTtlMinutes: 5, compactRecommendK: 120 })
+  for (const lang of ['en', 'zh'] as const) {
+    const sbAll7 = formatStatusBarText(
+      sess,
+      'session',
+      true,
+      lang,
+      coldHealth,
+      'custom',
+      [...ALL_STATUS_BAR_SECTIONS],
+      null,
+      liveObserved
+    )
+    assert.ok(sbAll7.length <= STATUS_BAR_TEXT_MAX_LEN, `${lang} 7-section status bar exceeded 64 chars (${sbAll7.length}): ${sbAll7}`)
+    assert.match(sbAll7, /tok\/s|t\/s/, `${lang} 7-section status bar must preserve speed: ${sbAll7}`)
+    if (lang === 'en') assert.doesNotMatch(sbAll7, CJK_RE)
+
+    // 4. Hover tooltip ALWAYS includes runtime + Observed caveat even when status bar preset is 'minimal' (duration OFF)
+    const tip = buildStatusBarTooltip(
+      sess,
+      'session',
+      'workspace-recent',
+      'sidebar',
+      undefined,
+      lang,
+      coldHealth,
+      false,
+      null,
+      liveObserved
+    )
+    assert.ok(tip.length <= STATUS_BAR_TOOLTIP_MAX_LEN, `${lang} tooltip exceeded 256 chars (${tip.length}): ${tip}`)
+    assert.ok(tip.includes('12m34s') && tip.includes('1m24s'), `${lang} tooltip must include session + turn runtime: ${tip}`)
+    if (lang === 'en') {
+      assert.match(tip, /Active 12m34s/)
+      assert.match(tip, /This turn 1m24s/)
+      assert.match(tip, /Observed/i)
+      assert.doesNotMatch(tip, CJK_RE)
+    } else {
+      assert.match(tip, /累计 12m34s/)
+      assert.match(tip, /本轮 1m24s/)
+      assert.match(tip, /已观察/)
+    }
+  }
+
+  // 5. Worker RPC toggling duration ON/OFF updates settings & statusBar immediately
+  const settingsStore: Record<string, unknown> = {
+    language: 'en',
+    statusBarPreset: 'full',
+    statusBarSections: 'tokens,cache,reasoning,turns,ttft,speed,duration',
+    enableAntigravity: false,
+    enableClaude: false,
+    enableCodex: false,
+    enableOpenCode: false,
+    enableGemini: false,
+    enablePi: false,
+    enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
+  }
+  const rpcHandlers = new Map<string, (input: any) => Promise<any>>()
+  const mockOrca: any = {
+    api: { major: 1, minor: 10 },
+    settings: {
+      get: async () => ({ ...settingsStore }),
+      set: async (k: string, v: unknown) => {
+        settingsStore[k] = v
+      },
+      onDidChange: () => ({ dispose() {} })
+    },
+    panels: {
+      handle: (name: string, fn: (input: any) => Promise<any>) => {
+        rpcHandlers.set(name, fn)
+        return { dispose() {} }
+      },
+      post: () => undefined
+    },
+    commands: { register: () => ({ dispose() {} }) },
+    events: { on: () => ({ dispose() {} }) },
+    host: { has: () => false, call: async () => ({}) },
+    log: () => undefined
+  }
+  activate(mockOrca)
+  try {
+    const getState = rpcHandlers.get('getState')!
+    const setSections = rpcHandlers.get('setStatusBarSections')!
+    const initial = (await getState(undefined)) as MetricsStatePayload
+    assert.ok(initial.config.statusBarSections.includes('duration'))
+
+    const toggledOff = (await setSections({
+      preset: 'custom',
+      sections: ['tokens', 'cache', 'speed']
+    })) as MetricsStatePayload
+    assert.equal(toggledOff.config.statusBarSections.includes('duration'), false)
+    assert.equal(settingsStore.statusBarSections, 'tokens,cache,speed')
+
+    const toggledOn = (await setSections({
+      preset: 'custom',
+      sections: ['tokens', 'cache', 'speed', 'duration']
+    })) as MetricsStatePayload
+    assert.equal(toggledOn.config.statusBarSections.includes('duration'), true)
+    assert.equal(settingsStore.statusBarSections, 'tokens,cache,speed,duration')
+  } finally {
+    deactivate()
+  }
+})
+
+test('v1.11.0 Runtime UI: renders live ticking header, session active runtime with partial coverage, per-turn wallMs & pending live row in EN and ZH', async () => {
+  const now = Date.now()
+  const sess: SessionMetrics = {
+    key: 'codex:ui-runtime',
+    source: 'codex',
+    sessionId: 'ui-runtime',
+    title: 'Runtime UI check',
+    cwd: '/proj/ui',
+    model: 'gpt-5.4',
+    updatedAt: now - 10_000,
+    running: true,
+    turnCount: 3,
+    totals: { input: 50_000, cached: 120_000, cacheWrite: 0, output: 4_000, reasoning: 0, totalTokens: 174_000, cachePct: 71 },
+    latestTurn: {
+      turnIndex: 3,
+      startedAt: now - 135_000,
+      endedAt: now - 10_000,
+      model: 'gpt-5.4',
+      input: 20_000,
+      cached: 50_000,
+      cacheWrite: 0,
+      output: 1_500,
+      reasoning: 0,
+      ttftMs: 1_100,
+      genMs: 10_000,
+      durMs: 11_100,
+      wallMs: 135_000, // 2m 15s
+      tps: 150,
+      live: false
+    },
+    latestContext: { input: 20_000, cached: 50_000, cacheWrite: 0, output: 1_500, reasoning: 0, totalTokens: 71_500, cachePct: 71 },
+    avgTps: 150,
+    avgTtftMs: 1_100,
+    activeRuntimeMs: 187_500, // 3m 07s
+    priorActiveRuntimeMs: 52_500,
+    timedTurnCount: 2,
+    runtimeTurnCount: 3,
+    turns: [
+      {
+        turnIndex: 3,
+        startedAt: now - 145_000,
+        endedAt: now - 10_000,
+        model: 'gpt-5.4',
+        input: 20_000,
+        cached: 50_000,
+        cacheWrite: 0,
+        output: 1_500,
+        reasoning: 0,
+        ttftMs: 1_100,
+        genMs: 10_000,
+        durMs: 11_100,
+        wallMs: 135_000, // 2m 15s
+        tps: 150,
+        live: false
+      },
+      {
+        turnIndex: 2,
+        startedAt: now - 300_000,
+        endedAt: now - 300_000,
+        model: 'gpt-5.4',
+        input: 15_000,
+        cached: 40_000,
+        cacheWrite: 0,
+        output: 1_200,
+        reasoning: 0,
+        ttftMs: null,
+        genMs: null,
+        durMs: null,
+        wallMs: null, // unavailable -> '—'
+        tps: null,
+        live: false
+      },
+      {
+        turnIndex: 1,
+        startedAt: now - 500_000,
+        endedAt: now - 447_500,
+        model: 'gpt-5.4',
+        input: 15_000,
+        cached: 30_000,
+        cacheWrite: 0,
+        output: 1_300,
+        reasoning: 0,
+        ttftMs: 900,
+        genMs: 8_000,
+        durMs: 8_900,
+        wallMs: 52_500, // 52.5s
+        tps: 162.5,
+        live: false
+      }
+    ]
+  }
+
+  for (const lang of ['en', 'zh'] as const) {
+    const h = createPanelHarness({ lang })
+    try {
+      const liveState: MetricsStatePayload = {
+        updatedAt: now,
+        config: {
+          clickOpenMode: 'sidebar',
+          defaultPanelTab: 'live',
+          popoverAutoClose: true,
+          tokenScope: 'session',
+          statusBarPreset: 'full',
+          statusBarSections: [...ALL_STATUS_BAR_SECTIONS],
+          panelTheme: 'dark',
+          language: lang,
+          showAgentPrefix: false,
+          pollIntervalSec: 3,
+          enableCacheExpiryWarning: true,
+          cacheTtlMinutes: 5,
+          compactRecommendK: 120,
+          opencodeDbPath: '',
+          piSessionsPath: '',
+          hermesStatePath: '',
+          customModelRates: '',
+          enabledSources: {}
+        },
+        resolvedLanguage: lang,
+        selectedKey: sess.key,
+        pinnedKey: null,
+        followMode: 'workspace-recent',
+        active: sess,
+        liveRuntime: {
+          active: true,
+          source: 'observed',
+          turnIndex: 4, // pending live turn #4 (not yet flushed to sess.turns!)
+          startedAt: now - 84_000,
+          activeTurnElapsedMs: 84_000, // 01:24
+          latestTurnWallMs: 135_000,
+          completedRuntimeMs: 187_500,
+          sessionActiveRuntimeMs: 271_500, // 4m 31s
+          timedTurnCount: 2,
+          totalTurnCount: 3
+        },
+        sessions: [sess],
+        statusBarText: '174k',
+        statusBarTone: 'neutral'
+      }
+
+      h.ui.render(liveState, { immediate: true })
+
+      // 1. Live top-right header shows live turn stopwatch + Observed caveat
+      const updatedText = h.getEl('updatedAt').textContent
+      assert.equal(h.getEl('updatedAt').classList.contains('is-live-timer'), true)
+      assert.ok(updatedText.includes('01:24'), `Expected 01:24 in header, got: ${updatedText}`)
+      if (lang === 'en') {
+        assert.match(updatedText, /This turn 01:24.*Observed/)
+        assert.doesNotMatch(updatedText, CJK_RE)
+      } else {
+        assert.match(updatedText, /本轮 01:24.*已观察/)
+      }
+
+      // 2. Session subtitle shows cumulative active runtime + partial coverage (3/4 including live turn #4)
+      const sessRuntimeText = h.getEl('sessionRuntime').textContent
+      const sessRuntimeTitle = h.getEl('sessionRuntime').title
+      assert.equal(h.getEl('sessionRuntime').style.display, 'block')
+      assert.ok(sessRuntimeText.includes('4m 31s'), `Expected 4m 31s in subtitle, got: ${sessRuntimeText}`)
+      assert.ok(sessRuntimeText.includes('3/4'), `Expected partial coverage 3/4, got: ${sessRuntimeText}`)
+      if (lang === 'en') {
+        assert.match(sessRuntimeText, /Active 4m 31s/)
+        assert.doesNotMatch(sessRuntimeText, CJK_RE)
+        assert.doesNotMatch(sessRuntimeTitle, CJK_RE)
+      } else {
+        assert.match(sessRuntimeText, /累计 4m 31s/)
+      }
+
+      // 3. Hero bar duration metric visible when duration section is active
+      assert.equal(h.getEl('mDuration').style.display, 'inline-block')
+      assert.equal(h.getEl('mDuration').textContent, '4m31s')
+
+      // 4. Turn list has 4 rows: pending live #4 + #3 (2m 15s) + #2 (—) + #1 (52.5s)
+      const rows = h.getEl('turnList').children
+      assert.equal(rows.length, 4)
+      assert.equal(rows[0]._refs.idxText.textContent, '#4')
+      assert.equal(rows[0]._refs.wallSpan.textContent, '1m 24s')
+      assert.equal(rows[1]._refs.idxText.textContent, '#3')
+      assert.equal(rows[1]._refs.wallSpan.textContent, '2m 15s')
+      assert.equal(rows[2]._refs.idxText.textContent, '#2')
+      assert.equal(rows[2]._refs.wallSpan.textContent, '—')
+      assert.equal(rows[3]._refs.idxText.textContent, '#1')
+      assert.equal(rows[3]._refs.wallSpan.textContent, '52.5s')
+      if (lang === 'en') {
+        for (const r of rows) {
+          assert.doesNotMatch(r._refs.wallSpan.title || '', CJK_RE)
+          assert.doesNotMatch(r._refs.tokVal.textContent || '', CJK_RE)
+          assert.doesNotMatch(r._refs.cacheSpan.textContent || '', CJK_RE)
+        }
+      }
+
+      // 5. Stop immediately when finished -> #updatedAt drops is-live-timer, pending row #4 disappears
+      const doneState: MetricsStatePayload = {
+        ...liveState,
+        active: { ...sess, running: false },
+        liveRuntime: {
+          active: false,
+          source: null,
+          turnIndex: 3,
+          startedAt: null,
+          activeTurnElapsedMs: null,
+          latestTurnWallMs: 135_000,
+          completedRuntimeMs: 187_500,
+          sessionActiveRuntimeMs: 187_500,
+          timedTurnCount: 2,
+          totalTurnCount: 3
+        }
+      }
+      h.ui.render(doneState, { immediate: true })
+      assert.equal(h.getEl('updatedAt').classList.contains('is-live-timer'), false)
+      assert.equal(h.getEl('turnList').children.length, 3)
+      assert.equal(h.getEl('mDuration').textContent, '3m07s')
+    } finally {
+      h.dispose()
+    }
   }
 })
 

@@ -66,6 +66,8 @@
       <div class="seg-val" id="mTtft">TTFT --</div>
       <span class="vsep"></span>
       <div class="seg-val" id="mTps">-- tok/s</div>
+      <span class="vsep" id="mDurationSep" style="display:none"></span>
+      <div class="seg-val" id="mDuration" style="display:none">--</div>
     </section>
     <div class="settings-notice" id="settingsNotice" role="alert" style="display:none"></div>
 
@@ -332,6 +334,7 @@
             <button type="button" class="section-pill on" data-section="turns" data-i18n="secTurns" aria-pressed="true">Turns</button>
             <button type="button" class="section-pill on" data-section="ttft" data-i18n="secTtft" aria-pressed="true">TTFT</button>
             <button type="button" class="section-pill on" data-section="speed" data-i18n="secSpeed" aria-pressed="true">Speed</button>
+            <button type="button" class="section-pill on" data-section="duration" data-i18n="secDuration" aria-pressed="true">Runtime</button>
           </div>
         </div>
       </section>
@@ -342,9 +345,10 @@
           <span class="agent-pill" id="agentPill">--</span>
           <span class="model-name" id="modelName">--</span>
           <span class="spacer"></span>
-          <span class="muted" id="updatedAt">--</span>
+          <span class="muted session-updated" id="updatedAt">--</span>
         </div>
         <div class="session-title" id="sessionTitle">Waiting for session data…</div>
+        <div class="session-runtime muted" id="sessionRuntime" style="display:none"></div>
         <div class="session-cwd muted" id="sessionCwd"></div>
         <div class="ctx-window-row" id="contextWindowRow" style="display:none">
           <div class="ctx-window-top">

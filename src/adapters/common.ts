@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 import { annotateCacheExpiryTurns } from '../cache-health.ts'
+import { MAX_TURN_WALL_MS, mergeTimeIntervalsMs } from '../runtime.ts'
 import {
   ALL_SOURCES,
   calcCachePct,
@@ -33,9 +34,23 @@ export interface RawStep {
   ttftMs?: number | null
   durMs?: number | null
   genMs?: number | null
+  /** Genuine recorded wall-clock start epoch ms for this step (overrides startedAt for wallMs when present). */
+  wallStartedAt?: number
+  /** Genuine recorded wall-clock end epoch ms for this step (overrides endedAt for wallMs when present). */
+  wallEndedAt?: number
+  /** Explicit logged step duration (e.g. OMP msg.duration or ZCode duration_ms) usable as wallMs if timestamps are equal. */
+  explicitWallMs?: number | null
+  /** True when timestamps are extrapolated, unfinished fallback, or synthetic — excludes step from wallMs. */
+  unreliableWallTime?: boolean
   live?: boolean
   /** Optional explicit turn count represented by a collapsed single-day aggregate step. */
   representedTurns?: number
+}
+
+export interface TurnWallBound {
+  startedAt?: number
+  endedAt?: number
+  unreliable?: boolean
 }
 
 export function defaultHomeDir(): string {
@@ -1729,6 +1744,14 @@ export function buildSessionMetrics(params: {
   extraSessionTotals?: ExtraSessionTotals
   /** True when synthetic/aggregate steps cannot be reliably attributed to a single real date and model. */
   unattributableSteps?: boolean
+  /** Optional explicit per-turn wall-clock start/end bounds (e.g. DSH turn/start & turn/end, user prompt -> final reply). */
+  turnWallBounds?: ReadonlyMap<number, TurnWallBound>
+  /** Verified log start epoch ms for an open/in-progress turn (never populated from a completed turn). */
+  openTurnStartedAt?: number
+  /** Turn index corresponding to openTurnStartedAt. */
+  openTurnIndex?: number
+  /** True only when the adapter log explicitly indicates an unclosed/in-progress turn. */
+  hasLogRunningSignal?: boolean
 }): SessionMetrics | null {
   const { steps } = params
   if (!steps.length && params.turnCount <= 0) return null
@@ -1763,6 +1786,12 @@ export function buildSessionMetrics(params: {
   >()
   let sessionTimedOut = 0
   let sessionTimedGenMs = 0
+  const syntheticSession = params.hasMeasuredContext === false || params.unattributableSteps === true
+  const completedTurnWalls: Array<{
+    turnIndex: number
+    interval?: [number, number]
+    unanchoredMs?: number
+  }> = []
 
   for (const tidx of sortedTurnNums) {
     const grp = byTurn.get(tidx) || []
@@ -1850,6 +1879,63 @@ export function buildSessionMetrics(params: {
       timedOut: tps != null ? timedOut : 0,
       timedGenMs: tps != null ? timedGenMs : 0
     })
+    let wallMs: number | null = null
+    if (!syntheticSession && !live) {
+      const bound = params.turnWallBounds?.get(tidx)
+      if (!bound?.unreliable) {
+        let minStepWallStart = 0
+        let maxStepWallEnd = 0
+        let sumExplicitWallMs = 0
+        let reliableStepCount = 0
+        for (const s of grp) {
+          if (s.unreliableWallTime) continue
+          reliableStepCount++
+          const ws = typeof s.wallStartedAt === 'number' && s.wallStartedAt > 0 ? s.wallStartedAt : s.startedAt
+          const we = typeof s.wallEndedAt === 'number' && s.wallEndedAt > 0 ? s.wallEndedAt : s.endedAt
+          if (ws > 0 && (minStepWallStart === 0 || ws < minStepWallStart)) minStepWallStart = ws
+          if (we > maxStepWallEnd) maxStepWallEnd = we
+          if (
+            typeof s.explicitWallMs === 'number' &&
+            Number.isFinite(s.explicitWallMs) &&
+            s.explicitWallMs > 0
+          ) {
+            sumExplicitWallMs += s.explicitWallMs
+          }
+        }
+        const boundStart = typeof bound?.startedAt === 'number' && bound.startedAt > 0 ? bound.startedAt : 0
+        const boundEnd = typeof bound?.endedAt === 'number' && bound.endedAt > 0 ? bound.endedAt : 0
+        let wallStart = 0
+        if (boundStart > 0 && minStepWallStart > 0) {
+          wallStart = Math.min(boundStart, minStepWallStart)
+        } else {
+          wallStart = boundStart || minStepWallStart
+        }
+        let wallEnd = 0
+        if (boundEnd > 0 && maxStepWallEnd > 0) {
+          wallEnd = Math.max(boundEnd, maxStepWallEnd)
+        } else {
+          wallEnd = boundEnd || maxStepWallEnd
+        }
+
+        if (
+          (reliableStepCount > 0 || (boundStart > 0 && boundEnd > 0)) &&
+          wallStart > 0 &&
+          wallEnd > wallStart &&
+          wallEnd - wallStart <= MAX_TURN_WALL_MS
+        ) {
+          wallMs = Math.round(wallEnd - wallStart)
+          completedTurnWalls.push({ turnIndex: tidx, interval: [wallStart, wallEnd] })
+        } else if (
+          reliableStepCount > 0 &&
+          sumExplicitWallMs > 0 &&
+          sumExplicitWallMs <= MAX_TURN_WALL_MS
+        ) {
+          wallMs = Math.round(sumExplicitWallMs)
+          completedTurnWalls.push({ turnIndex: tidx, unanchoredMs: wallMs })
+        }
+      }
+    }
+
     turns.push({
       turnIndex: tidx,
       startedAt,
@@ -1865,6 +1951,7 @@ export function buildSessionMetrics(params: {
       ttftMs: firstTtft,
       genMs: timedGenMs > 0 ? timedGenMs : sumGenMs > 0 ? sumGenMs : null,
       durMs: sumDurMs > 0 ? sumDurMs : null,
+      wallMs,
       tps,
       live,
       entryInput,
@@ -1873,6 +1960,30 @@ export function buildSessionMetrics(params: {
       ...(endContextTokens !== undefined ? { endContextTokens } : { endContextMeasured: false })
     })
   }
+
+  // Aggregate active runtime across ALL completed reliable turns BEFORE truncating `turns` to 30.
+  const timedTurnCount = completedTurnWalls.length
+  const allIntervals: Array<[number, number]> = []
+  let allUnanchoredMs = 0
+  for (const w of completedTurnWalls) {
+    if (w.interval) allIntervals.push(w.interval)
+    else if (w.unanchoredMs) allUnanchoredMs += w.unanchoredMs
+  }
+  const activeRuntimeMs =
+    timedTurnCount > 0 ? mergeTimeIntervalsMs(allIntervals) + Math.round(allUnanchoredMs) : null
+
+  const latestTurnIdx = turns.length > 0 ? turns[turns.length - 1].turnIndex : 0
+  const priorIntervals: Array<[number, number]> = []
+  let priorUnanchoredMs = 0
+  let priorTimedCount = 0
+  for (const w of completedTurnWalls) {
+    if (w.turnIndex >= latestTurnIdx) continue
+    priorTimedCount++
+    if (w.interval) priorIntervals.push(w.interval)
+    else if (w.unanchoredMs) priorUnanchoredMs += w.unanchoredMs
+  }
+  const priorActiveRuntimeMs =
+    priorTimedCount > 0 ? mergeTimeIntervalsMs(priorIntervals) + Math.round(priorUnanchoredMs) : null
 
   if (!params.skipCacheExpiryDetection) {
     annotateCacheExpiryTurns(turns)
@@ -1905,7 +2016,7 @@ export function buildSessionMetrics(params: {
       : null
 
   const turnsNewestFirst = [...turns].reverse().slice(0, 30)
-  const effectiveTurnCount = Math.max(params.turnCount, turns.length)
+  const effectiveTurnCount = Math.max(params.turnCount || 0, turns.length)
 
   const extra = params.extraSessionTotals
   const extraIn = Math.max(0, Number(extra?.input || 0))
@@ -2194,6 +2305,15 @@ export function buildSessionMetrics(params: {
     usageBuckets,
     ...(hasUnattributed ? { unattributedUsage: unattr } : {}),
     ...(loggedContextWindow !== undefined ? { contextWindowTokens: loggedContextWindow } : {}),
-    ...(params.hasMeasuredContext === false ? { hasMeasuredContext: false } : {})
+    ...(params.hasMeasuredContext === false ? { hasMeasuredContext: false } : {}),
+    activeRuntimeMs,
+    priorActiveRuntimeMs,
+    timedTurnCount,
+    runtimeTurnCount: effectiveTurnCount,
+    ...(params.openTurnStartedAt && params.openTurnStartedAt > 0
+      ? { openTurnStartedAt: params.openTurnStartedAt }
+      : {}),
+    ...(params.openTurnIndex && params.openTurnIndex > 0 ? { openTurnIndex: params.openTurnIndex } : {}),
+    ...(params.hasLogRunningSignal ? { hasLogRunningSignal: true } : {})
   }
 }

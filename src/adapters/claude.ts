@@ -17,7 +17,8 @@ import {
   rootsCacheKey,
   selectPriorityFiles,
   type AdapterPriorityInput,
-  type RawStep
+  type RawStep,
+  type TurnWallBound
 } from './common.ts'
 
 function extractUserText(content: unknown): string | null {
@@ -61,6 +62,7 @@ interface ClaudeParseState {
   lastReqId: string
   lastReqModel?: string
   reqById: Map<string, { ts: number; model?: string }>
+  turnUserTs: Map<number, number>
   groups: Map<string, GroupAcc>
 }
 
@@ -73,6 +75,7 @@ function createClaudeState(filePath: string): ClaudeParseState {
     lastReqTs: 0,
     lastReqId: '',
     reqById: new Map(),
+    turnUserTs: new Map(),
     groups: new Map()
   }
 }
@@ -81,6 +84,7 @@ function cloneClaudeState(state: ClaudeParseState): ClaudeParseState {
   return {
     ...state,
     reqById: new Map(state.reqById),
+    turnUserTs: new Map(state.turnUserTs),
     groups: new Map([...state.groups.entries()].map(([k, v]) => [k, { ...v }]))
   }
 }
@@ -141,6 +145,7 @@ function feedClaudeLine(state: ClaudeParseState, line: string): void {
       const userText = extractUserText(msg?.content)
       if (userText) {
         state.turnCount++
+        if (ts > 0) state.turnUserTs.set(state.turnCount, ts)
         if (!state.title && userText !== '用户消息') {
           const cleaned = extractCleanTitleFromParts(
             msg?.content,
@@ -234,10 +239,16 @@ function createClaudeFamilyCache(source: AgentSource, fallbackLabel: string) {
         const ttftMs =
           hasStreamSpan && g.startTs && g.firstTs >= g.startTs ? g.firstTs - g.startTs : null
         const genMs = hasStreamSpan ? chunkSpan : durMs
+        const wallEnd = Math.max(g.firstTs, g.lastTs)
+        const wallStart = g.startTs || (g.lastTs > g.firstTs ? g.firstTs : 0)
+        const hasStepWall = wallStart > 0 && wallEnd > wallStart
         return {
           turnIndex: g.turnIndex,
           startedAt: g.startTs || g.firstTs,
-          endedAt: Math.max(g.firstTs, g.lastTs),
+          endedAt: wallEnd,
+          wallStartedAt: hasStepWall ? wallStart : undefined,
+          wallEndedAt: wallEnd > 0 ? wallEnd : undefined,
+          unreliableWallTime: !hasStepWall && !(state.turnUserTs.get(g.turnIndex) && wallEnd > (state.turnUserTs.get(g.turnIndex) || 0)),
           model: g.model,
           input: g.input,
           cached: g.cached,
@@ -249,6 +260,14 @@ function createClaudeFamilyCache(source: AgentSource, fallbackLabel: string) {
           genMs
         }
       })
+      const turnWallBounds = new Map<number, TurnWallBound>()
+      for (const [tNum, uTs] of state.turnUserTs.entries()) {
+        if (uTs > 0) turnWallBounds.set(tNum, { startedAt: uTs })
+      }
+      const lastStepTurnIdx = steps.length > 0 ? steps[steps.length - 1].turnIndex : 0
+      const pendingUserTs = state.turnCount > lastStepTurnIdx ? state.turnUserTs.get(state.turnCount) || 0 : 0
+      const nowMs = Date.now()
+      const logOpen = pendingUserTs > 0 && nowMs - pendingUserTs < 120_000
       const updatedAt = resolveEffectiveUpdatedAt(steps, mtimeMs, state.lastEventTs)
       return buildSessionMetrics({
         source,
@@ -261,13 +280,31 @@ function createClaudeFamilyCache(source: AgentSource, fallbackLabel: string) {
         cwd: state.cwd,
         branch: state.branch,
         updatedAt,
-        running: Date.now() - updatedAt < 8000,
+        running: nowMs - updatedAt < 8000 || logOpen,
         turnCount: state.turnCount,
-        steps
+        steps,
+        turnWallBounds,
+        openTurnStartedAt: logOpen ? pendingUserTs : 0,
+        openTurnIndex: logOpen ? state.turnCount : 0,
+        hasLogRunningSignal: logOpen
       })
     },
-    refreshHit: (session) =>
-      cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 8000 : undefined)
+    refreshHit: (session) => {
+      if (!session) return null
+      const nowMs = Date.now()
+      const logOpen = Boolean(
+        session.hasLogRunningSignal &&
+          session.openTurnStartedAt &&
+          nowMs - session.openTurnStartedAt < 120_000
+      )
+      const copy = cloneSessionMetrics(session, nowMs - session.updatedAt < 8000 || logOpen)!
+      if (!logOpen) {
+        copy.hasLogRunningSignal = false
+        delete copy.openTurnStartedAt
+        delete copy.openTurnIndex
+      }
+      return copy
+    }
   })
 }
 

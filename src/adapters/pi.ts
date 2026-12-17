@@ -18,7 +18,8 @@ import {
   rootsCacheKey,
   selectPriorityFiles,
   type AdapterPriorityInput,
-  type RawStep
+  type RawStep,
+  type TurnWallBound
 } from './common.ts'
 
 export function defaultPiSessionsRoot(homeDir = defaultHomeDir(), override?: string): string {
@@ -102,14 +103,18 @@ interface PiParseState {
   lastEventTs: number
   prevUserTs: number
   prevStepTs: number
+  prevStepTurnIndex: number
   openTurnActivityMs: number
+  openTurnStartMs: number
   openTurnIndex: number
+  turnUserTs: Map<number, number>
   steps: RawStep[]
 }
 
 interface PiCacheResult {
   session: SessionMetrics | null
   openTurnActivityMs: number
+  openTurnStartMs: number
   openTurnIndex: number
 }
 
@@ -128,8 +133,11 @@ function createPiState(filePath: string): PiParseState {
     lastEventTs: 0,
     prevUserTs: 0,
     prevStepTs: 0,
+    prevStepTurnIndex: 0,
     openTurnActivityMs: 0,
+    openTurnStartMs: 0,
     openTurnIndex: 0,
+    turnUserTs: new Map<number, number>(),
     steps: []
   }
 }
@@ -138,6 +146,7 @@ function clonePiState(state: PiParseState): PiParseState {
   return {
     ...state,
     aliases: [...state.aliases],
+    turnUserTs: new Map(state.turnUserTs),
     steps: [...state.steps]
   }
 }
@@ -156,6 +165,14 @@ function hydratePiResult(cached: PiCacheResult | null, nowMs = Date.now()): Sess
   const openActive = cached.openTurnActivityMs > 0 && nowMs - cached.openTurnActivityMs < 120_000
   const running = isPiSessionRunning(cached.session.updatedAt, cached.openTurnActivityMs, nowMs)
   const copy = cloneSessionMetrics(cached.session, running)!
+  copy.hasLogRunningSignal = openActive
+  if (openActive && cached.openTurnStartMs > 0) {
+    copy.openTurnStartedAt = cached.openTurnStartMs
+    copy.openTurnIndex = cached.openTurnIndex
+  } else {
+    delete copy.openTurnStartedAt
+    delete copy.openTurnIndex
+  }
   if (copy.latestTurn) {
     const isLatestTurnLive = Boolean(openActive && copy.latestTurn.turnIndex === cached.openTurnIndex)
     copy.latestTurn.live = isLatestTurnLive
@@ -224,7 +241,10 @@ function feedPiLine(state: PiParseState, line: string): void {
     if (endTs > 0) {
       state.prevUserTs = endTs
       state.prevStepTs = endTs
+      state.prevStepTurnIndex = state.turnCount
+      state.turnUserTs.set(state.turnCount, endTs)
       state.openTurnActivityMs = endTs
+      state.openTurnStartMs = endTs
       state.openTurnIndex = state.turnCount
     }
     return
@@ -232,9 +252,14 @@ function feedPiLine(state: PiParseState, line: string): void {
 
   if (role === 'toolResult' || role === 'tool' || role === 'bashExecution') {
     if (endTs > 0) {
+      const tIdx = Math.max(1, state.turnCount)
       state.prevStepTs = endTs
+      state.prevStepTurnIndex = tIdx
       state.openTurnActivityMs = endTs
-      state.openTurnIndex = Math.max(1, state.turnCount)
+      state.openTurnIndex = tIdx
+      if (state.openTurnStartMs <= 0) {
+        state.openTurnStartMs = state.turnUserTs.get(tIdx) || endTs
+      }
     }
     return
   }
@@ -309,17 +334,36 @@ function feedPiLine(state: PiParseState, line: string): void {
     if (endTs > 0) {
       state.openTurnActivityMs = endTs
       state.openTurnIndex = turnIdx
+      if (state.openTurnStartMs <= 0) {
+        state.openTurnStartMs = state.turnUserTs.get(turnIdx) || (msgTs > 0 ? msgTs : endTs)
+      }
     }
   } else {
     state.openTurnActivityMs = 0
+    state.openTurnStartMs = 0
     state.openTurnIndex = 0
   }
 
   if (input + cached + output > 0) {
+    // Only use genuine recorded timestamps (never extrapolated endTs - durMs) for wallMs;
+    // explicit msg.duration/durationMs is genuine logged timing if timestamps are equal.
+    const genuineWallStart =
+      msgTs > 0 && endTs > msgTs
+        ? msgTs
+        : state.prevStepTs > 0 && state.prevStepTurnIndex === turnIdx && endTs > state.prevStepTs
+          ? state.prevStepTs
+          : 0
+    const genuineWallEnd = endTs > 0 ? endTs : 0
+    const hasGenuineSpan = genuineWallStart > 0 && genuineWallEnd > genuineWallStart
+    const hasExplicitDur = explicitDurMs != null && explicitDurMs > 0
     state.steps.push({
       turnIndex: turnIdx,
       startedAt: stepStartTs,
       endedAt: endTs,
+      wallStartedAt: hasGenuineSpan ? genuineWallStart : undefined,
+      wallEndedAt: hasGenuineSpan ? genuineWallEnd : undefined,
+      explicitWallMs: hasExplicitDur ? explicitDurMs : null,
+      unreliableWallTime: !hasGenuineSpan && !hasExplicitDur,
       model: mModel,
       input,
       cached,
@@ -333,6 +377,7 @@ function feedPiLine(state: PiParseState, line: string): void {
 
   if (endTs > 0) {
     state.prevStepTs = endTs
+    state.prevStepTurnIndex = turnIdx
   }
 }
 
@@ -343,6 +388,12 @@ function createPiFamilyCache(source: AgentSource, fallbackLabel: string) {
     cloneState: clonePiState,
     feedLine: feedPiLine,
     buildResult: (state, _filePath, mtimeMs) => {
+      const turnWallBounds = new Map<number, TurnWallBound>()
+      for (const [tNum, uTs] of state.turnUserTs.entries()) {
+        if (uTs > 0) turnWallBounds.set(tNum, { startedAt: uTs })
+      }
+      const nowMs = Date.now()
+      const logOpen = state.openTurnActivityMs > 0 && nowMs - state.openTurnActivityMs < 120_000
       const updatedAt = resolveEffectiveUpdatedAt(state.steps, mtimeMs, state.lastEventTs)
       const session = buildSessionMetrics({
         source,
@@ -352,13 +403,18 @@ function createPiFamilyCache(source: AgentSource, fallbackLabel: string) {
         cwd: state.cwd,
         model: state.model,
         updatedAt,
-        running: isPiSessionRunning(updatedAt, state.openTurnActivityMs),
+        running: isPiSessionRunning(updatedAt, state.openTurnActivityMs, nowMs),
         turnCount: state.turnCount,
-        steps: state.steps
+        steps: state.steps,
+        turnWallBounds,
+        openTurnStartedAt: logOpen ? state.openTurnStartMs : 0,
+        openTurnIndex: logOpen ? state.openTurnIndex : 0,
+        hasLogRunningSignal: logOpen
       })
       return {
         session,
         openTurnActivityMs: state.openTurnActivityMs,
+        openTurnStartMs: state.openTurnStartMs,
         openTurnIndex: state.openTurnIndex
       }
     }

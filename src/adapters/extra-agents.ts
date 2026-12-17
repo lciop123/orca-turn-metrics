@@ -19,7 +19,8 @@ import {
   selectPriorityFiles,
   statSafe,
   type AdapterPriorityInput,
-  type RawStep
+  type RawStep,
+  type TurnWallBound
 } from './common.ts'
 
 function parseTimestampAny(v: unknown): number {
@@ -123,6 +124,7 @@ export function parseKimiStateFile(statePath: string, mtimeMs: number): SessionM
     parseTimestampAny(stateDoc.createdAt)
   )
   let prevTs = parseTimestampAny(stateDoc.createdAt)
+  const turnUserTs = new Map<number, number>()
   const steps: RawStep[] = []
 
   const isInjectedSystemReminderContent = (content: unknown): boolean => {
@@ -157,7 +159,8 @@ export function parseKimiStateFile(statePath: string, mtimeMs: number): SessionM
         } catch {
           continue
         }
-        const ts = parseTimestampAny(row.timestamp ?? row.time) || lastEventTs
+        const rawTs = parseTimestampAny(row.timestamp ?? row.time)
+        const ts = rawTs || lastEventTs
         if (ts > lastEventTs) lastEventTs = ts
         if (row.type === 'config.update') {
           const m = normalizeModelName(typeof row.modelAlias === 'string' ? row.modelAlias : '')
@@ -177,6 +180,7 @@ export function parseKimiStateFile(statePath: string, mtimeMs: number): SessionM
             seenPromptIds.add(row.promptId.trim())
           }
           turnCount++
+          if (rawTs > 0) turnUserTs.set(turnCount, rawTs)
           if (!title) {
             const cleaned = extractCleanTitleFromParts(row.input)
             if (cleaned) title = cleaned
@@ -197,6 +201,7 @@ export function parseKimiStateFile(statePath: string, mtimeMs: number): SessionM
             const msgId = typeof msg.id === 'string' ? msg.id.trim() : ''
             if (sawTurnPrompt || (msgId && seenPromptIds.has(msgId))) continue
             turnCount++
+            if (rawTs > 0) turnUserTs.set(turnCount, rawTs)
             if (!title) {
               const cleaned = extractCleanTitleFromParts(msg.content)
               if (cleaned) title = cleaned
@@ -222,10 +227,16 @@ export function parseKimiStateFile(statePath: string, mtimeMs: number): SessionM
           const output = Math.max(Math.max(0, Number(u.output ?? u.output_tokens ?? 0)), reasoning)
           if (input + cached + cacheWrite + output > 0) {
             const durMs = prevTs > 0 && ts > prevTs && ts - prevTs < 600_000 ? ts - prevTs : null
+            const turnIdx = Math.max(1, turnCount)
+            const uStart = turnUserTs.get(turnIdx) || 0
+            const hasReliableWall = rawTs > 0 && ((prevTs > 0 && rawTs > prevTs) || (uStart > 0 && rawTs > uStart))
             steps.push({
-              turnIndex: Math.max(1, turnCount),
+              turnIndex: turnIdx,
               startedAt: prevTs || ts,
               endedAt: ts,
+              wallStartedAt: hasReliableWall ? (prevTs > 0 && rawTs > prevTs ? prevTs : uStart) : undefined,
+              wallEndedAt: rawTs > 0 ? rawTs : undefined,
+              unreliableWallTime: !hasReliableWall,
               model: m,
               input,
               cached,
@@ -244,6 +255,10 @@ export function parseKimiStateFile(statePath: string, mtimeMs: number): SessionM
     }
   }
 
+  const turnWallBounds = new Map<number, TurnWallBound>()
+  for (const [tNum, uTs] of turnUserTs.entries()) {
+    if (uTs > 0) turnWallBounds.set(tNum, { startedAt: uTs })
+  }
   const updatedAt = resolveEffectiveUpdatedAt(
     steps,
     Math.max(mtimeMs, st.mtimeMs, wireSt?.mtimeMs || 0),
@@ -258,7 +273,8 @@ export function parseKimiStateFile(statePath: string, mtimeMs: number): SessionM
     updatedAt,
     running: Date.now() - updatedAt < 8000,
     turnCount,
-    steps
+    steps,
+    turnWallBounds
   })
 
   kimiCache.set(statePath, { sig, session })
@@ -360,6 +376,7 @@ export function parseMuseFile(filePath: string, mtimeMs: number): SessionMetrics
   let turnCount = 0
   let lastEventTs = 0
   let prevUserTs = 0
+  const turnUserTs = new Map<number, number>()
   const steps: RawStep[] = []
 
   const processRecord = (rec: Record<string, unknown>) => {
@@ -417,7 +434,10 @@ export function parseMuseFile(filePath: string, mtimeMs: number): SessionMetrics
     }
     if (pType === 'runtime.user_intent.accepted') {
       turnCount++
-      if (ts > 0) prevUserTs = ts
+      if (ts > 0) {
+        prevUserTs = ts
+        turnUserTs.set(turnCount, ts)
+      }
       if (!title) {
         const cleaned =
           extractCleanTitleFromParts(payload.refill_blocks) ||
@@ -436,7 +456,10 @@ export function parseMuseFile(filePath: string, mtimeMs: number): SessionMetrics
         : {}) as Record<string, unknown>
       if (ev.kind === 'started') {
         if (turnCount === 0) turnCount = 1
-        if (ts > 0) prevUserTs = ts
+        if (ts > 0) {
+          prevUserTs = ts
+          if (!turnUserTs.has(turnCount)) turnUserTs.set(turnCount, ts)
+        }
         if (!title && typeof ev.prompt === 'string') {
           const cleaned = extractCleanSessionTitle(ev.prompt)
           if (cleaned) title = cleaned
@@ -456,10 +479,16 @@ export function parseMuseFile(filePath: string, mtimeMs: number): SessionMetrics
         const input = rawIn >= cached + cacheWrite ? Math.max(0, rawIn - cached - cacheWrite) : rawIn
         if (input + cached + cacheWrite + output > 0) {
           const durMs = prevUserTs > 0 && ts > prevUserTs && ts - prevUserTs < 600_000 ? ts - prevUserTs : null
+          const turnIdx = Math.max(1, turnCount)
+          const uStart = turnUserTs.get(turnIdx) || 0
+          const hasReliableWall = ts > 0 && ((prevUserTs > 0 && ts > prevUserTs) || (uStart > 0 && ts > uStart))
           steps.push({
-            turnIndex: Math.max(1, turnCount),
+            turnIndex: turnIdx,
             startedAt: prevUserTs || ts,
             endedAt: ts,
+            wallStartedAt: hasReliableWall ? (prevUserTs > 0 && ts > prevUserTs ? prevUserTs : uStart) : undefined,
+            wallEndedAt: ts > 0 ? ts : undefined,
+            unreliableWallTime: !hasReliableWall,
             model: m,
             input,
             cached,
@@ -488,6 +517,10 @@ export function parseMuseFile(filePath: string, mtimeMs: number): SessionMetrics
     }
   }
 
+  const turnWallBounds = new Map<number, TurnWallBound>()
+  for (const [tNum, uTs] of turnUserTs.entries()) {
+    if (uTs > 0) turnWallBounds.set(tNum, { startedAt: uTs })
+  }
   const updatedAt = resolveEffectiveUpdatedAt(steps, Math.max(mtimeMs, st.mtimeMs), lastEventTs)
   const session = buildSessionMetrics({
     source: 'muse',
@@ -499,7 +532,8 @@ export function parseMuseFile(filePath: string, mtimeMs: number): SessionMetrics
     updatedAt,
     running: Date.now() - updatedAt < 8000,
     turnCount,
-    steps
+    steps,
+    turnWallBounds
   })
 
   museCache.set(filePath, { sig, session })
@@ -614,6 +648,7 @@ export function parseDevinFile(filePath: string, mtimeMs: number): SessionMetric
   let turnCount = 0
   let lastEventTs = 0
   let prevTs = 0
+  const turnUserTs = new Map<number, number>()
   const steps: RawStep[] = []
   const rawSteps = Array.isArray(doc.steps) ? doc.steps : []
 
@@ -652,6 +687,7 @@ export function parseDevinFile(filePath: string, mtimeMs: number): SessionMetric
     const isUser = src === 'user' || meta?.is_user_input === true
     if (isUser) {
       turnCount++
+      if (ts > 0) turnUserTs.set(turnCount, ts)
       if (!title) {
         const cleaned = extractCleanTitleFromParts(s.message ?? s.content ?? s.text)
         if (cleaned) title = cleaned
@@ -673,10 +709,16 @@ export function parseDevinFile(filePath: string, mtimeMs: number): SessionMetric
     const input = rawIn >= cached + cacheWrite ? Math.max(0, rawIn - cached - cacheWrite) : rawIn
     if (input + cached + cacheWrite + output > 0) {
       const durMs = prevTs > 0 && ts > prevTs && ts - prevTs < 600_000 ? ts - prevTs : null
+      const turnIdx = Math.max(1, turnCount)
+      const uStart = turnUserTs.get(turnIdx) || 0
+      const hasReliableWall = ts > 0 && ((prevTs > 0 && ts > prevTs) || (uStart > 0 && ts > uStart))
       steps.push({
-        turnIndex: Math.max(1, turnCount),
+        turnIndex: turnIdx,
         startedAt: prevTs || ts,
         endedAt: ts,
+        wallStartedAt: hasReliableWall ? (prevTs > 0 && ts > prevTs ? prevTs : uStart) : undefined,
+        wallEndedAt: ts > 0 ? ts : undefined,
+        unreliableWallTime: !hasReliableWall,
         model: m,
         input,
         cached,
@@ -690,6 +732,10 @@ export function parseDevinFile(filePath: string, mtimeMs: number): SessionMetric
     }
   }
 
+  const turnWallBounds = new Map<number, TurnWallBound>()
+  for (const [tNum, uTs] of turnUserTs.entries()) {
+    if (uTs > 0) turnWallBounds.set(tNum, { startedAt: uTs })
+  }
   const updatedAt = resolveEffectiveUpdatedAt(steps, Math.max(mtimeMs, st.mtimeMs), lastEventTs)
   const session = buildSessionMetrics({
     source: 'devin',
@@ -700,7 +746,8 @@ export function parseDevinFile(filePath: string, mtimeMs: number): SessionMetric
     updatedAt,
     running: Date.now() - updatedAt < 8000,
     turnCount,
-    steps
+    steps,
+    turnWallBounds
   })
 
   devinCache.set(filePath, { sig, session })
@@ -795,13 +842,15 @@ export function parseJcodeFile(filePath: string, mtimeMs: number): SessionMetric
   let turnCount = 0
   let lastEventTs = Math.max(parseTimestampAny(doc.updated_at), parseTimestampAny(doc.created_at))
   let prevTs = parseTimestampAny(doc.created_at)
+  const turnUserTs = new Map<number, number>()
   const steps: RawStep[] = []
   const messages = Array.isArray(doc.messages) ? doc.messages : []
 
   for (const rawMsg of messages) {
     if (!rawMsg || typeof rawMsg !== 'object') continue
     const m = rawMsg as Record<string, unknown>
-    const ts = parseTimestampAny(m.timestamp) || lastEventTs
+    const rawTs = parseTimestampAny(m.timestamp)
+    const ts = rawTs || lastEventTs
     if (ts > lastEventTs) lastEventTs = ts
     const role = String(m.role || '')
     if (role === 'system' || m.display_role === 'system' || m.display_role === 'background_task') {
@@ -809,6 +858,7 @@ export function parseJcodeFile(filePath: string, mtimeMs: number): SessionMetric
     }
     if (role === 'user') {
       turnCount++
+      if (rawTs > 0) turnUserTs.set(turnCount, rawTs)
       if (!title) {
         const cleaned = extractCleanTitleFromParts(m.content)
         if (cleaned) title = cleaned
@@ -832,10 +882,16 @@ export function parseJcodeFile(filePath: string, mtimeMs: number): SessionMetric
     const input = rawIn >= cached + cacheWrite ? Math.max(0, rawIn - cached - cacheWrite) : rawIn
     if (input + cached + cacheWrite + output > 0) {
       const durMs = prevTs > 0 && ts > prevTs && ts - prevTs < 600_000 ? ts - prevTs : null
+      const turnIdx = Math.max(1, turnCount)
+      const uStart = turnUserTs.get(turnIdx) || 0
+      const hasReliableWall = rawTs > 0 && ((prevTs > 0 && rawTs > prevTs) || (uStart > 0 && rawTs > uStart))
       steps.push({
-        turnIndex: Math.max(1, turnCount),
+        turnIndex: turnIdx,
         startedAt: prevTs || ts,
         endedAt: ts,
+        wallStartedAt: hasReliableWall ? (prevTs > 0 && rawTs > prevTs ? prevTs : uStart) : undefined,
+        wallEndedAt: rawTs > 0 ? rawTs : undefined,
+        unreliableWallTime: !hasReliableWall,
         model: msgModel,
         input,
         cached,
@@ -849,6 +905,10 @@ export function parseJcodeFile(filePath: string, mtimeMs: number): SessionMetric
     }
   }
 
+  const turnWallBounds = new Map<number, TurnWallBound>()
+  for (const [tNum, uTs] of turnUserTs.entries()) {
+    if (uTs > 0) turnWallBounds.set(tNum, { startedAt: uTs })
+  }
   const updatedAt = resolveEffectiveUpdatedAt(steps, Math.max(mtimeMs, st.mtimeMs), lastEventTs)
   const session = buildSessionMetrics({
     source: 'jcode',
@@ -859,7 +919,8 @@ export function parseJcodeFile(filePath: string, mtimeMs: number): SessionMetric
     updatedAt,
     running: Date.now() - updatedAt < 8000,
     turnCount,
-    steps
+    steps,
+    turnWallBounds
   })
 
   jcodeCache.set(filePath, { sig, session })

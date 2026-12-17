@@ -42,6 +42,7 @@ import {
   parseCustomModelRates,
   type CustomModelRateMap
 } from './pricing.ts'
+import { ActiveRuntimeTracker } from './runtime.ts'
 import {
   extractFocusedSessionHint,
   matchesScopedSessionIdSet,
@@ -67,6 +68,7 @@ import {
   type CollapsibleSectionId,
   type HistoryAgentFilter,
   type HistoryRange,
+  type LiveRuntimeInfo,
   type MetricsStatePayload,
   type PanelTab,
   type PanelTheme,
@@ -97,10 +99,11 @@ function sameOrcaWorkspace(a?: string | null, b?: string | null): boolean {
 
 export function computePollDelayMs(
   pollIntervalSec: number,
-  active: SessionMetrics | null | undefined
+  active: SessionMetrics | null | undefined,
+  liveRuntime?: LiveRuntimeInfo | null
 ): number {
   const baseMs = Math.max(2, pollIntervalSec) * 1000
-  if (active && (active.running || active.latestTurn?.live)) {
+  if (liveRuntime?.active || (active && (active.running || active.latestTurn?.live))) {
     return Math.min(baseMs, ACTIVE_LIVE_POLL_MS)
   }
   return baseMs
@@ -352,6 +355,8 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastEventFocusedHint: FocusedSessionHint | null = null
   const lastEventSessionByWorkspace = new Map<string, { sessionId: string; source: AgentSource | null }>()
   const pendingPings = new Map<string, () => void>()
+  const runtimeTracker = new ActiveRuntimeTracker()
+  let lastHostWorkingKeys = new Set<string>()
   let settingsWriteChain: Promise<void> = Promise.resolve()
   let pendingSettingWrites = 0
   let settingsEpoch = 0
@@ -1142,7 +1147,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       state.resolvedLanguage,
       state.cacheHealth,
       state.valueDisplayMode === 'tokens-only',
-      state.focusedAgent
+      state.focusedAgent,
+      state.liveRuntime
     )
     const sig = `${text}\n${state.statusBarTone}\n${tooltip}`
     if (sig !== lastBarSig) {
@@ -1181,6 +1187,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const nowMs = Date.now()
     const resolvedLanguage = getResolvedLanguage()
     const customRates = getCustomRatesFor(config.customModelRates)
+    const liveRuntime = runtimeTracker.resolve(lastState.active, {
+      hostWorking: Boolean(lastState.active && lastHostWorkingKeys.has(lastState.active.key)),
+      nowMs
+    })
     const cacheHealth = computeCacheHealth(lastState.active, {
       nowMs,
       enableCacheExpiryWarning: config.enableCacheExpiryWarning,
@@ -1196,7 +1206,8 @@ export default function activate(orca: OrcaWorkerApi): void {
       cacheHealth,
       config.statusBarPreset,
       config.statusBarSections,
-      lastState.focusedAgent
+      lastState.focusedAgent,
+      liveRuntime
     )
     const statusBarTone = computeTone(lastState.active, cacheHealth)
     const nextState: MetricsStatePayload = {
@@ -1207,6 +1218,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       resolvedLanguage,
       pinnedKey,
       activeCost: computeSessionCostSummary(lastState.active, customRates),
+      liveRuntime,
       cacheHealth,
       statusBarText,
       statusBarTone
@@ -1277,6 +1289,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         })
 
         const scanNowMs = Date.now()
+        const hostWorkingKeys = new Set<string>()
         const sessions = collectAllSessions(config, homeDir, 24, priorityLookup).map((s) => {
           const lastAct = Math.max(
             s.updatedAt || 0,
@@ -1288,11 +1301,16 @@ export default function activate(orca: OrcaWorkerApi): void {
             ageMs < HOST_WORKING_MAX_STALE_MS && matchesScopedSessionIdSet(s, workingPrefixes)
           const hostRuntimeActive =
             ageMs < HOST_RUNTIME_MAX_STALE_MS && matchesScopedSessionIdSet(s, runtimeSessionPrefixes)
+          if (hostWorking || hostRuntimeActive) {
+            hostWorkingKeys.add(s.key)
+          }
           return {
             ...s,
             running: s.running || hostWorking || hostRuntimeActive
           }
         })
+        lastHostWorkingKeys = hostWorkingKeys
+        runtimeTracker.pruneInactive(hostWorkingKeys)
         sessions.sort((a, b) => {
           if (a.running !== b.running) return a.running ? -1 : 1
           return b.updatedAt - a.updatedAt
@@ -1333,6 +1351,10 @@ export default function activate(orca: OrcaWorkerApi): void {
         const nowMs = Date.now()
         const resolvedLanguage = getResolvedLanguage()
         const customRates = getCustomRatesFor(liveConfig.customModelRates)
+        const liveRuntime = runtimeTracker.resolve(active, {
+          hostWorking: Boolean(active && hostWorkingKeys.has(active.key)),
+          nowMs
+        })
         const cacheHealth = computeCacheHealth(active, {
           nowMs,
           enableCacheExpiryWarning: liveConfig.enableCacheExpiryWarning,
@@ -1348,7 +1370,8 @@ export default function activate(orca: OrcaWorkerApi): void {
           cacheHealth,
           liveConfig.statusBarPreset,
           liveConfig.statusBarSections,
-          focusedAgent
+          focusedAgent,
+          liveRuntime
         )
         const statusBarTone = computeTone(active, cacheHealth)
 
@@ -1364,6 +1387,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           ...(focusedAgent ? { focusedAgent } : {}),
           active,
           activeCost: computeSessionCostSummary(active, customRates),
+          liveRuntime,
           cacheHealth,
           sessions: displaySessions,
           ...(collapsedSectionsLoaded ? { collapsedSections: [...collapsedSections] } : {}),
@@ -1412,7 +1436,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       pollTimer = null
     }
     if (stopped) return
-    const delayMs = computePollDelayMs(config.pollIntervalSec, lastState?.active)
+    const delayMs = computePollDelayMs(config.pollIntervalSec, lastState?.active, lastState?.liveRuntime)
     pollTimer = setTimeout(() => {
       pollTimer = null
       if (!stopped) void refresh()
@@ -1493,6 +1517,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   const refreshStateFreshness = (state: MetricsStatePayload): MetricsStatePayload => {
     const nowMs = Date.now()
     const customRates = getCustomRatesFor(state.config.customModelRates)
+    const liveRuntime = runtimeTracker.resolve(state.active, {
+      hostWorking: Boolean(state.active && lastHostWorkingKeys.has(state.active.key)),
+      nowMs
+    })
     const cacheHealth = computeCacheHealth(state.active, {
       nowMs,
       enableCacheExpiryWarning: state.config.enableCacheExpiryWarning,
@@ -1508,13 +1536,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       cacheHealth,
       state.config.statusBarPreset,
       state.config.statusBarSections,
-      state.focusedAgent
+      state.focusedAgent,
+      liveRuntime
     )
     const statusBarTone = computeTone(state.active, cacheHealth)
     return {
       ...state,
       updatedAt: nowMs,
       stateSeq: ++stateSeq,
+      liveRuntime,
       cacheHealth,
       statusBarText,
       statusBarTone
@@ -1651,6 +1681,10 @@ export default function activate(orca: OrcaWorkerApi): void {
             const nowMs = Date.now()
             const resolvedLanguage = getResolvedLanguage()
             const customRates = getCustomRatesFor(config.customModelRates)
+            const liveRuntime = runtimeTracker.resolve(pinned, {
+              hostWorking: lastHostWorkingKeys.has(pinned.key),
+              nowMs
+            })
             const cacheHealth = computeCacheHealth(pinned, {
               nowMs,
               enableCacheExpiryWarning: config.enableCacheExpiryWarning,
@@ -1665,7 +1699,9 @@ export default function activate(orca: OrcaWorkerApi): void {
               resolvedLanguage,
               cacheHealth,
               config.statusBarPreset,
-              config.statusBarSections
+              config.statusBarSections,
+              null,
+              liveRuntime
             )
             lastState = {
               ...lastState,
@@ -1677,6 +1713,7 @@ export default function activate(orca: OrcaWorkerApi): void {
               followMode: 'pinned',
               active: pinned,
               activeCost: computeSessionCostSummary(pinned, customRates),
+              liveRuntime,
               cacheHealth,
               statusBarText,
               statusBarTone: computeTone(pinned, cacheHealth)
@@ -2107,6 +2144,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     debounceTimer = null
     pendingTimer = null
     pendingPings.clear()
+    runtimeTracker.clear()
+    lastHostWorkingKeys = new Set<string>()
     void popover.dispose()
     for (const s of subs) {
       try {

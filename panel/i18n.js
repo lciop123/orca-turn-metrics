@@ -177,12 +177,19 @@
       secTurns: '回合',
       secTtft: 'TTFT',
       secSpeed: '速率',
+      secDuration: '时长',
       minOneSectionHint: '至少保留一个状态栏指标',
       reasoningNotLogged: '该会话未单独上报思考 Token',
       reasoningNotLoggedTitle: '本会话未记录到独立的非零思考 Token（可能本次思考为 0，或该工具/模型未单独上报），插件不会凭空估算。',
       prefixLabel: '状态栏加 Agent 前缀',
       ttftTooltip: '首字延迟（TTFT）：从发起请求到收到首个可见回复文本的耗时（仅在日志包含时间戳时统计）',
       tpsTooltip: '生成速率（tok/s）：按实际生成窗口计算输出 Token（含日志记录的思考 Token）；极短回合因日志时间粒度过粗显示为 --',
+      turnWallTooltip: '回合运行耗时：从本轮开始到完成的总墙钟时间（含思考、工具调用等待与模型输出，区别于生成速率 tok/s）。',
+      turnWallLiveLogTooltip: '本轮运行中（按日志记录的回合起点实时计时，含思考、工具等待与输出）。',
+      turnWallLiveObservedTooltip: '本轮运行中（日志尚未写入起点，按检测到运行中起计时 · 已观察）。',
+      turnWallUnavailableTooltip: '该回合日志缺少可靠的起止时间戳，显示为 — 而非估算值。',
+      runtimeObservedTag: '已观察',
+      runtimeRunningLabel: '运行中',
       waitingSession: '等待会话数据…',
       noRecentSession: '暂未检测到近期会话',
       newChatPill: '新对话',
@@ -368,12 +375,19 @@
       secTurns: 'Turns',
       secTtft: 'TTFT',
       secSpeed: 'Speed',
+      secDuration: 'Runtime',
       minOneSectionHint: 'Keep at least one status bar section active',
       reasoningNotLogged: 'Reasoning tokens not logged',
       reasoningNotLoggedTitle: 'No separate non-zero reasoning tokens logged for this session (may be 0 or not reported separately by this agent/model); no estimate is fabricated.',
       prefixLabel: 'Agent prefix in status bar',
       ttftTooltip: 'Time to First Token (TTFT): latency from request start to first visible response text when logged',
       tpsTooltip: 'Generation speed (tok/s): output tokens (including logged reasoning) over active generation window; very short turns show --',
+      turnWallTooltip: 'Turn wall duration: total elapsed wall-clock time from turn start to completion (thinking + tool waits + output; distinct from generation tok/s).',
+      turnWallLiveLogTooltip: 'Current turn running (live timer anchored to verified log turn start; includes thinking, tool waits & output).',
+      turnWallLiveObservedTooltip: 'Current turn running (log start not yet flushed; timed since working status was observed).',
+      turnWallUnavailableTooltip: 'No reliable start/end timestamps were logged for this turn; shown as — rather than fabricated.',
+      runtimeObservedTag: 'Observed',
+      runtimeRunningLabel: 'Running',
       waitingSession: 'Waiting for session data…',
       noRecentSession: 'No recent session detected',
       newChatPill: 'New Chat',
@@ -873,6 +887,141 @@
     return { label, title }
   }
 
+  function formatClockStopwatch(ms) {
+    const safeMs = Math.max(0, Number.isFinite(ms) ? ms : 0)
+    const totalSec = Math.floor(safeMs / 1000)
+    const hours = Math.floor(totalSec / 3600)
+    const mins = Math.floor((totalSec % 3600) / 60)
+    const secs = totalSec % 60
+    const mm = String(mins).padStart(2, '0')
+    const ss = String(secs).padStart(2, '0')
+    return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`
+  }
+
+  function formatRuntimeStatusBar(ms) {
+    if (ms == null || !Number.isFinite(ms) || ms < 0) return '--'
+    const totalSec = Math.floor(ms / 1000)
+    if (totalSec < 60) return `${totalSec}s`
+    const totalMin = Math.floor(totalSec / 60)
+    if (totalMin < 60) {
+      const sec = totalSec % 60
+      return `${totalMin}m${String(sec).padStart(2, '0')}s`
+    }
+    const totalHours = Math.floor(totalMin / 60)
+    const remMin = totalMin % 60
+    return `${totalHours}h${String(remMin).padStart(2, '0')}m`
+  }
+
+  function formatRuntimeReadable(ms) {
+    if (ms == null || !Number.isFinite(ms) || ms < 0) return '—'
+    const totalSec = Math.floor(ms / 1000)
+    if (totalSec < 60) return `${totalSec}s`
+    const totalMin = Math.floor(totalSec / 60)
+    if (totalMin < 60) {
+      const sec = totalSec % 60
+      return sec > 0 ? `${totalMin}m ${sec}s` : `${totalMin}m`
+    }
+    const totalHours = Math.floor(totalMin / 60)
+    const remMin = totalMin % 60
+    return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`
+  }
+
+  function formatTurnWallDuration(ms, isLive) {
+    if (ms == null || !Number.isFinite(ms) || ms < 0) return '—'
+    if (isLive) {
+      const totalSec = Math.floor(ms / 1000)
+      if (totalSec < 60) return `${totalSec}s`
+      const totalMin = Math.floor(totalSec / 60)
+      if (totalMin < 60) {
+        const sec = totalSec % 60
+        return `${totalMin}m ${sec}s`
+      }
+      const totalHours = Math.floor(totalMin / 60)
+      const remMin = totalMin % 60
+      return `${totalHours}h ${remMin}m`
+    }
+    if (ms < 1000) return `${Math.round(ms)}ms`
+    if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
+    const totalSec = Math.floor(ms / 1000)
+    const totalMin = Math.floor(totalSec / 60)
+    if (totalMin < 60) {
+      const sec = totalSec % 60
+      return sec > 0 ? `${totalMin}m ${sec}s` : `${totalMin}m`
+    }
+    const totalHours = Math.floor(totalMin / 60)
+    const remMin = totalMin % 60
+    return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`
+  }
+
+  function formatActiveTurnHeader(elapsedMs, source, lang) {
+    const clock = formatClockStopwatch(elapsedMs)
+    const isObs = source === 'observed'
+    if (lang === 'en') {
+      return isObs ? `This turn ${clock} · Observed` : `This turn ${clock}`
+    }
+    return isObs ? `本轮 ${clock} · 已观察` : `本轮 ${clock}`
+  }
+
+  function formatActiveTurnHeaderTitle(source, lang) {
+    const d = dict(lang)
+    return source === 'observed' ? d.turnWallLiveObservedTooltip : d.turnWallLiveLogTooltip
+  }
+
+  function formatSessionActiveRuntime(ms, timedTurns, totalTurns, active, source, lang) {
+    const isObs = Boolean(active && source === 'observed')
+    const hasVal = ms != null && Number.isFinite(ms) && ms >= 0
+    const durStr = hasVal ? formatRuntimeReadable(ms) : '—'
+    const effTimed = Math.max(0, Number(timedTurns || 0)) + (active ? 1 : 0)
+    const effTotal = Math.max(effTimed, Number(totalTurns || 0))
+    const isPartial = hasVal && effTotal > 0 && effTimed < effTotal
+    if (lang === 'en') {
+      const parts = [`Active ${durStr}`]
+      if (isPartial) parts.push(`${effTimed}/${effTotal} turns`)
+      if (isObs) parts.push('Observed')
+      return parts.join(' · ')
+    }
+    const parts = [`累计 ${durStr}`]
+    if (isPartial) parts.push(`覆盖 ${effTimed}/${effTotal} 轮`)
+    if (isObs) parts.push('已观察')
+    return parts.join(' · ')
+  }
+
+  function formatSessionActiveRuntimeTitle(ms, timedTurns, totalTurns, active, source, lang) {
+    const hasVal = ms != null && Number.isFinite(ms) && ms >= 0
+    const effTimed = Math.max(0, Number(timedTurns || 0)) + (active ? 1 : 0)
+    const effTotal = Math.max(effTimed, Number(totalTurns || 0))
+    const isPartial = hasVal && effTotal > 0 && effTimed < effTotal
+    const isObs = Boolean(active && source === 'observed')
+    if (lang === 'en') {
+      if (!hasVal) {
+        return 'Session active runtime is unavailable because this agent/session did not log reliable turn start/end timestamps.'
+      }
+      const lines = [
+        'Session active runtime: cumulative wall-clock time across turns (thinking + tool waits + model output), excluding idle gaps between turns and distinct from generation tok/s.'
+      ]
+      if (isPartial) {
+        lines.push(`Coverage: ${effTimed} of ${effTotal} turns logged reliable timestamps.`)
+      }
+      if (isObs) {
+        lines.push('Current turn is timed from first observed working status until logs flush.')
+      }
+      return lines.join('\n')
+    }
+    if (!hasVal) {
+      return '当前会话暂无法统计累计运行时间：该 Agent/会话日志未记录可靠的回合起止时间戳。'
+    }
+    const lines = [
+      '会话累计运行时间：仅统计各回合实际运行墙钟耗时（含思考、工具等待与模型输出），不含回合间空闲停顿，且区别于生成速率 tok/s。'
+    ]
+    if (isPartial) {
+      lines.push(`时间覆盖：共 ${effTotal} 轮中有 ${effTimed} 轮记录了可靠起止时间。`)
+    }
+    if (isObs) {
+      lines.push('当前回合日志尚未写入起点，已从检测到运行中起计时（已观察）。')
+    }
+    return lines.join('\n')
+  }
+
   function formatDurationShort(ms, opts) {
     const safeMs = Math.max(0, Number.isFinite(ms) ? ms : 0)
     const totalSec = opts && opts.roundUp ? Math.ceil(safeMs / 1000) : Math.floor(safeMs / 1000)
@@ -1135,6 +1284,14 @@
     formatUnsupportedAgentTitle,
     formatSessionMeta,
     formatLangButton,
+    formatClockStopwatch,
+    formatRuntimeStatusBar,
+    formatRuntimeReadable,
+    formatTurnWallDuration,
+    formatActiveTurnHeader,
+    formatActiveTurnHeaderTitle,
+    formatSessionActiveRuntime,
+    formatSessionActiveRuntimeTitle,
     formatDurationShort,
     formatCacheStatusText,
     formatCacheTtlNote,

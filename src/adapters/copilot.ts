@@ -19,7 +19,8 @@ import {
   selectPriorityFiles,
   statSafe,
   type AdapterPriorityInput,
-  type RawStep
+  type RawStep,
+  type TurnWallBound
 } from './common.ts'
 
 export function defaultCopilotSessionsRoot(homeDir = defaultHomeDir()): string {
@@ -127,6 +128,7 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
   let firstEventTs = 0
   let lastEventTs = 0
   let lastTurnStartTs = 0
+  const turnUserTs = new Map<number, number>()
   const perCallSteps: RawStep[] = []
 
   // Track shutdown summaries (deduplicating cumulative snapshots when accountingSnapshot is present)
@@ -205,12 +207,20 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
         const cleaned = extractCleanSessionTitle(content)
         if (cleaned) title = cleaned
       }
-      if (ts > 0) lastTurnStartTs = ts
+      if (ts > 0) {
+        lastTurnStartTs = ts
+        turnUserTs.set(turnCount, ts)
+      }
       continue
     }
 
     if (evType === 'assistant.turn_start' || evType === 'tool.execution_complete') {
-      if (ts > 0) lastTurnStartTs = ts
+      if (ts > 0) {
+        lastTurnStartTs = ts
+        if (evType === 'assistant.turn_start' && turnCount > 0 && !turnUserTs.has(turnCount)) {
+          turnUserTs.set(turnCount, ts)
+        }
+      }
       continue
     }
 
@@ -242,10 +252,16 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
           (lastTurnStartTs > 0 && ts > lastTurnStartTs && ts - lastTurnStartTs < 600_000
             ? ts - lastTurnStartTs
             : null)
+        const turnIdx = Math.max(1, turnCount)
+        const hasGenuineSpan = ts > 0 && lastTurnStartTs > 0 && ts > lastTurnStartTs
         perCallSteps.push({
-          turnIndex: Math.max(1, turnCount),
+          turnIndex: turnIdx,
           startedAt: lastTurnStartTs || ts,
           endedAt: ts,
+          wallStartedAt: hasGenuineSpan ? lastTurnStartTs : undefined,
+          wallEndedAt: ts > 0 ? ts : undefined,
+          explicitWallMs: explicitDur,
+          unreliableWallTime: !hasGenuineSpan && explicitDur == null,
           model: uModel,
           input,
           cached,
@@ -385,6 +401,12 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
     }
   }
 
+  const turnWallBounds = new Map<number, TurnWallBound>()
+  if (perCallSteps.length > 0) {
+    for (const [tNum, uTs] of turnUserTs.entries()) {
+      if (uTs > 0) turnWallBounds.set(tNum, { startedAt: uTs })
+    }
+  }
   const updatedAt = resolveEffectiveUpdatedAt(steps, Math.max(mtimeMs, st.mtimeMs), lastEventTs)
   const session = buildSessionMetrics({
     source: 'copilot',
@@ -398,6 +420,7 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
     running: Date.now() - updatedAt < 8000,
     turnCount,
     steps,
+    ...(turnWallBounds.size > 0 ? { turnWallBounds } : {}),
     hasMeasuredContext,
     extraSessionTotals
   })

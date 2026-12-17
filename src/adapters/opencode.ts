@@ -18,7 +18,8 @@ import {
   sqlPrefixUpperBound,
   statSafe,
   type AdapterPriorityInput,
-  type RawStep
+  type RawStep,
+  type TurnWallBound
 } from './common.ts'
 
 const req = createRequire(import.meta.url)
@@ -139,9 +140,16 @@ function scanSingleOpenCodeDb(
   const hit = opencodeDbCache.get(cacheKey)
   if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 5_000)) {
     const nowMs = Date.now()
-    return hit.sessions.map((s) =>
-      cloneSessionMetrics(s, s.running && nowMs - s.updatedAt < 120_000)!
-    )
+    return hit.sessions.map((s) => {
+      const stillRunning = Boolean(s.running && nowMs - s.updatedAt < 120_000)
+      const copy = cloneSessionMetrics(s, stillRunning)!
+      if (!stillRunning) {
+        copy.hasLogRunningSignal = false
+        delete copy.openTurnStartedAt
+        delete copy.openTurnIndex
+      }
+      return copy
+    })
   }
 
   const cutoff = Date.now() - maxAgeMs
@@ -263,6 +271,7 @@ function scanSingleOpenCodeDb(
       let contextWindowTokens: number | undefined
       let contextWindowModel: string | undefined
       let latestUpdated = sess.time_updated || 0
+      const turnUserStartByNum = new Map<number, number>()
       const steps: RawStep[] = []
 
       for (const r of rows) {
@@ -276,6 +285,9 @@ function scanSingleOpenCodeDb(
         const role = r.type || d.role || (d.tokens?.output !== undefined ? 'assistant' : 'user')
         if (role === 'user' || role === 'synthetic') {
           turnCount++
+          if (r.time_created > 0) {
+            turnUserStartByNum.set(turnCount, r.time_created)
+          }
           if (!title && role === 'user') {
             const cleaned = extractOpenCodeUserTitle(d)
             if (cleaned) title = cleaned
@@ -328,12 +340,17 @@ function scanSingleOpenCodeDb(
         const durMs = endTs > created ? endTs - created : null
         const genMs = firstTok && endTs > firstTok ? endTs - firstTok : durMs
         const isLive = completed === undefined && Date.now() - r.time_updated < 15_000
+        // Guard against unfinished messages falling back to stale r.time_updated for completed wallMs
+        const hasReliableCompletion = typeof completed === 'number' && completed > 0 && created > 0 && completed >= created
 
         if (input + cached + output > 0 || isLive) {
           steps.push({
             turnIndex: Math.max(1, turnCount),
             startedAt: created,
             endedAt: endTs,
+            wallStartedAt: hasReliableCompletion ? created : undefined,
+            wallEndedAt: hasReliableCompletion ? completed : undefined,
+            unreliableWallTime: !hasReliableCompletion,
             model: m || model,
             input,
             cached,
@@ -348,12 +365,31 @@ function scanSingleOpenCodeDb(
         }
       }
 
+      const turnWallBounds = new Map<number, TurnWallBound>()
+      for (const [tNum, uStart] of turnUserStartByNum.entries()) {
+        if (uStart > 0) turnWallBounds.set(tNum, { startedAt: uStart })
+      }
+
       const nowMs = Date.now()
       const busyUnclosed = Boolean(
         sess.time_busy && (!sess.time_idle || sess.time_busy > sess.time_idle)
       )
       const busyFresh = busyUnclosed && nowMs - Math.max(latestUpdated, sess.time_busy || 0) < 120_000
-      const isBusy = busyFresh || steps.some((s) => s.live)
+      const liveStep = [...steps].reverse().find((s) => s.live)
+      const isBusy = busyFresh || Boolean(liveStep)
+      const lastStepTurnIdx = steps.length > 0 ? steps[steps.length - 1].turnIndex : 0
+      const openTurnIndex = liveStep
+        ? liveStep.turnIndex
+        : busyFresh
+          ? turnCount > lastStepTurnIdx
+            ? turnCount
+            : lastStepTurnIdx + 1
+          : 0
+      const openTurnStartedAt = liveStep
+        ? turnUserStartByNum.get(liveStep.turnIndex) || liveStep.startedAt || 0
+        : busyFresh
+          ? turnUserStartByNum.get(openTurnIndex) || sess.time_busy || 0
+          : 0
 
       const boundContextWindow =
         contextWindowTokens !== undefined &&
@@ -371,7 +407,11 @@ function scanSingleOpenCodeDb(
         updatedAt: latestUpdated,
         running: isBusy,
         turnCount,
-        steps
+        steps,
+        turnWallBounds,
+        openTurnStartedAt,
+        openTurnIndex,
+        hasLogRunningSignal: isBusy && openTurnStartedAt > 0
       })
       if (built) out.push(built)
     }

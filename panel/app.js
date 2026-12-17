@@ -33,7 +33,7 @@ const SOURCE_LABELS = {
 }
 
 const THEME_ORDER = ['auto', 'light', 'dark']
-const STATUS_BAR_SECTIONS = ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed']
+const STATUS_BAR_SECTIONS = ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed', 'duration']
 const COLLAPSIBLE_SECTIONS = ['controls', 'cacheHealth', 'turns', 'sessions']
 const COLLAPSED_STORAGE_LOCAL_KEY = 'orca-turn-metrics:collapsedSections'
 const VALUE_MODE_LOCAL_KEY = 'orca-turn-metrics:valueDisplayMode'
@@ -63,7 +63,7 @@ const COLLAPSE_SECTION_DOM = {
 const PRESET_STATUS_BAR_SECTIONS = {
   minimal: ['speed'],
   standard: ['tokens', 'cache', 'ttft', 'speed'],
-  full: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed']
+  full: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed', 'duration']
 }
 
 function normalizeCollapsedSectionsUi(raw) {
@@ -723,6 +723,10 @@ let cacheHealthBase = null
 let cacheHealthClockOffset = 0
 let lastCacheHealthSyncAt = 0
 let cacheHealthTimer = null
+let liveRuntimeBase = null
+let liveRuntimeClockOffset = 0
+let lastLiveRuntimeSyncAt = 0
+let liveRuntimeTimer = null
 let chConfigOpen = false
 let exportMenuOpen = false
 let panelDisposed = false
@@ -1329,11 +1333,14 @@ function setMainTab(tab, opts = {}) {
   syncHeaderTitle()
   if (activeMainTab === 'history') {
     stopCacheHealthTimer()
+    stopLiveRuntimeTimer()
     void loadHistory(false)
   } else {
     setExportMenuOpen(false)
     renderCacheHealth(cacheHealthBase)
     syncCacheHealthTimer()
+    renderLiveRuntimeUi()
+    syncLiveRuntimeTimer()
   }
 }
 
@@ -3559,6 +3566,222 @@ function syncCacheHealthTimer() {
   cacheHealthTimer = setTimeout(tick, 1000)
 }
 
+function stopLiveRuntimeTimer() {
+  if (liveRuntimeTimer !== null) {
+    clearTimeout(liveRuntimeTimer)
+    liveRuntimeTimer = null
+  }
+}
+
+function computeClientLiveRuntime(base, session, nowMsOverride) {
+  if (!session) {
+    return {
+      active: false,
+      activeTurnElapsedMs: null,
+      latestTurnWallMs: null,
+      completedRuntimeMs: null,
+      sessionActiveRuntimeMs: null,
+      timedTurnCount: 0,
+      totalTurnCount: 0
+    }
+  }
+  const hasBase = Boolean(base && typeof base === 'object')
+  const timedTurnCount = hasBase
+    ? Math.max(0, Number(base.timedTurnCount || 0))
+    : Math.max(0, Number(session.timedTurnCount || 0))
+  const totalTurnCount = hasBase
+    ? Math.max(0, Number(base.totalTurnCount || 0))
+    : Math.max(0, Number(session.runtimeTurnCount ?? session.turnCount ?? 0))
+  const completedRuntimeMs =
+    hasBase && base.completedRuntimeMs != null && Number.isFinite(base.completedRuntimeMs) && base.completedRuntimeMs >= 0
+      ? base.completedRuntimeMs
+      : !hasBase && session.activeRuntimeMs != null && Number.isFinite(session.activeRuntimeMs) && session.activeRuntimeMs >= 0
+        ? session.activeRuntimeMs
+        : null
+
+  if (hasBase && base.active && typeof base.startedAt === 'number' && Number.isFinite(base.startedAt) && base.startedAt > 0) {
+    const now =
+      typeof nowMsOverride === 'number' && Number.isFinite(nowMsOverride)
+        ? nowMsOverride
+        : Date.now() - liveRuntimeClockOffset
+    const activeTurnElapsedMs = Math.max(0, Math.round(now - base.startedAt))
+    return {
+      ...base,
+      active: true,
+      activeTurnElapsedMs,
+      latestTurnWallMs: activeTurnElapsedMs,
+      completedRuntimeMs,
+      sessionActiveRuntimeMs: (completedRuntimeMs ?? 0) + activeTurnElapsedMs,
+      timedTurnCount,
+      totalTurnCount: Math.max(totalTurnCount, base.turnIndex || 0)
+    }
+  }
+
+  const staticSessionMs =
+    hasBase && base.sessionActiveRuntimeMs != null && Number.isFinite(base.sessionActiveRuntimeMs) && base.sessionActiveRuntimeMs >= 0
+      ? base.sessionActiveRuntimeMs
+      : session.activeRuntimeMs != null && Number.isFinite(session.activeRuntimeMs) && session.activeRuntimeMs >= 0
+        ? session.activeRuntimeMs
+        : null
+  const staticTurnMs =
+    hasBase && base.latestTurnWallMs != null && Number.isFinite(base.latestTurnWallMs) && base.latestTurnWallMs >= 0
+      ? base.latestTurnWallMs
+      : session.latestTurn?.wallMs != null && Number.isFinite(session.latestTurn.wallMs) && session.latestTurn.wallMs >= 0
+        ? session.latestTurn.wallMs
+        : null
+
+  return {
+    active: false,
+    sessionKey: session.key,
+    activeTurnElapsedMs: null,
+    latestTurnWallMs: staticTurnMs,
+    completedRuntimeMs: staticSessionMs,
+    sessionActiveRuntimeMs: staticSessionMs,
+    timedTurnCount,
+    totalTurnCount
+  }
+}
+
+function renderLiveRuntimeUi(nowMsOverride) {
+  const s = lastState?.active || null
+  const lang = activeLang
+  const d = I18N.dict(lang)
+  const live = computeClientLiveRuntime(liveRuntimeBase, s, nowMsOverride)
+  const scope = lastState?.config?.tokenScope || 'session'
+  const preset =
+    pendingSectionMutations > 0 && optimisticPreset !== null
+      ? optimisticPreset
+      : normalizeStatusBarPresetUi(lastState?.config?.statusBarPreset)
+  const showDurSection = currentEffectiveSections.includes('duration')
+  const scopedRuntimeMs =
+    scope === 'turn'
+      ? live.active
+        ? live.activeTurnElapsedMs
+        : live.latestTurnWallMs
+      : live.sessionActiveRuntimeMs
+
+  const mDurEl = el('mDuration')
+  const mDurSep = el('mDurationSep')
+  const shouldShowHeroDur = Boolean(
+    s && showDurSection && (preset === 'custom' || (scopedRuntimeMs != null && scopedRuntimeMs >= 0))
+  )
+  if (mDurEl && mDurSep) {
+    if (shouldShowHeroDur) {
+      setStylePropIfChanged(mDurSep, 'display', 'inline-block')
+      setStylePropIfChanged(mDurEl, 'display', 'inline-block')
+      setTextIfChanged(mDurEl, I18N.formatRuntimeStatusBar(scopedRuntimeMs))
+    } else {
+      setStylePropIfChanged(mDurSep, 'display', 'none')
+      setStylePropIfChanged(mDurEl, 'display', 'none')
+    }
+  }
+
+  const updatedAtEl = el('updatedAt')
+  const sessRuntimeEl = el('sessionRuntime')
+  if (!s) {
+    if (updatedAtEl) {
+      updatedAtEl.classList?.remove('is-live-timer')
+      setTitleIfChanged(updatedAtEl, '')
+    }
+    if (sessRuntimeEl) {
+      setStylePropIfChanged(sessRuntimeEl, 'display', 'none')
+      sessRuntimeEl.classList?.remove('is-live')
+      setTextIfChanged(sessRuntimeEl, '')
+      setTitleIfChanged(sessRuntimeEl, '')
+    }
+    return live
+  }
+
+  if (updatedAtEl) {
+    if (live.active && live.activeTurnElapsedMs != null) {
+      updatedAtEl.classList?.add('is-live-timer')
+      setTextIfChanged(updatedAtEl, I18N.formatActiveTurnHeader(live.activeTurnElapsedMs, live.source, lang))
+      setTitleIfChanged(updatedAtEl, I18N.formatActiveTurnHeaderTitle(live.source, lang))
+    } else {
+      updatedAtEl.classList?.remove('is-live-timer')
+      setTextIfChanged(updatedAtEl, fmtRelTime(s.updatedAt))
+      setTitleIfChanged(updatedAtEl, '')
+    }
+  }
+
+  if (sessRuntimeEl) {
+    const shouldShowRow = Boolean(live.active || live.sessionActiveRuntimeMs != null || (s.turnCount || 0) > 0)
+    if (shouldShowRow) {
+      setStylePropIfChanged(sessRuntimeEl, 'display', 'block')
+      sessRuntimeEl.classList?.toggle('is-live', Boolean(live.active))
+      setTextIfChanged(
+        sessRuntimeEl,
+        I18N.formatSessionActiveRuntime(
+          live.sessionActiveRuntimeMs,
+          live.timedTurnCount,
+          live.totalTurnCount,
+          live.active,
+          live.source,
+          lang
+        )
+      )
+      setTitleIfChanged(
+        sessRuntimeEl,
+        I18N.formatSessionActiveRuntimeTitle(
+          live.sessionActiveRuntimeMs,
+          live.timedTurnCount,
+          live.totalTurnCount,
+          live.active,
+          live.source,
+          lang
+        )
+      )
+    } else {
+      setStylePropIfChanged(sessRuntimeEl, 'display', 'none')
+      sessRuntimeEl.classList?.remove('is-live')
+      setTextIfChanged(sessRuntimeEl, '')
+      setTitleIfChanged(sessRuntimeEl, '')
+    }
+  }
+
+  // Patch live turn wall duration cell in place on 1s ticks without rebuilding rows
+  if (live.active && live.activeTurnElapsedMs != null) {
+    const turnList = el('turnList')
+    const firstRow = turnList?.children?.[0]
+    if (firstRow && firstRow._refs?.wallSpan && firstRow._turnIndex === live.turnIndex) {
+      setTextIfChanged(firstRow._refs.wallSpan, I18N.formatTurnWallDuration(live.activeTurnElapsedMs, true))
+      setTitleIfChanged(
+        firstRow._refs.wallSpan,
+        live.source === 'observed' ? d.turnWallLiveObservedTooltip : d.turnWallLiveLogTooltip
+      )
+    }
+  }
+
+  return live
+}
+
+function shouldRunLiveRuntimeTimer() {
+  if (panelDisposed) return false
+  if (activeMainTab !== 'live') return false
+  if (document.hidden || document.visibilityState === 'hidden') return false
+  return Boolean(
+    liveRuntimeBase &&
+      liveRuntimeBase.active &&
+      typeof liveRuntimeBase.startedAt === 'number' &&
+      liveRuntimeBase.startedAt > 0
+  )
+}
+
+function syncLiveRuntimeTimer() {
+  if (!shouldRunLiveRuntimeTimer()) {
+    stopLiveRuntimeTimer()
+    return
+  }
+  if (liveRuntimeTimer !== null) return
+  const tick = () => {
+    liveRuntimeTimer = null
+    if (!shouldRunLiveRuntimeTimer()) return
+    renderLiveRuntimeUi()
+    liveRuntimeTimer = setTimeout(tick, 1000)
+  }
+  liveRuntimeTimer = setTimeout(tick, 1000)
+}
+
 /* ========== Turn & Session Incremental Patchers ========== */
 
 function createTurnRowEl() {
@@ -3595,15 +3818,24 @@ function createTurnRowEl() {
   tokWrap.appendChild(reasBadge)
   tokWrap.appendChild(coldBadge)
 
+  const metricsWrap = document.createElement('span')
+  metricsWrap.className = 'turn-metrics'
+
+  const wallSpan = document.createElement('span')
+  wallSpan.className = 'muted turn-wall'
+
   const ttftSpan = document.createElement('span')
   ttftSpan.className = 'muted'
 
   const tpsSpan = document.createElement('span')
 
+  metricsWrap.appendChild(wallSpan)
+  metricsWrap.appendChild(ttftSpan)
+  metricsWrap.appendChild(tpsSpan)
+
   row.appendChild(idxWrap)
   row.appendChild(tokWrap)
-  row.appendChild(ttftSpan)
-  row.appendChild(tpsSpan)
+  row.appendChild(metricsWrap)
 
   row._refs = {
     liveDot,
@@ -3614,6 +3846,8 @@ function createTurnRowEl() {
     deltaBadge,
     reasBadge,
     coldBadge,
+    metricsWrap,
+    wallSpan,
     ttftSpan,
     tpsSpan
   }
@@ -3625,10 +3859,37 @@ function isCacheExpiryWarningActive(cfg) {
   return cfg.enableCacheExpiryWarning !== false
 }
 
-function renderTurns(session, d) {
+function renderTurns(session, d, liveRuntime) {
   const turnList = el('turnList')
   const missSummaryEl = el('turnMissSummary')
-  if (!session || !session.turns || !session.turns.length) {
+  const rawTurns = Array.isArray(session?.turns) ? session.turns : []
+  const hasPendingLiveTurn = Boolean(
+    session &&
+      liveRuntime?.active &&
+      typeof liveRuntime.turnIndex === 'number' &&
+      liveRuntime.turnIndex > 0 &&
+      (rawTurns.length === 0 || liveRuntime.turnIndex > rawTurns[0].turnIndex)
+  )
+  const displayTurns = hasPendingLiveTurn
+    ? [
+        {
+          __pendingLive: true,
+          turnIndex: liveRuntime.turnIndex,
+          input: 0,
+          cached: 0,
+          cacheWrite: 0,
+          output: 0,
+          reasoning: 0,
+          ttftMs: null,
+          tps: null,
+          wallMs: liveRuntime.activeTurnElapsedMs,
+          live: true
+        },
+        ...rawTurns
+      ]
+    : rawTurns
+
+  if (!session || !displayTurns.length) {
     setEmptyState(turnList, d.emptyTurns)
     if (missSummaryEl) setStylePropIfChanged(missSummaryEl, 'display', 'none')
     return
@@ -3638,7 +3899,7 @@ function renderTurns(session, d) {
   let missCount = 0
   let missTotal = 0
   if (showCacheMisses) {
-    for (const t of session.turns) {
+    for (const t of rawTurns) {
       if (t.cacheExpiredTokens && t.cacheExpiredTokens > 0) {
         missCount += 1
         missTotal += t.cacheExpiredTokens
@@ -3661,68 +3922,98 @@ function renderTurns(session, d) {
 
   reconcileKeyedChildren(
     turnList,
-    session.turns,
+    displayTurns,
     (t) => `${session.key}:${t.turnIndex}`,
     createTurnRowEl,
     (row, t, idx) => {
       const r = row._refs
-      const total = t.input + t.cached + t.cacheWrite + t.output
-      const cp = calcCachePct(t.input, t.cached, t.cacheWrite)
-      const isLiveTurn = Boolean(t.live || (session.running && idx === 0))
-      const hasColdMiss = Boolean(showCacheMisses && t.cacheExpiredTokens && t.cacheExpiredTokens > 0)
+      row._turnIndex = t.turnIndex
+      const isPendingLive = Boolean(t.__pendingLive)
+      const isActiveTimedTurn = Boolean(
+        liveRuntime?.active && liveRuntime.turnIndex === t.turnIndex && liveRuntime.activeTurnElapsedMs != null
+      )
+      const isLiveTurn = Boolean(isPendingLive || isActiveTimedTurn || t.live || (session.running && idx === 0))
+      const hasColdMiss = Boolean(!isPendingLive && showCacheMisses && t.cacheExpiredTokens && t.cacheExpiredTokens > 0)
 
       row.classList.toggle('is-live', isLiveTurn)
       row.classList.toggle('has-cache-miss', hasColdMiss)
       setStylePropIfChanged(r.liveDot, 'display', isLiveTurn ? 'inline-block' : 'none')
       setTextIfChanged(r.idxText, `#${t.turnIndex}`)
-      setTextIfChanged(r.tokVal, `${fmtTokens(total)} `)
-      setTextIfChanged(r.cacheSpan, `· ${I18N.formatCacheShort(cp, activeLang)}`)
-      const delta =
-        typeof t.contextDeltaTokens === 'number' && Number.isFinite(t.contextDeltaTokens)
-          ? t.contextDeltaTokens
-          : null
-      if (delta != null && Math.abs(delta) >= 10_000) {
-        const signedStr = fmtSignedTokens(delta)
-        const deltaCls =
-          delta >= 30_000
-            ? 'turn-delta-badge is-surge'
-            : delta <= -10_000
-              ? 'turn-delta-badge is-shrink'
-              : 'turn-delta-badge is-grow'
-        setStylePropIfChanged(r.deltaBadge, 'display', 'inline-flex')
-        setClassIfChanged(r.deltaBadge, deltaCls)
-        setTextIfChanged(r.deltaBadge, signedStr)
-        setTitleIfChanged(r.deltaBadge, I18N.formatTurnDeltaTitle(delta, signedStr, activeLang))
+
+      if (isPendingLive) {
+        setTextIfChanged(r.tokVal, d.runtimeRunningLabel)
+        setTextIfChanged(
+          r.cacheSpan,
+          liveRuntime.source === 'observed' ? ` · ${d.runtimeObservedTag}` : ''
+        )
+        setStylePropIfChanged(r.deltaBadge, 'display', 'none')
+        setStylePropIfChanged(r.reasBadge, 'display', 'none')
+        setStylePropIfChanged(r.coldBadge, 'display', 'none')
         setTitleIfChanged(r.tokWrap, '')
       } else {
-        setStylePropIfChanged(r.deltaBadge, 'display', 'none')
-        if (delta != null && delta !== 0) {
-          setTitleIfChanged(
-            r.tokWrap,
-            I18N.formatTurnDeltaTitle(delta, fmtSignedTokens(delta), activeLang)
-          )
-        } else {
+        const total = t.input + t.cached + t.cacheWrite + t.output
+        const cp = calcCachePct(t.input, t.cached, t.cacheWrite)
+        setTextIfChanged(r.tokVal, `${fmtTokens(total)} `)
+        setTextIfChanged(r.cacheSpan, `· ${I18N.formatCacheShort(cp, activeLang)}`)
+        const delta =
+          typeof t.contextDeltaTokens === 'number' && Number.isFinite(t.contextDeltaTokens)
+            ? t.contextDeltaTokens
+            : null
+        if (delta != null && Math.abs(delta) >= 10_000) {
+          const signedStr = fmtSignedTokens(delta)
+          const deltaCls =
+            delta >= 30_000
+              ? 'turn-delta-badge is-surge'
+              : delta <= -10_000
+                ? 'turn-delta-badge is-shrink'
+                : 'turn-delta-badge is-grow'
+          setStylePropIfChanged(r.deltaBadge, 'display', 'inline-flex')
+          setClassIfChanged(r.deltaBadge, deltaCls)
+          setTextIfChanged(r.deltaBadge, signedStr)
+          setTitleIfChanged(r.deltaBadge, I18N.formatTurnDeltaTitle(delta, signedStr, activeLang))
           setTitleIfChanged(r.tokWrap, '')
+        } else {
+          setStylePropIfChanged(r.deltaBadge, 'display', 'none')
+          if (delta != null && delta !== 0) {
+            setTitleIfChanged(
+              r.tokWrap,
+              I18N.formatTurnDeltaTitle(delta, fmtSignedTokens(delta), activeLang)
+            )
+          } else {
+            setTitleIfChanged(r.tokWrap, '')
+          }
+        }
+        const turnReas = Math.max(0, t.reasoning || 0)
+        if (turnReas > 0) {
+          const rp = calcReasoningPct(t.output, turnReas)
+          const reasStr = fmtTokens(turnReas)
+          const outStr = fmtTokens(Math.max(t.output || 0, turnReas))
+          setStylePropIfChanged(r.reasBadge, 'display', 'inline-flex')
+          setTextIfChanged(r.reasBadge, I18N.formatTurnReasoningBadge(reasStr, rp, activeLang))
+          setTitleIfChanged(r.reasBadge, I18N.formatTurnReasoningTitle(reasStr, outStr, rp, activeLang))
+        } else {
+          setStylePropIfChanged(r.reasBadge, 'display', 'none')
+        }
+        if (hasColdMiss) {
+          const expStr = fmtTokens(t.cacheExpiredTokens)
+          setStylePropIfChanged(r.coldBadge, 'display', 'inline-flex')
+          setTextIfChanged(r.coldBadge, I18N.formatTurnColdBadge(expStr, activeLang))
+          setTitleIfChanged(r.coldBadge, I18N.formatTurnColdTitle(expStr, activeLang))
+        } else {
+          setStylePropIfChanged(r.coldBadge, 'display', 'none')
         }
       }
-      const turnReas = Math.max(0, t.reasoning || 0)
-      if (turnReas > 0) {
-        const rp = calcReasoningPct(t.output, turnReas)
-        const reasStr = fmtTokens(turnReas)
-        const outStr = fmtTokens(Math.max(t.output || 0, turnReas))
-        setStylePropIfChanged(r.reasBadge, 'display', 'inline-flex')
-        setTextIfChanged(r.reasBadge, I18N.formatTurnReasoningBadge(reasStr, rp, activeLang))
-        setTitleIfChanged(r.reasBadge, I18N.formatTurnReasoningTitle(reasStr, outStr, rp, activeLang))
+
+      if (isActiveTimedTurn) {
+        setTextIfChanged(r.wallSpan, I18N.formatTurnWallDuration(liveRuntime.activeTurnElapsedMs, true))
+        setTitleIfChanged(
+          r.wallSpan,
+          liveRuntime.source === 'observed' ? d.turnWallLiveObservedTooltip : d.turnWallLiveLogTooltip
+        )
       } else {
-        setStylePropIfChanged(r.reasBadge, 'display', 'none')
-      }
-      if (hasColdMiss) {
-        const expStr = fmtTokens(t.cacheExpiredTokens)
-        setStylePropIfChanged(r.coldBadge, 'display', 'inline-flex')
-        setTextIfChanged(r.coldBadge, I18N.formatTurnColdBadge(expStr, activeLang))
-        setTitleIfChanged(r.coldBadge, I18N.formatTurnColdTitle(expStr, activeLang))
-      } else {
-        setStylePropIfChanged(r.coldBadge, 'display', 'none')
+        const hasWall = typeof t.wallMs === 'number' && Number.isFinite(t.wallMs) && t.wallMs >= 0
+        setTextIfChanged(r.wallSpan, I18N.formatTurnWallDuration(hasWall ? t.wallMs : null, false))
+        setTitleIfChanged(r.wallSpan, hasWall ? d.turnWallTooltip : d.turnWallUnavailableTooltip)
       }
       setTextIfChanged(r.ttftSpan, fmtTtft(t.ttftMs))
       setTitleIfChanged(r.ttftSpan, d.ttftTooltip)
@@ -4235,7 +4526,21 @@ function render(state, opts = {}) {
 
   const s = state.active
   const scope = state.config?.tokenScope || 'session'
-  const isLive = Boolean(s?.running || s?.latestTurn?.live)
+  liveRuntimeBase = state.liveRuntime || null
+  if (!liveRuntimeBase) {
+    lastLiveRuntimeSyncAt = 0
+    liveRuntimeClockOffset = 0
+  } else if (
+    !opts.preserveClockOffset &&
+    typeof state.updatedAt === 'number' &&
+    Number.isFinite(state.updatedAt) &&
+    state.updatedAt > 0 &&
+    state.updatedAt !== lastLiveRuntimeSyncAt
+  ) {
+    lastLiveRuntimeSyncAt = state.updatedAt
+    liveRuntimeClockOffset = Date.now() - state.updatedAt
+  }
+  const isLive = Boolean(liveRuntimeBase?.active || s?.running || s?.latestTurn?.live)
 
   setStylePropIfChanged(el('liveBadge'), 'display', isLive ? 'inline-flex' : 'none')
   const heroBar = el('heroBar')
@@ -4340,13 +4645,17 @@ function render(state, opts = {}) {
   )
 
   const pill = el('agentPill')
+  const liveRuntimeNow = renderLiveRuntimeUi()
+  syncLiveRuntimeTimer()
   if (s) {
     const meta = getSourceMeta(s.source)
     setTextIfChanged(pill, meta.name)
     setClassIfChanged(pill, `agent-pill ${meta.cls}`)
 
     setTextIfChanged(el('modelName'), s.model || d.defaultModel)
-    setTextIfChanged(el('updatedAt'), fmtRelTime(s.updatedAt))
+    if (!liveRuntimeNow.active) {
+      setTextIfChanged(el('updatedAt'), fmtRelTime(s.updatedAt))
+    }
     setTextIfChanged(
       el('sessionTitle'),
       I18N.translateSessionTitle(s.title, s.sessionId, lang)
@@ -4408,10 +4717,10 @@ function render(state, opts = {}) {
     renderLiveCostStrip(s, state.activeCost, { immediate })
     setTextIfChanged(
       el('turnSummary'),
-      I18N.formatTurnSummary(s.turns.length, s.turnCount, lang)
+      I18N.formatTurnSummary(s.turns.length, Math.max(s.turnCount, liveRuntimeNow.totalTurnCount || 0), lang)
     )
 
-    renderTurns(s, d)
+    renderTurns(s, d, liveRuntimeNow)
   } else {
     const wsName = state.focusedWorkspace?.name || ''
     const wsBranch = state.focusedWorkspace?.branch || ''
@@ -4461,7 +4770,7 @@ function render(state, opts = {}) {
     renderLiveCostStrip(null, null, { immediate: true })
     setTextIfChanged(el('turnSummary'), '')
     renderContextWindowRow(null, lang)
-    renderTurns(null, d)
+    renderTurns(null, d, null)
   }
 
   renderSessions(state.sessions || [], state.selectedKey, d)
@@ -4591,6 +4900,7 @@ function disposePanel() {
   panelDisposed = true
   tweener.dispose()
   stopCacheHealthTimer()
+  stopLiveRuntimeTimer()
   if (launchFeedbackTimer) {
     clearTimeout(launchFeedbackTimer)
     launchFeedbackTimer = null
@@ -4630,6 +4940,10 @@ window.TurnMetricsUI = {
   setChConfigEditorOpen,
   syncCacheHealthTimer,
   stopCacheHealthTimer,
+  computeClientLiveRuntime,
+  renderLiveRuntimeUi,
+  syncLiveRuntimeTimer,
+  stopLiveRuntimeTimer,
   render,
   renderHistory,
   renderLiveCostStrip,
@@ -4673,9 +4987,12 @@ async function init() {
       if (document.hidden || document.visibilityState === 'hidden') {
         tweener.snapAll()
         stopCacheHealthTimer()
+        stopLiveRuntimeTimer()
       } else if (activeMainTab === 'live') {
         renderCacheHealth(cacheHealthBase)
         syncCacheHealthTimer()
+        renderLiveRuntimeUi()
+        syncLiveRuntimeTimer()
       }
     }
     document.addEventListener('visibilitychange', onVisChange)
@@ -4970,6 +5287,7 @@ async function init() {
         b.classList.toggle('on', b.dataset.preset === nextPreset)
       }
       syncSectionPills(nextPreset, customSectionsSource, activeLang)
+      if (lastState) renderLiveRuntimeUi()
       try {
         const updated = await bridge.request('setStatusBarPreset', { preset: nextPreset })
         clearSettingsNotice()
@@ -5030,6 +5348,7 @@ async function init() {
         }
       }
       syncSectionPills('custom', nextSections, activeLang)
+      if (lastState) renderLiveRuntimeUi()
       try {
         const updated = await bridge.request('setStatusBarSections', {
           preset: 'custom',

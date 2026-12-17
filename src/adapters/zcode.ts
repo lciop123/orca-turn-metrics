@@ -86,9 +86,16 @@ export function scanZcodeSessions(
   const hit = zcodeDbCache.get(cacheKey)
   if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 5_000)) {
     const nowMs = Date.now()
-    return hit.sessions.map((s) =>
-      cloneSessionMetrics(s, s.running && nowMs - s.updatedAt < 120_000)!
-    )
+    return hit.sessions.map((s) => {
+      const stillRunning = Boolean(s.running && nowMs - s.updatedAt < 120_000)
+      const copy = cloneSessionMetrics(s, stillRunning)!
+      if (!stillRunning) {
+        copy.hasLogRunningSignal = false
+        delete copy.openTurnStartedAt
+        delete copy.openTurnIndex
+      }
+      return copy
+    })
   }
 
   const cutoff = Date.now() - maxAgeMs
@@ -201,6 +208,8 @@ export function scanZcodeSessions(
       let model: string | undefined
       let latestUpdated = Number(sess.time_updated || 0)
       let hasRunningCall = false
+      let runningTurnStartMs = 0
+      let runningTurnIndex = 0
       const steps: RawStep[] = []
 
       for (const r of rows) {
@@ -260,12 +269,15 @@ export function scanZcodeSessions(
             : firstTokAt > 0 && startedAt > 0 && firstTokAt >= startedAt
               ? firstTokAt - startedAt
               : null
-        const durMs =
+        const explicitDurMs =
           typeof r.duration_ms === 'number' && Number.isFinite(r.duration_ms) && r.duration_ms > 0
             ? r.duration_ms
-            : completedAt > 0 && startedAt > 0 && completedAt >= startedAt
-              ? completedAt - startedAt
-              : null
+            : null
+        const durMs =
+          explicitDurMs ??
+          (completedAt > 0 && startedAt > 0 && completedAt >= startedAt
+            ? completedAt - startedAt
+            : null)
         const genMs =
           firstTokAt > 0 && completedAt > firstTokAt
             ? completedAt - firstTokAt
@@ -273,10 +285,26 @@ export function scanZcodeSessions(
               ? durMs - ttftMs
               : durMs
 
+        if (isLive && startedAt > 0) {
+          if (runningTurnIndex !== turnIndex) {
+            runningTurnIndex = turnIndex
+            runningTurnStartMs = startedAt
+          } else if (runningTurnStartMs === 0 || startedAt < runningTurnStartMs) {
+            runningTurnStartMs = startedAt
+          }
+        }
+
+        // Guard against unfinished/aborted rows falling back to firstTokAt/startedAt as completed end
+        const hasReliableWallEnd = !isLive && r.status !== 'running' && completedAt > 0 && startedAt > 0 && completedAt >= startedAt
+        const hasReliableExplicitDur = !isLive && r.status !== 'running' && explicitDurMs != null && explicitDurMs > 0
         steps.push({
           turnIndex,
           startedAt,
           endedAt: rowEnd,
+          wallStartedAt: hasReliableWallEnd ? startedAt : undefined,
+          wallEndedAt: hasReliableWallEnd ? completedAt : undefined,
+          explicitWallMs: hasReliableExplicitDur ? explicitDurMs : null,
+          unreliableWallTime: !hasReliableWallEnd && !hasReliableExplicitDur,
           model: stepModel || model,
           input,
           cached,
@@ -303,7 +331,10 @@ export function scanZcodeSessions(
         updatedAt: latestUpdated,
         running: hasRunningCall || (latestUpdated > 0 && nowMs - latestUpdated < 8000),
         turnCount: turnCounter,
-        steps
+        steps,
+        openTurnStartedAt: hasRunningCall ? runningTurnStartMs : 0,
+        openTurnIndex: hasRunningCall ? runningTurnIndex : 0,
+        hasLogRunningSignal: hasRunningCall && runningTurnStartMs > 0
       })
       if (built) out.push(built)
     }
