@@ -689,6 +689,10 @@ let currentClickMode = 'sidebar'
 let currentCacheAlertEnabled = true
 let lastState = null
 let lastHistory = null
+let historyLoading = false
+let historyForceLoading = false
+let latestCustomRatesSig = null
+let historyCustomRatesSig = null
 let selectedHeatmapDay = null
 let selectedHeatmapCell = null
 let lastHeatmapLayoutKey = ''
@@ -1214,7 +1218,31 @@ function applyPanelTheme(mode) {
 
 /* ========== Skeleton Loading States ========== */
 
-function setHistoryLoadingState(loading) {
+function isHistoryAlignedForExport() {
+  if (!lastHistory || historyForceLoading) return false
+  if (normalizeHistoryRangeUi(lastHistory.range) !== activeRange) return false
+  const loadedAgent = normalizeHistoryAgentFilterUi(lastHistory.agentFilter ?? 'all')
+  if (loadedAgent !== activeHistoryAgent) return false
+  if (latestCustomRatesSig !== null && historyCustomRatesSig !== latestCustomRatesSig) return false
+  return true
+}
+
+function syncExportCsvAvailability() {
+  const canExport = isHistoryAlignedForExport()
+  const exportBtn = el('exportCsvBtn')
+  if (exportBtn) {
+    exportBtn.disabled = !canExport
+    setAttrIfChanged(exportBtn, 'aria-disabled', canExport ? 'false' : 'true')
+  }
+  if (!canExport && exportMenuOpen) {
+    setExportMenuOpen(false)
+  }
+}
+
+function setHistoryLoadingState(loading, isForce = false) {
+  historyLoading = Boolean(loading)
+  historyForceLoading = Boolean(loading && isForce)
+  syncExportCsvAvailability()
   const loadingEl = el('historyLoading')
   if (loadingEl) {
     setStylePropIfChanged(loadingEl, 'display', loading ? 'inline-flex' : 'none')
@@ -1338,20 +1366,33 @@ function setHistorySub(sub) {
 async function loadHistory(force = false, opts = {}) {
   if (!bridge.canRequest()) return
   const seq = ++historyReqSeq
+  const reqRange = activeRange
+  const reqAgent = activeHistoryAgent
+  const reqRatesSig = latestCustomRatesSig
   const hadHistory = Boolean(lastHistory)
-  setHistoryLoadingState(true)
+  setHistoryLoadingState(true, Boolean(force))
   try {
     const data = await bridge.request('getHistory', {
-      range: activeRange,
-      agent: activeHistoryAgent,
+      range: reqRange,
+      agent: reqAgent,
       force
     })
     if (seq !== historyReqSeq) return
+    if (
+      reqRange !== activeRange ||
+      reqAgent !== activeHistoryAgent ||
+      (latestCustomRatesSig !== null && reqRatesSig !== latestCustomRatesSig)
+    ) {
+      void loadHistory(false, { immediate: true })
+      return
+    }
     lastHistory = data
+    historyCustomRatesSig = latestCustomRatesSig
     setHistoryLoadingState(false)
     renderHistory(data, {
       animateReveal: Boolean(opts.animateReveal || !hadHistory),
-      immediate: Boolean(opts.immediate)
+      immediate: Boolean(opts.immediate),
+      ratesSig: latestCustomRatesSig
     })
   } catch (err) {
     if (seq !== historyReqSeq) return
@@ -1420,8 +1461,10 @@ function renderAgentFilterBar(container, agents, activeAgent, ariaLabel, lang) {
 
 function setHistoryAgentFilter(nextAgentInput, opts = {}) {
   const nextAgent = normalizeHistoryAgentFilterUi(nextAgentInput)
-  if (nextAgent === activeHistoryAgent && lastHistory && !opts.force) return
+  const loadedAgent = lastHistory ? normalizeHistoryAgentFilterUi(lastHistory.agentFilter ?? 'all') : null
+  if (nextAgent === activeHistoryAgent && loadedAgent === nextAgent && !historyLoading && !opts.force) return
   activeHistoryAgent = nextAgent
+  syncExportCsvAvailability()
   const bar = el('historyAgentFilter')
   if (bar) {
     for (const btn of bar.querySelectorAll('button[data-agent]')) {
@@ -1542,11 +1585,15 @@ function buildDayModelShareEntries(day, lang, showValue) {
     let restCost = 0
     let pricedCount = 0
     let unpricedCount = 0
+    let customCount = 0
+    let officialCount = 0
     for (const r of rest) {
       restTokens += r.totalTokens
       if (r.hasOfficialRate && r.estimatedCostUsd != null) {
         restCost += r.estimatedCostUsd
         pricedCount++
+        if (r.isCustomRate) customCount++
+        else officialCount++
       } else {
         unpricedCount++
       }
@@ -1557,6 +1604,8 @@ function buildDayModelShareEntries(day, lang, showValue) {
       totalTokens: restTokens,
       estimatedCostUsd: pricedCount > 0 ? restCost : null,
       hasOfficialRate: pricedCount > 0,
+      isCustomRate: customCount > 0 && officialCount === 0,
+      isMixedRate: customCount > 0 && officialCount > 0,
       isPartial: pricedCount > 0 && unpricedCount > 0,
       colorCls: 'model-color-other'
     })
@@ -2184,9 +2233,10 @@ function renderProjects(projects, opts = {}) {
         if (pCov && pCov.pricedTokens === 0 && p.totalTokens > 0) {
           costPart = `<span>${escapeHtml(d.cardCost)} <span class="unpriced-tag" title="${escapeHtml(d.noPublicRatesTitle)}">${escapeHtml(d.unpricedModelCard)}</span></span>`
         } else if (p.estimatedCostUsd != null) {
+          const pRateSource = I18N.resolvePricingRateSource(p)
           const partialNote =
             pCov && pCov.coveragePct > 0 && pCov.coveragePct < 100
-              ? ` <span class="cov-note" title="${escapeHtml(I18N.formatPricingCoverageTitle(pCov.coveragePct, fmtTokens(pCov.pricedTokens), fmtTokens(p.totalTokens), pCov.unpricedModelCount, activeLang))}">${escapeHtml(I18N.formatProjectPartialCoverage(pCov.coveragePct, activeLang))}</span>`
+              ? ` <span class="cov-note" title="${escapeHtml(I18N.formatPricingCoverageTitle(pCov.coveragePct, fmtTokens(pCov.pricedTokens), fmtTokens(p.totalTokens), pCov.unpricedModelCount, activeLang, pRateSource))}">${escapeHtml(I18N.formatProjectPartialCoverage(pCov.coveragePct, activeLang))}</span>`
               : ''
           costPart = `<span>${escapeHtml(d.cardCost)} <strong>${escapeHtml(fmtCost(p.estimatedCostUsd))}</strong>${partialNote}</span>`
         }
@@ -2324,7 +2374,9 @@ function renderHistory(data, opts = {}) {
   const d = I18N.dict(lang)
   const normRange = normalizeHistoryRangeUi(data.range)
   const normAgent = normalizeHistoryAgentFilterUi(data.agentFilter ?? activeHistoryAgent)
+  activeRange = normRange
   activeHistoryAgent = normAgent
+  historyCustomRatesSig = opts.ratesSig !== undefined ? opts.ratesSig : latestCustomRatesSig
   const availableAgents = Array.isArray(data.availableAgents)
     ? data.availableAgents
     : Array.isArray(data.agents)
@@ -2399,8 +2451,13 @@ function renderHistory(data, opts = {}) {
 
   const cov = data.pricingCoverage
   const totalTok = data.totalTokens || 0
+  const histRateSource = I18N.resolvePricingRateSource(data)
+  const costLabelEl = el('kpiCostLabel') || (costTile && typeof costTile.querySelector === 'function' ? costTile.querySelector('.k') : null)
   const costSubEl = el('hCostSub')
   if (showValue) {
+    if (costLabelEl) {
+      setTextIfChanged(costLabelEl, histRateSource === 'custom' ? d.kpiCostCustom : d.kpiCost)
+    }
     if (totalTok <= 0) {
       tweener.setNumber('hCost', el('hCost'), null, (v) => fmtCost(v), {
         duration: kpiDuration,
@@ -2436,14 +2493,16 @@ function renderHistory(data, opts = {}) {
         const subText = I18N.formatPricingCoverageSub(
           cov.coveragePct,
           cov.unpricedModelCount,
-          lang
+          lang,
+          histRateSource
         )
         const titleText = I18N.formatPricingCoverageTitle(
           cov.coveragePct,
           fmtTokens(cov.pricedTokens),
           fmtTokens(totalTok),
           cov.unpricedModelCount,
-          lang
+          lang,
+          histRateSource
         )
         if (costSubEl) {
           setStylePropIfChanged(costSubEl, 'display', 'block')
@@ -2453,11 +2512,29 @@ function renderHistory(data, opts = {}) {
         if (costTile) setTitleIfChanged(costTile, titleText)
       } else {
         if (costSubEl) {
-          setStylePropIfChanged(costSubEl, 'display', 'none')
-          costSubEl.classList.remove('is-partial')
-          setTextIfChanged(costSubEl, '')
+          if (histRateSource === 'custom') {
+            setStylePropIfChanged(costSubEl, 'display', 'block')
+            costSubEl.classList.remove('is-partial')
+            setTextIfChanged(costSubEl, d.customRateUsedSub)
+          } else if (histRateSource === 'mixed') {
+            setStylePropIfChanged(costSubEl, 'display', 'block')
+            costSubEl.classList.remove('is-partial')
+            setTextIfChanged(costSubEl, d.mixedRateUsedSub)
+          } else {
+            setStylePropIfChanged(costSubEl, 'display', 'none')
+            costSubEl.classList.remove('is-partial')
+            setTextIfChanged(costSubEl, '')
+          }
         }
-        if (costTile) setTitleIfChanged(costTile, d.fullPricingCoverageTitle)
+        if (costTile) {
+          const fullTitle =
+            histRateSource === 'custom'
+              ? d.fullPricingCoverageCustomTitle
+              : histRateSource === 'mixed'
+                ? d.fullPricingCoverageMixedTitle
+                : d.fullPricingCoverageTitle
+          setTitleIfChanged(costTile, fullTitle)
+        }
       }
     } else {
       tweener.setNumber('hCost', el('hCost'), null, (v) => fmtCost(v), {
@@ -2535,8 +2612,7 @@ function renderHistory(data, opts = {}) {
     )
   }
 
-  const exportBtn = el('exportCsvBtn')
-  if (exportBtn) exportBtn.disabled = false
+  syncExportCsvAvailability()
 
   renderHeatmap(data.heatmapDays || [], { animateReveal })
   renderProjects(data.projects || [], { animateReveal, immediate })
@@ -2704,7 +2780,8 @@ function buildOverviewCsvLines(historyData, normRange, includeCost) {
       'pricing_coverage_pct',
       'priced_tokens',
       'unpriced_tokens',
-      'unpriced_model_count'
+      'unpriced_model_count',
+      'pricing_rate_source'
     )
   }
   const cov = historyData.pricingCoverage
@@ -2736,7 +2813,8 @@ function buildOverviewCsvLines(historyData, normRange, includeCost) {
       totalTok > 0 && cov ? cov.coveragePct : '',
       cov ? cov.pricedTokens : 0,
       cov ? cov.unpricedTokens : 0,
-      cov ? cov.unpricedModelCount : 0
+      cov ? cov.unpricedModelCount : 0,
+      I18N.resolvePricingRateSource(historyData)
     )
   }
   return [formatCsvRow(headers), formatCsvRow(row)]
@@ -3068,6 +3146,10 @@ async function exportHistoryCsv(scopeInput = 'all') {
     showExportFeedback('exportCsvNoData', 'err')
     return { status: 'empty', scope: normScope }
   }
+  if (!isHistoryAlignedForExport()) {
+    showExportFeedback('exportCsvPending', 'err')
+    return { status: 'stale', scope: normScope }
+  }
   const normRange = normalizeHistoryRangeUi(lastHistory.range)
   const activeAgent = normalizeHistoryAgentFilterUi(lastHistory.agentFilter)
   const allDays = Array.isArray(lastHistory.heatmapDays) ? lastHistory.heatmapDays : []
@@ -3287,7 +3369,7 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
     if (coldStr !== '-' && warmStr !== '-') {
       setStylePropIfChanged(costEl, 'display', 'inline')
       setTextIfChanged(costEl, I18N.formatCacheCostCompare(live.status, coldStr, warmStr, lang))
-      setTitleIfChanged(costEl, d.cacheEstimateNoteTitle)
+      setTitleIfChanged(costEl, live.isCustomRate ? d.cacheEstimateNoteCustomTitle : d.cacheEstimateNoteTitle)
     } else {
       setStylePropIfChanged(costEl, 'display', 'none')
     }
@@ -3679,6 +3761,19 @@ function renderLiveCostStrip(activeSession, activeCost, opts = {}) {
   setStylePropIfChanged(strip, 'display', 'flex')
   const cov = activeCost.pricingCoverage
   const isUnpriced = activeCost.pricedTokens <= 0 || activeCost.estimatedCostUsd == null
+  const rateSource = I18N.resolvePricingRateSource(activeCost)
+  const labelEl =
+    el('liveCostLabel') ||
+    (typeof strip.querySelector === 'function' ? strip.querySelector('.live-cost-label') : null)
+  if (labelEl) {
+    const nextLabel =
+      !isUnpriced && rateSource === 'custom'
+        ? d.liveCostLabelCustom
+        : !isUnpriced && rateSource === 'mixed'
+          ? d.liveCostLabelMixed
+          : d.liveCostLabel
+    setTextIfChanged(labelEl, nextLabel)
+  }
 
   if (isUnpriced) {
     if (valEl) {
@@ -4063,6 +4158,21 @@ function render(state, opts = {}) {
   }
   lastState = state
   setLiveSkeletonState(false)
+
+  const nextCustomRatesSig =
+    typeof state.config?.customModelRates === 'string' ? state.config.customModelRates.trim() : ''
+  const customRatesChanged =
+    latestCustomRatesSig !== null && nextCustomRatesSig !== latestCustomRatesSig
+  if (latestCustomRatesSig === null && lastHistory && historyCustomRatesSig === null) {
+    historyCustomRatesSig = nextCustomRatesSig
+  }
+  latestCustomRatesSig = nextCustomRatesSig
+  if (customRatesChanged) {
+    syncExportCsvAvailability()
+    if (lastHistory || activeMainTab === 'history') {
+      void loadHistory(false, { immediate: true })
+    }
+  }
 
   if (state.config?.panelTheme && normalizeThemeMode(state.config.panelTheme) !== activeThemeMode) {
     applyPanelTheme(state.config.panelTheme)
@@ -4535,6 +4645,7 @@ window.TurnMetricsUI = {
   escapeCsvCell,
   normalizeCsvScope,
   setExportMenuOpen,
+  isHistoryAlignedForExport,
   buildHistoryCsv,
   exportHistoryCsv,
   tweener,
@@ -4734,8 +4845,10 @@ async function init() {
     const btn = ev.target.closest('button[data-range]')
     if (!btn) return
     const nextRange = normalizeHistoryRangeUi(btn.dataset.range)
-    if (nextRange === activeRange && lastHistory) return
+    const loadedRange = lastHistory ? normalizeHistoryRangeUi(lastHistory.range) : null
+    if (nextRange === activeRange && loadedRange === nextRange && !historyLoading) return
     activeRange = nextRange
+    syncExportCsvAvailability()
     // Optimistically highlight selected range immediately for instant feedback
     for (const b of el('rangeCtrl').querySelectorAll('button')) {
       b.classList.toggle('on', normalizeHistoryRangeUi(b.dataset.range) === activeRange)
@@ -4776,6 +4889,7 @@ async function init() {
   if (exportCsvBtnEl) {
     exportCsvBtnEl.addEventListener('click', (ev) => {
       ev.stopPropagation?.()
+      if (!isHistoryAlignedForExport()) return
       setExportMenuOpen(!exportMenuOpen)
     })
   }

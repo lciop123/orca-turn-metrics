@@ -115,16 +115,19 @@
       csvScopeProjects: '项目分布',
       csvScopeProjectsDesc: '按项目汇总 Token 与估值',
       csvScopeModels: '模型分布',
-      csvScopeModelsDesc: '含原始官方 API 单价与状态',
+      csvScopeModelsDesc: '含官方/自定义单价与计价状态',
       exportCsvSaved: '已导出 CSV',
       exportCsvFailed: '导出 CSV 失败',
       exportCsvNoData: '暂无可导出数据',
+      exportCsvPending: '正在更新筛选数据，请稍候重试',
       noPublicRates: '无官方 API 单价',
       noPublicRateShort: '无官方单价',
       unpricedModel: '无官方 API 单价',
       unpricedModelCard: '— 无官方 API 单价',
       noPublicRatesTitle: '所选范围内模型暂无官方公开 API 单价（如内部组件 ID、自定义代理别名、免费预览或本地模型），显示为 — 而非 $0.00。',
       fullPricingCoverageTitle: '所选范围内全部用量均已匹配官方公开 API 刊例价（按原始官方单价估算，非账单实付）。',
+      fullPricingCoverageCustomTitle: '所选范围内全部用量均按用户离线自定义单价估算（非官方公开 API 刊例价或账单实付）。',
+      fullPricingCoverageMixedTitle: '所选范围内全部用量均已计价（包含官方公开 API 刊例价与用户离线自定义单价，仅供参考，非账单实付）。',
       kpiSessions: '会话',
       kpiTurns: '消息',
       kpiTotalTokens: '总 Token',
@@ -132,6 +135,9 @@
       kpiCurrentStreak: '当前连续',
       kpiLongestStreak: '最长连续',
       kpiCost: 'API 估值',
+      kpiCostCustom: '自定义估值',
+      customRateUsedSub: '自定义单价',
+      mixedRateUsedSub: '官方 + 自定义单价',
       kpiCacheSaved: '缓存命中节省',
       kpiOutput: '输出 Token',
       kpiCachePct: '缓存',
@@ -187,7 +193,11 @@
       statOutput: '输出（含思考）',
       statAvg: '会话均值',
       liveCostLabel: '官方 API 估值',
+      liveCostLabelCustom: '自定义单价估值',
+      liveCostLabelMixed: 'API 估值（含自定义）',
       liveCostDisclaimer: '按官方公开 API 刊例价估算（与用量历史同口径，非订阅账单实付）。',
+      liveCostDisclaimerCustom: '按用户离线自定义单价估算（与用量历史同口径，非官方公开 API 刊例价或账单实付）。',
+      liveCostDisclaimerMixed: '按官方公开 API 刊例价与用户离线自定义单价混合估算（与用量历史同口径，非订阅账单实付）。',
       turnBreakdownTitle: '回合明细',
       emptyTurns: '暂无回合记录',
       recentSessionsTitle: '全部 Agent 近期会话',
@@ -197,6 +207,7 @@
       cacheHealthTitle: '缓存保鲜预警',
       cacheRunning: '正在对话 · 缓存热',
       cacheEstimateNoteTitle: '上下文 token 量来自本机真实日志；缓存保鲜时长与费用为按设定时间和模型公开单价估算，仅供参考。',
+      cacheEstimateNoteCustomTitle: '上下文 token 量来自本机真实日志；缓存保鲜时长与费用为按设定时间和用户离线自定义单价估算，仅供参考。',
       cacheHeroCold: '⚠缓存已过',
       cacheAlertOn: '缓存预警: 开',
       cacheAlertOff: '缓存预警: 关',
@@ -295,16 +306,19 @@
       csvScopeProjects: 'Projects',
       csvScopeProjectsDesc: 'Per-project tokens & est. value',
       csvScopeModels: 'Models',
-      csvScopeModelsDesc: 'With official API unit rates & status',
+      csvScopeModelsDesc: 'With official/custom unit rates & status',
       exportCsvSaved: 'Exported CSV',
       exportCsvFailed: 'CSV export failed',
       exportCsvNoData: 'No data to export',
+      exportCsvPending: 'Updating history view — please try again',
       noPublicRates: 'No official API rate',
       noPublicRateShort: 'No official rate',
       unpricedModel: 'No official API rate',
       unpricedModelCard: '— No official API rate',
       noPublicRatesTitle: 'No published official vendor API rates exist for the models in this range (e.g. internal component IDs, private proxy aliases, free preview aliases, or local models). Shown as — instead of $0.00.',
       fullPricingCoverageTitle: '100% of tokens in this range matched official vendor API list prices (estimate only, not billed spend).',
+      fullPricingCoverageCustomTitle: '100% of tokens in this range were estimated using user-supplied offline custom rates (not official vendor API list prices or billed spend).',
+      fullPricingCoverageMixedTitle: '100% of tokens in this range were priced using a mix of official vendor API list prices and user custom rates (estimate only, not billed spend).',
       kpiSessions: 'Sessions',
       kpiTurns: 'Turns',
       kpiTotalTokens: 'Total Tokens',
@@ -312,6 +326,9 @@
       kpiCurrentStreak: 'Current Streak',
       kpiLongestStreak: 'Longest Streak',
       kpiCost: 'Est. API Value',
+      kpiCostCustom: 'Custom Value',
+      customRateUsedSub: 'Custom rates',
+      mixedRateUsedSub: 'Official + custom',
       kpiCacheSaved: 'Cache Saved',
       kpiOutput: 'Output Tokens',
       kpiCachePct: 'Cache Hit',
@@ -367,7 +384,11 @@
       statOutput: 'Output (incl. thinking)',
       statAvg: 'Session Avg',
       liveCostLabel: 'Est. API Value',
+      liveCostLabelCustom: 'Est. Custom Value',
+      liveCostLabelMixed: 'Est. Value (Custom)',
       liveCostDisclaimer: 'Estimated using official vendor API list prices (matches Usage History; not subscription billing).',
+      liveCostDisclaimerCustom: 'Estimated using user-supplied offline custom rates (matches Usage History; not official list prices or billing).',
+      liveCostDisclaimerMixed: 'Estimated using a mix of official vendor API list prices and user custom rates (matches Usage History; not billing).',
       turnBreakdownTitle: 'Turn Breakdown',
       emptyTurns: 'No turns recorded',
       recentSessionsTitle: 'Recent Sessions (All Agents)',
@@ -377,6 +398,7 @@
       cacheHealthTitle: 'Cache Freshness',
       cacheRunning: 'Active · Cache Hot',
       cacheEstimateNoteTitle: 'Context tokens come from local session logs; cache window and cost are estimates based on configured window and public model pricing.',
+      cacheEstimateNoteCustomTitle: 'Context tokens come from local session logs; cache window and cost are estimates based on configured window and user-supplied custom rates.',
       cacheHeroCold: '⚠Cold',
       cacheAlertOn: 'Cache Alert: On',
       cacheAlertOff: 'Cache Alert: Off',
@@ -486,18 +508,67 @@
     return `另有 ${tokensStr} Token 无法按日期归属，已单独排除（来自 ${s} 个缺少回合时间或仅含汇总值的会话）。`
   }
 
-  function formatPricingCoverageSub(coveragePct, unpricedModelCount, lang) {
-    const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
-    const cnt = Math.max(1, Math.round(Number(unpricedModelCount) || 1))
-    if (lang === 'en') {
-      return `${pct}% priced · ${cnt} unpriced ${plural(cnt, 'model', 'models')}`
+  function resolvePricingRateSource(summary) {
+    if (!summary) return 'none'
+    if (
+      summary.pricingRateSource === 'official' ||
+      summary.pricingRateSource === 'custom' ||
+      summary.pricingRateSource === 'mixed' ||
+      summary.pricingRateSource === 'none'
+    ) {
+      return summary.pricingRateSource
     }
-    return `覆盖 ${pct}% 用量 · ${cnt} 个模型无官方单价`
+    const list = Array.isArray(summary.models)
+      ? summary.models
+      : Array.isArray(summary.modelBreakdown)
+        ? summary.modelBreakdown
+        : []
+    let hasCustom = false
+    let hasOfficial = false
+    for (const m of list) {
+      if (!m || typeof m !== 'object') continue
+      const priced = Boolean(
+        m.hasPublicRate || m.hasOfficialRate || (m.estimatedCostUsd != null && m.totalTokens > 0)
+      )
+      if (!priced) continue
+      if (m.isCustomRate) hasCustom = true
+      else hasOfficial = true
+    }
+    if (hasCustom && hasOfficial) return 'mixed'
+    if (hasCustom) return 'custom'
+    if (hasOfficial) return 'official'
+    if (summary.hasCustomRates) return summary.hasOfficialRates ? 'mixed' : 'custom'
+    if (summary.primaryRateIsCustom && summary.estimatedCostUsd != null) return 'custom'
+    if (summary.estimatedCostUsd != null && summary.pricingCoverage?.pricedTokens !== 0) return 'official'
+    return 'none'
   }
 
-  function formatPricingCoverageTitle(coveragePct, pricedStr, totalStr, unpricedModelCount, lang) {
+  function formatPricingCoverageSub(coveragePct, unpricedModelCount, lang, rateSource) {
     const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
     const cnt = Math.max(1, Math.round(Number(unpricedModelCount) || 1))
+    const hasCustom = rateSource === 'custom' || rateSource === 'mixed'
+    const base =
+      lang === 'en'
+        ? `${pct}% priced · ${cnt} unpriced ${plural(cnt, 'model', 'models')}`
+        : `覆盖 ${pct}% 用量 · ${cnt} 个模型无官方单价`
+    return hasCustom ? `${base} · ${dict(lang).customRateBadge}` : base
+  }
+
+  function formatPricingCoverageTitle(coveragePct, pricedStr, totalStr, unpricedModelCount, lang, rateSource) {
+    const pct = Math.min(99, Math.max(1, Math.round(Number(coveragePct) || 0)))
+    const cnt = Math.max(1, Math.round(Number(unpricedModelCount) || 1))
+    if (rateSource === 'custom') {
+      if (lang === 'en') {
+        return `Estimated using user-supplied custom rates for ${pct}% of usage (${pricedStr} / ${totalStr} tokens); ${cnt} ${plural(cnt, 'model has', 'models have')} no configured or official API rate.`
+      }
+      return `按用户离线自定义单价估算，覆盖 ${pct}% 用量（${pricedStr} / ${totalStr} tokens），另有 ${cnt} 个模型暂无官方或自定义单价。`
+    }
+    if (rateSource === 'mixed') {
+      if (lang === 'en') {
+        return `Estimated using official API list prices and user custom rates for ${pct}% of usage (${pricedStr} / ${totalStr} tokens); ${cnt} ${plural(cnt, 'model has', 'models have')} no configured or official API rate.`
+      }
+      return `按官方公开 API 单价与用户自定义单价混合估算，覆盖 ${pct}% 用量（${pricedStr} / ${totalStr} tokens），另有 ${cnt} 个模型暂无官方或自定义单价。`
+    }
     if (lang === 'en') {
       return `Estimated using official vendor API list prices for ${pct}% of usage (${pricedStr} / ${totalStr} tokens); ${cnt} ${plural(cnt, 'model has', 'models have')} no published official API rate (e.g. internal component IDs, private proxy aliases, free preview aliases, or local models).`
     }
@@ -602,6 +673,7 @@
         )
       }
     }
+    const rateSource = resolvePricingRateSource(cost)
     if (cov && cov.coveragePct > 0 && cov.coveragePct < 100) {
       lines.push(
         formatPricingCoverageTitle(
@@ -609,11 +681,18 @@
           fmtTokensFn(cov.pricedTokens),
           fmtTokensFn(cost.totalTokens),
           cov.unpricedModelCount,
-          lang
+          lang,
+          rateSource
         )
       )
     }
-    lines.push(d.liveCostDisclaimer)
+    lines.push(
+      rateSource === 'custom'
+        ? d.liveCostDisclaimerCustom
+        : rateSource === 'mixed'
+          ? d.liveCostDisclaimerMixed
+          : d.liveCostDisclaimer
+    )
     return lines.join('\n')
   }
 
@@ -637,9 +716,23 @@
     const usdStr = fmtCostFn(rawUsd)
     if (!usdStr || usdStr === '-') return ''
     const estStr = usdStr.startsWith('<') ? usdStr : `~${usdStr}`
-    if (cov && cov.coveragePct > 0 && cov.coveragePct < 100) {
-      const pct = Math.min(99, Math.max(1, Math.round(cov.coveragePct)))
+    const rateSource = resolvePricingRateSource(day)
+    const isPartial = Boolean(cov && cov.coveragePct > 0 && cov.coveragePct < 100)
+    const pct = isPartial ? Math.min(99, Math.max(1, Math.round(cov.coveragePct))) : 100
+    if (isPartial) {
+      if (rateSource === 'custom') {
+        return lang === 'en' ? `${estStr} (${pct}% priced · custom)` : `${estStr} (${pct}% 计价·自定义)`
+      }
+      if (rateSource === 'mixed') {
+        return lang === 'en' ? `${estStr} (${pct}% priced · incl. custom)` : `${estStr} (${pct}% 计价·含自定义)`
+      }
       return lang === 'en' ? `${estStr} (${pct}% priced)` : `${estStr} (${pct}% 计价)`
+    }
+    if (rateSource === 'custom') {
+      return lang === 'en' ? `${estStr} (custom rate)` : `${estStr}（自定义单价）`
+    }
+    if (rateSource === 'mixed') {
+      return lang === 'en' ? `${estStr} (incl. custom)` : `${estStr}（含自定义单价）`
     }
     return estStr
   }
@@ -678,15 +771,18 @@
       const usdStr = fmtCostFn(rawUsd)
       if (usdStr && usdStr !== '-') {
         const estStr = usdStr.startsWith('<') ? usdStr : `~${usdStr}`
+        const notes = []
         if (entry.isPartial) {
-          return lang === 'en'
-            ? `${base} · ${estStr} (partial)`
-            : `${base} · ${estStr}（部分计价）`
+          notes.push(lang === 'en' ? 'partial' : '部分计价')
         }
         if (entry.isCustomRate) {
-          return lang === 'en'
-            ? `${base} · ${estStr} (${dict(lang).customRateBadge})`
-            : `${base} · ${estStr}（${dict(lang).customRateBadge}）`
+          notes.push(dict(lang).customRateBadge)
+        } else if (entry.isMixedRate) {
+          notes.push(lang === 'en' ? 'incl. custom' : '含自定义单价')
+        }
+        if (notes.length > 0) {
+          const joined = notes.join(' · ')
+          return lang === 'en' ? `${base} · ${estStr} (${joined})` : `${base} · ${estStr}（${joined}）`
         }
         return `${base} · ${estStr}`
       }
@@ -1019,6 +1115,7 @@
     formatHeatmapSummary,
     formatHistoryScopeNote,
     formatUnattributedNotice,
+    resolvePricingRateSource,
     formatPricingCoverageSub,
     formatPricingCoverageTitle,
     formatOfficialModelRateShort,

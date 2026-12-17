@@ -372,60 +372,65 @@ export default function activate(orca: OrcaWorkerApi): void {
   const getResolvedLanguage = (): ResolvedLanguage =>
     resolveLanguage(config.language, lastHostLocale)
 
-  const syncSettings = async (): Promise<boolean> => {
-    if (stopped) return false
-    const myEpoch = ++settingsEpoch
-    try {
-      const s = await orca.settings.get()
-      if (stopped || myEpoch !== settingsEpoch) return false
-      config = {
-        clickOpenMode: normalizeClickOpenMode(s.clickOpenMode),
-        defaultPanelTab: normalizePanelTab(s.defaultPanelTab),
-        popoverAutoClose: s.popoverAutoClose !== false,
-        tokenScope: normalizeScope(s.tokenScope),
-        statusBarPreset: normalizeStatusBarPreset(s.statusBarPreset),
-        statusBarSections: normalizeStatusBarSections(s.statusBarSections),
-        panelTheme: normalizeTheme(s.panelTheme),
-        language: normalizeLanguage(s.language),
-        showAgentPrefix: Boolean(s.showAgentPrefix),
-        pollIntervalSec: normalizePollSec(s.pollIntervalSec),
-        enableCacheExpiryWarning: s.enableCacheExpiryWarning !== false,
-        cacheTtlMinutes: normalizeCacheTtlMinutes(s.cacheTtlMinutes),
-        compactRecommendK: normalizeCompactRecommendK(s.compactRecommendK),
-        opencodeDbPath: typeof s.opencodeDbPath === 'string' ? s.opencodeDbPath : '',
-        piSessionsPath: typeof s.piSessionsPath === 'string' ? s.piSessionsPath : '',
-        hermesStatePath: typeof s.hermesStatePath === 'string' ? s.hermesStatePath : '',
-        dshSessionsPath: typeof s.dshSessionsPath === 'string' ? s.dshSessionsPath : '',
-        zcodeDbPath: typeof s.zcodeDbPath === 'string' ? s.zcodeDbPath : '',
-        customModelRates: typeof s.customModelRates === 'string' ? s.customModelRates : '',
-        enabledSources: {
-          antigravity: s.enableAntigravity !== false,
-          claude: s.enableClaude !== false,
-          codex: s.enableCodex !== false,
-          opencode: s.enableOpenCode !== false,
-          gemini: s.enableGemini !== false,
-          pi: s.enablePi !== false,
-          hermes: s.enableHermes !== false,
-          dsh: s.enableDsh !== false,
-          zcode: s.enableZcode !== false,
-          copilot: s.enableCopilot !== false,
-          omp: s.enableOmp !== false,
-          'prime-agent': s.enablePrimeAgent !== false,
-          openclaw: s.enableOpenClaw !== false,
-          qoder: s.enableQoder !== false,
-          kimi: s.enableKimi !== false,
-          muse: s.enableMuse !== false,
-          devin: s.enableDevin !== false,
-          jcode: s.enableJcode !== false,
-          droid: s.enableDroid !== false,
-          'qwen-code': s.enableQwenCode !== false
+  let latestSettingsSync: Promise<boolean> = Promise.resolve(false)
+  const syncSettings = (): Promise<boolean> => {
+    const task = (async (): Promise<boolean> => {
+      if (stopped) return false
+      const myEpoch = ++settingsEpoch
+      try {
+        const s = await orca.settings.get()
+        if (stopped || myEpoch !== settingsEpoch) return false
+        config = {
+          clickOpenMode: normalizeClickOpenMode(s.clickOpenMode),
+          defaultPanelTab: normalizePanelTab(s.defaultPanelTab),
+          popoverAutoClose: s.popoverAutoClose !== false,
+          tokenScope: normalizeScope(s.tokenScope),
+          statusBarPreset: normalizeStatusBarPreset(s.statusBarPreset),
+          statusBarSections: normalizeStatusBarSections(s.statusBarSections),
+          panelTheme: normalizeTheme(s.panelTheme),
+          language: normalizeLanguage(s.language),
+          showAgentPrefix: Boolean(s.showAgentPrefix),
+          pollIntervalSec: normalizePollSec(s.pollIntervalSec),
+          enableCacheExpiryWarning: s.enableCacheExpiryWarning !== false,
+          cacheTtlMinutes: normalizeCacheTtlMinutes(s.cacheTtlMinutes),
+          compactRecommendK: normalizeCompactRecommendK(s.compactRecommendK),
+          opencodeDbPath: typeof s.opencodeDbPath === 'string' ? s.opencodeDbPath : '',
+          piSessionsPath: typeof s.piSessionsPath === 'string' ? s.piSessionsPath : '',
+          hermesStatePath: typeof s.hermesStatePath === 'string' ? s.hermesStatePath : '',
+          dshSessionsPath: typeof s.dshSessionsPath === 'string' ? s.dshSessionsPath : '',
+          zcodeDbPath: typeof s.zcodeDbPath === 'string' ? s.zcodeDbPath : '',
+          customModelRates: typeof s.customModelRates === 'string' ? s.customModelRates : '',
+          enabledSources: {
+            antigravity: s.enableAntigravity !== false,
+            claude: s.enableClaude !== false,
+            codex: s.enableCodex !== false,
+            opencode: s.enableOpenCode !== false,
+            gemini: s.enableGemini !== false,
+            pi: s.enablePi !== false,
+            hermes: s.enableHermes !== false,
+            dsh: s.enableDsh !== false,
+            zcode: s.enableZcode !== false,
+            copilot: s.enableCopilot !== false,
+            omp: s.enableOmp !== false,
+            'prime-agent': s.enablePrimeAgent !== false,
+            openclaw: s.enableOpenClaw !== false,
+            qoder: s.enableQoder !== false,
+            kimi: s.enableKimi !== false,
+            muse: s.enableMuse !== false,
+            devin: s.enableDevin !== false,
+            jcode: s.enableJcode !== false,
+            droid: s.enableDroid !== false,
+            'qwen-code': s.enableQwenCode !== false
+          }
         }
+        return true
+      } catch {
+        /* keep current config */
+        return false
       }
-      return true
-    } catch {
-      /* keep current config */
-      return false
-    }
+    })()
+    latestSettingsSync = task
+    return task
   }
   const initialSettingsReady = syncSettings()
 
@@ -1458,6 +1463,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     agentFilter: HistoryAgentFilter = 'all'
   ): Promise<UsageHistoryPayload> => {
     await initialSettingsReady
+    await latestSettingsSync
     const now = Date.now()
     if (force || !historyCache || now - historyCache.fetchedAt > 60_000) {
       const scanned = collectAllSessions(

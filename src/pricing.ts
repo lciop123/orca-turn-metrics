@@ -268,10 +268,9 @@ export function parseCustomModelRates(raw?: string | null): CustomModelRateMap {
     const rawKey = line.slice(0, eqIdx).trim()
     const rawVals = line.slice(eqIdx + 1).trim()
     if (!rawKey || !rawVals) continue
-    const parts = rawVals
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0)
+    const parts = rawVals.split(',').map((s) => s.trim())
+    if (parts.length !== 3 && parts.length !== 4) continue
+    if (parts.some((s) => s.length === 0)) continue
     const rate = coerceCustomRateValue(parts)
     if (rate) register(rawKey, rate)
   }
@@ -515,6 +514,7 @@ export function computeSessionCostSummary(
   let unpricedModelCount = 0
 
   let hasCustomRates = false
+  let hasOfficialRates = false
   for (const [model, acc] of byModel.entries()) {
     const tok = acc.input + acc.cached + acc.cacheWrite + acc.output
     if (tok <= 0) continue
@@ -531,6 +531,7 @@ export function computeSessionCostSummary(
       totalSavedUsd += saved
       pricedTokens += tok
       if (isCustom) hasCustomRates = true
+      else hasOfficialRates = true
     } else {
       unpricedTokens += tok
       unpricedModelCount += 1
@@ -555,6 +556,15 @@ export function computeSessionCostSummary(
   const pricingCoverage = computePricingCoverage(pricedTokens, unpricedTokens, unpricedModelCount)
   const primaryPriced = models.find((m) => m.hasPublicRate && m.officialRate)
 
+  const pricingRateSource =
+    hasCustomRates && hasOfficialRates
+      ? 'mixed'
+      : hasCustomRates
+        ? 'custom'
+        : hasOfficialRates
+          ? 'official'
+          : 'none'
+
   return {
     estimatedCostUsd: pricedTokens > 0 ? totalCostUsd : null,
     savedUsd: pricedTokens > 0 && Number.isFinite(totalSavedUsd) ? totalSavedUsd : 0,
@@ -563,6 +573,8 @@ export function computeSessionCostSummary(
     pricingCoverage,
     hasUnpricedModels: unpricedModelCount > 0,
     ...(hasCustomRates ? { hasCustomRates: true } : {}),
+    ...(hasOfficialRates ? { hasOfficialRates: true } : {}),
+    pricingRateSource,
     officialRate: primaryPriced?.officialRate ?? null,
     ...(primaryPriced?.isCustomRate ? { primaryRateIsCustom: true } : {}),
     ...(primaryPriced ? { primaryModel: primaryPriced.model } : {}),

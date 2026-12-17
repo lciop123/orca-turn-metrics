@@ -335,6 +335,7 @@ export interface CacheHealthInfo {
   coldCostUsd: number | null
   warmCostUsd: number | null
   extraCostUsd: number | null
+  isCustomRate?: boolean
   suggestCompact: boolean
   model?: string
 }
@@ -436,6 +437,8 @@ export interface ModelPricePerM {
   output: number
 }
 
+export type PricingRateSource = 'none' | 'official' | 'custom' | 'mixed'
+
 export interface PricingCoverage {
   pricedTokens: number
   unpricedTokens: number
@@ -461,6 +464,8 @@ export interface SessionCostSummary {
   pricingCoverage: PricingCoverage
   hasUnpricedModels: boolean
   hasCustomRates?: boolean
+  hasOfficialRates?: boolean
+  pricingRateSource?: PricingRateSource
   /** Official or custom per-1M unit rate for the primary priced model in this session, if any. */
   officialRate: ModelPricePerM | null
   /** True when `officialRate` comes from user-configured offline customModelRates. */
@@ -586,6 +591,7 @@ export interface DailyHeatmapCell {
   modelBreakdown?: DailyModelBreakdown[]
   estimatedCostUsd: number | null
   pricingCoverage: PricingCoverage
+  pricingRateSource?: PricingRateSource
   level: 0 | 1 | 2 | 3 | 4
 }
 
@@ -640,6 +646,7 @@ export interface ProjectUsageSummary {
   avgTps: number | null
   estimatedCostUsd: number | null
   pricingCoverage: PricingCoverage
+  pricingRateSource?: PricingRateSource
   sharePct: number
 }
 
@@ -670,6 +677,8 @@ export interface UsageHistoryPayload {
   estimatedCostUsd: number | null
   pricingCoverage: PricingCoverage
   hasCustomRates?: boolean
+  hasOfficialRates?: boolean
+  pricingRateSource?: PricingRateSource
   unattributedTokens: number
   unattributedSessions: number
   heatmapDays: DailyHeatmapCell[]

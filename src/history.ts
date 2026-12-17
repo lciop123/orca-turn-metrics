@@ -457,6 +457,8 @@ export function buildUsageHistory(
     pricedTokens: number
     unpricedTokens: number
     unpricedModels: Set<string>
+    hasCustomRates: boolean
+    hasOfficialRates: boolean
   }
   const dayMap = new Map<string, DayAcc>()
 
@@ -509,6 +511,8 @@ export function buildUsageHistory(
     pricedTokens: number
     unpricedTokens: number
     unpricedModels: Set<string>
+    hasCustomRates: boolean
+    hasOfficialRates: boolean
   }
   const projectAccMap = new Map<string, ProjectAcc>()
 
@@ -603,7 +607,9 @@ export function buildUsageHistory(
           costUsd: 0,
           pricedTokens: 0,
           unpricedTokens: 0,
-          unpricedModels: new Set()
+          unpricedModels: new Set(),
+          hasCustomRates: false,
+          hasOfficialRates: false
         }
         dayMap.set(b.date, dAcc)
       }
@@ -626,7 +632,12 @@ export function buildUsageHistory(
         if (bucketCost != null) {
           dModel.costUsd += bucketCost
           dModel.hasOfficialRate = true
-          if (isCustom) dModel.isCustomRate = true
+          if (isCustom) {
+            dModel.isCustomRate = true
+            dAcc.hasCustomRates = true
+          } else {
+            dAcc.hasOfficialRates = true
+          }
           dAcc.costUsd += bucketCost
           dAcc.pricedTokens += bTok
         } else {
@@ -717,7 +728,9 @@ export function buildUsageHistory(
           costUsd: 0,
           pricedTokens: 0,
           unpricedTokens: 0,
-          unpricedModels: new Set()
+          unpricedModels: new Set(),
+          hasCustomRates: false,
+          hasOfficialRates: false
         }
         projectAccMap.set(proj.projectKey, pAcc)
       }
@@ -735,6 +748,8 @@ export function buildUsageHistory(
         if (bucketCost != null) {
           pAcc.costUsd += bucketCost
           pAcc.pricedTokens += bTok
+          if (isCustom) pAcc.hasCustomRates = true
+          else pAcc.hasOfficialRates = true
         } else {
           pAcc.unpricedTokens += bTok
           pAcc.unpricedModels.add(modelName)
@@ -808,6 +823,14 @@ export function buildUsageHistory(
               ...(entry.isCustomRate ? { isCustomRate: true } : {})
             }))
         : undefined
+    const dRateSource =
+      b?.hasCustomRates && b?.hasOfficialRates
+        ? 'mixed'
+        : b?.hasCustomRates
+          ? 'custom'
+          : b?.hasOfficialRates
+            ? 'official'
+            : 'none'
     heatmapDays.push({
       date: dateKey,
       inputTokens: dIn,
@@ -823,6 +846,7 @@ export function buildUsageHistory(
       ...(dayModelBreakdown ? { modelBreakdown: dayModelBreakdown } : {}),
       estimatedCostUsd: dCov.pricedTokens > 0 ? b!.costUsd : null,
       pricingCoverage: dCov,
+      pricingRateSource: dRateSource,
       level: computeHeatmapLevel(tok, maxTokens, p25, p50, p75)
     })
   }
@@ -832,6 +856,7 @@ export function buildUsageHistory(
   let totalUnpricedTokens = 0
   let totalUnpricedModelCount = 0
   let hasCustomRates = false
+  let hasOfficialRates = false
 
   const models: ModelUsageSummary[] = [...modelAccMap.values()]
     .map((m) => {
@@ -848,6 +873,7 @@ export function buildUsageHistory(
         totalCostUsd += cost
         totalPricedTokens += mTotal
         if (isCustom) hasCustomRates = true
+        else hasOfficialRates = true
       } else if (mTotal > 0) {
         totalUnpricedTokens += mTotal
         totalUnpricedModelCount += 1
@@ -909,6 +935,14 @@ export function buildUsageHistory(
         .sort((a, b) => b[1] - a[1])
         .map(([name]) => name)
       const pCov = computePricingCoverage(p.pricedTokens, p.unpricedTokens, p.unpricedModels.size)
+      const pRateSource =
+        p.hasCustomRates && p.hasOfficialRates
+          ? 'mixed'
+          : p.hasCustomRates
+            ? 'custom'
+            : p.hasOfficialRates
+              ? 'official'
+              : 'none'
       return {
         projectKey: p.projectKey,
         projectName: p.projectName,
@@ -928,6 +962,7 @@ export function buildUsageHistory(
         avgTps: p.timedOut > 0 && p.timedGenMs > 0 ? p.timedOut / (p.timedGenMs / 1000) : null,
         estimatedCostUsd: pCov.pricedTokens > 0 ? p.costUsd : null,
         pricingCoverage: pCov,
+        pricingRateSource: pRateSource,
         sharePct: totalTokens > 0 ? Math.round((pTotal / totalTokens) * 1000) / 10 : 0
       }
     })
@@ -939,6 +974,15 @@ export function buildUsageHistory(
   if (agentFilter !== 'all' && !availableAgents.includes(agentFilter)) {
     availableAgents.push(agentFilter)
   }
+
+  const pricingRateSource =
+    hasCustomRates && hasOfficialRates
+      ? 'mixed'
+      : hasCustomRates
+        ? 'custom'
+        : hasOfficialRates
+          ? 'official'
+          : 'none'
 
   return {
     generatedAt: nowMs,
@@ -963,6 +1007,8 @@ export function buildUsageHistory(
     estimatedCostUsd: pricingCoverage.pricedTokens > 0 ? totalCostUsd : null,
     pricingCoverage,
     ...(hasCustomRates ? { hasCustomRates: true } : {}),
+    ...(hasOfficialRates ? { hasOfficialRates: true } : {}),
+    pricingRateSource,
     unattributedTokens,
     unattributedSessions,
     heatmapDays,

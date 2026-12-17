@@ -1156,6 +1156,484 @@ test('v1.11.0 Worker end-to-end: customModelRates + getHistory agent filter + do
 })
 
 /* ============================================================================
+ * Review Regression Tests (4 Concrete Fixes from Review of c34a2cc)
+ * ========================================================================== */
+
+test('v1.11.0 Review Fix #1: pi.ts does not double-count inclusive reasoning tokens (6374 in + 1381 out = 7755 total, 1374 reasoning, 60113 ms -> 22.97 tok/s)', async () => {
+  clearPiCache()
+  await withTempDir((dir) => {
+    const t0 = Date.UTC(2026, 9, 10, 3, 47, 37)
+    const inclusiveFile = path.join(dir, 'pi-inclusive-reasoning.jsonl')
+    fs.writeFileSync(
+      inclusiveFile,
+      [
+        JSON.stringify({ type: 'session', id: 'pi-inc-1', cwd: '/proj/pi', timestamp: new Date(t0 - 1000).toISOString() }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(t0).toISOString(),
+          message: { role: 'user', content: 'Explain inclusive reasoning tokens', timestamp: t0 }
+        }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(t0 + 60113).toISOString(),
+          message: {
+            role: 'assistant',
+            model: 'gpt-5.4',
+            timestamp: t0,
+            duration: 60113,
+            stopReason: 'stop',
+            usage: {
+              input: 6374,
+              output: 1381,
+              cacheRead: 0,
+              cacheWrite: 0,
+              reasoning: 1374,
+              totalTokens: 7755
+            }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+
+    const inc = parsePiFile(inclusiveFile, t0 + 120_000)
+    assert.ok(inc)
+    assert.equal(inc.turnCount, 1)
+    assert.equal(inc.totals.input, 6374)
+    assert.equal(inc.totals.output, 1381, 'inclusive output must NOT add reasoning a second time')
+    assert.equal(inc.totals.reasoning, 1374, 'reasoning tokens remain tracked for reasoning share')
+    assert.equal(inc.totals.totalTokens, 7755)
+    assert.ok(inc.latestTurn?.tps != null)
+    assert.equal(Number(inc.latestTurn.tps.toFixed(2)), 22.97, '60113 ms / 1381 out must yield 22.97 tok/s, not 45.83')
+
+    // Explicit additive totalTokens schema (totalTokens = input + output + reasoning) still adds cleanly
+    const additiveFile = path.join(dir, 'pi-additive-reasoning.jsonl')
+    fs.writeFileSync(
+      additiveFile,
+      [
+        JSON.stringify({ type: 'session', id: 'pi-add-1', cwd: '/proj/pi', timestamp: new Date(t0 - 1000).toISOString() }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(t0).toISOString(),
+          message: { role: 'user', content: 'Explicit additive schema', timestamp: t0 }
+        }),
+        JSON.stringify({
+          type: 'message',
+          timestamp: new Date(t0 + 2000).toISOString(),
+          message: {
+            role: 'assistant',
+            model: 'claude-sonnet-4-5',
+            timestamp: t0,
+            duration: 2000,
+            stopReason: 'stop',
+            usage: {
+              input: 500,
+              output: 120,
+              cacheRead: 1000,
+              cacheWrite: 0,
+              reasoning: 80,
+              totalTokens: 1700
+            }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+    const add = parsePiFile(additiveFile, t0 + 120_000)
+    assert.ok(add)
+    assert.equal(add.totals.output, 200)
+    assert.equal(add.totals.reasoning, 80)
+    assert.equal(add.totals.totalTokens, 1700)
+    assert.equal(Math.round(add.latestTurn?.tps || 0), 100)
+  })
+})
+
+test('v1.11.0 Review Fix #2: blocks stale CSV export while Agent filter is pending, drops out-of-order replies, and auto-refreshes History + CSV on customModelRates change', async () => {
+  const now = new Date(2026, 11, 17, 16, 0, 0).getTime()
+  const day = toLocalDateKey(now)
+  const makeSess = (source: 'dsh' | 'codex' | 'omp', id: string, model: string, input: number, cached: number, output: number): SessionMetrics => ({
+    key: `${source}:${id}`,
+    source,
+    sessionId: id,
+    title: `${source} task`,
+    cwd: '/proj/app',
+    model,
+    updatedAt: now - 60_000,
+    running: false,
+    turnCount: 1,
+    totals: { input, cached, cacheWrite: 0, output, reasoning: 0, totalTokens: input + cached + output, cachePct: 0 },
+    latestTurn: {
+      turnIndex: 1,
+      startedAt: now - 62_000,
+      endedAt: now - 60_000,
+      model,
+      input,
+      cached,
+      cacheWrite: 0,
+      output,
+      reasoning: 0,
+      ttftMs: 200,
+      genMs: 1000,
+      durMs: 1200,
+      tps: 50,
+      live: false
+    },
+    latestContext: { input, cached, cacheWrite: 0, output, reasoning: 0, totalTokens: input + cached + output, cachePct: 0 },
+    avgTps: 50,
+    avgTtftMs: 200,
+    turns: [],
+    usageBuckets: [
+      {
+        date: day,
+        model,
+        input,
+        cached,
+        cacheWrite: 0,
+        output,
+        reasoning: 0,
+        totalTokens: input + cached + output,
+        turns: 1,
+        calls: 1
+      }
+    ]
+  })
+
+  // Pricing fixture: 300k input + 20k cached + 10k output on 'custom-x'
+  // Rate A (`custom-x=2,0.2,33.95`): 0.3*2 + 0.02*0.2 + 0.01*33.95 = 0.6 + 0.004 + 0.3395 = $0.9435
+  // Rate B (`custom-x=10,0.2,33.95`): 0.3*10 + 0.02*0.2 + 0.01*33.95 = 3.0 + 0.004 + 0.3395 = $3.3435
+  const codexSess = makeSess('codex', 'c1', 'custom-x', 300_000, 20_000, 10_000)
+  const dshSess = makeSess('dsh', 'd1', 'deepseek-chat', 100_000, 0, 5_000)
+  const ompSess = makeSess('omp', 'o1', 'claude-sonnet-4-5', 80_000, 0, 4_000)
+  const allSessions = [codexSess, dshSess, ompSess]
+
+  let currentRatesStr = 'custom-x=2,0.2,33.95'
+  const pendingHistoryResolvers: Array<{ agent: string; rates: string; resolve: () => void }> = []
+  let holdHistoryRequests = false
+  const savedExports: Array<{ suggestedName: string; data: string }> = []
+
+  const buildState = (): MetricsStatePayload => {
+    const customRates = parseCustomModelRates(currentRatesStr)
+    return {
+      updatedAt: now,
+      config: {
+        clickOpenMode: 'sidebar',
+        defaultPanelTab: 'history',
+        popoverAutoClose: true,
+        tokenScope: 'session',
+        statusBarPreset: 'full',
+        statusBarSections: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed'],
+        panelTheme: 'dark',
+        language: 'en',
+        showAgentPrefix: false,
+        pollIntervalSec: 3,
+        enableCacheExpiryWarning: true,
+        cacheTtlMinutes: 5,
+        compactRecommendK: 120,
+        opencodeDbPath: '',
+        piSessionsPath: '',
+        hermesStatePath: '',
+        customModelRates: currentRatesStr,
+        enabledSources: {}
+      },
+      resolvedLanguage: 'en',
+      selectedKey: codexSess.key,
+      pinnedKey: null,
+      followMode: 'workspace-recent',
+      active: codexSess,
+      activeCost: computeSessionCostSummary(codexSess, customRates),
+      cacheHealth: computeCacheHealth(codexSess, {
+        nowMs: now,
+        cacheTtlMinutes: 5,
+        compactRecommendK: 120,
+        customRates
+      }),
+      sessions: allSessions,
+      statusBarText: '330k',
+      statusBarTone: 'neutral'
+    }
+  }
+
+  const h = createPanelHarness({
+    lang: 'en',
+    rpcHandler: async (name, input) => {
+      if (name === 'getState') return buildState()
+      if (name === 'getHistory') {
+        const agent = input?.agent || 'all'
+        const range = input?.range || '365d'
+        const ratesSnapshot = currentRatesStr
+        if (holdHistoryRequests) {
+          await new Promise<void>((resolve) => {
+            pendingHistoryResolvers.push({ agent, rates: ratesSnapshot, resolve })
+          })
+        }
+        return buildUsageHistory(allSessions, range, now, undefined, {
+          agentFilter: agent,
+          customRates: parseCustomModelRates(ratesSnapshot)
+        })
+      }
+      return {}
+    }
+  })
+
+  // Attach host saveAs capture to inspect real exported CSV payloads
+  h.win.orca.files = {
+    saveAs: async (payload: { suggestedName: string; data: string }) => {
+      savedExports.push(payload)
+      return { status: 'saved' }
+    }
+  }
+
+  try {
+    // Allow initial init() -> getState + getHistory to settle
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(h.ui.isHistoryAlignedForExport(), true)
+    assert.equal(h.getEl('exportCsvBtn').disabled, false)
+
+    // 1. Switch Agent filter All -> Codex while getHistory is pending: must block stale CSV export!
+    holdHistoryRequests = true
+    h.ui.setHistoryAgentFilter('codex')
+    assert.equal(h.ui.isHistoryAlignedForExport(), false, 'must be unaligned while codex history is pending')
+    assert.equal(h.getEl('exportCsvBtn').disabled, true, 'export button must be disabled while agent filter is pending')
+
+    const staleAttempt = await h.ui.exportHistoryCsv('all')
+    assert.equal(staleAttempt.status, 'stale', 'must refuse exporting previous All history while Codex is pending')
+    assert.equal(savedExports.length, 0, 'must NOT leak DSH/OMP via stale export')
+
+    // 2. Out-of-order responses: switch Codex -> DSH, resolve DSH first, then slow Codex -> DSH must win!
+    h.ui.setHistoryAgentFilter('dsh')
+    assert.equal(pendingHistoryResolvers.length, 2)
+    // Resolve DSH (index 1) first
+    pendingHistoryResolvers[1].resolve()
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(h.ui.isHistoryAlignedForExport(), true)
+    assert.equal(h.ui.getHistoryAgentFilter(), 'dsh')
+
+    // Now resolve stale Codex (index 0): must be dropped!
+    pendingHistoryResolvers[0].resolve()
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(h.ui.getHistoryAgentFilter(), 'dsh', 'stale out-of-order Codex response must be dropped')
+
+    const dshExport = await h.ui.exportHistoryCsv('all')
+    assert.equal(dshExport.status, 'saved')
+    assert.match(savedExports[0].suggestedName, /-dsh-/)
+    assert.ok(savedExports[0].data.includes('deepseek-chat'))
+    assert.ok(!savedExports[0].data.includes('custom-x'), 'DSH export must not include Codex rows')
+    assert.ok(!savedExports[0].data.includes('claude-sonnet-4-5'), 'DSH export must not include OMP rows')
+
+    // 3. Switch to Codex cleanly (unheld) and verify initial custom rate ($0.9435) matches Live & History
+    holdHistoryRequests = false
+    pendingHistoryResolvers.length = 0
+    h.ui.setHistoryAgentFilter('codex')
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(h.ui.isHistoryAlignedForExport(), true)
+    const expBefore = await h.ui.exportHistoryCsv('overview')
+    assert.equal(expBefore.status, 'saved')
+    assert.ok(savedExports[1].data.includes('0.9435'), `Expected initial rate 0.9435 in CSV:\n${savedExports[1].data}`)
+
+    // 4. Update customModelRates (input 2 -> 10): Live updates to $3.3435, History + CSV auto-refresh to $3.3435!
+    holdHistoryRequests = true
+    currentRatesStr = 'custom-x=10,0.2,33.95'
+    const updatedState = buildState()
+    assert.equal(Number(updatedState.activeCost?.estimatedCostUsd?.toFixed(4)), 3.3435)
+    h.ui.render(updatedState, { immediate: true })
+
+    // While auto-refresh getHistory is still pending, stale $0.9435 CSV export MUST be blocked!
+    assert.equal(h.ui.isHistoryAlignedForExport(), false, 'must block stale CSV export after customModelRates update until history reloads')
+    assert.equal(h.getEl('exportCsvBtn').disabled, true)
+    const staleRateAttempt = await h.ui.exportHistoryCsv('overview')
+    assert.equal(staleRateAttempt.status, 'stale')
+
+    // Resolve the auto-triggered history reload
+    assert.equal(pendingHistoryResolvers.length, 1, 'render(state) must auto-trigger getHistory on customModelRates change')
+    pendingHistoryResolvers[0].resolve()
+    await new Promise((r) => setTimeout(r, 20))
+
+    assert.equal(h.ui.isHistoryAlignedForExport(), true)
+    assert.equal(h.getEl('exportCsvBtn').disabled, false)
+    const expAfter = await h.ui.exportHistoryCsv('overview')
+    assert.equal(expAfter.status, 'saved')
+    assert.ok(savedExports[2].data.includes('3.3435'), `Expected updated rate 3.3435 in CSV:\n${savedExports[2].data}`)
+    assert.ok(!savedExports[2].data.includes('0.9435'), 'Old stale $0.9435 must be gone from CSV')
+  } finally {
+    h.dispose()
+  }
+})
+
+test('v1.11.0 Review Fix #3: customModelRates shorthand strictly rejects empty segments like gpt-5.4=2,,3,15 without shifting columns', () => {
+  const rates = parseCustomModelRates(`
+    gpt-5.4=2,,3,15
+    empty-leading=,0.2,10
+    empty-trailing=2,0.2,10,
+    empty-middle=2,,10
+    too-many=2,0.2,3,15,99
+    valid-model=4,0.4,5,20
+  `)
+  // Malformed shorthand entries must NOT be registered or shifted
+  assert.equal(rates.has('gpt-5.4'), false, 'gpt-5.4=2,,3,15 must be rejected instead of shifting cacheRead=3, cacheWrite=2')
+  assert.equal(lookupModelPriceDetail('gpt-5.4', rates)?.isCustom, false, 'gpt-5.4 must fall back to built-in official rate')
+  assert.deepEqual(lookupModelPrice('gpt-5.4', rates), lookupModelPrice('gpt-5.4'))
+  assert.equal(lookupModelPrice('empty-leading', rates), null)
+  assert.equal(lookupModelPrice('empty-trailing', rates), null)
+  assert.equal(lookupModelPrice('empty-middle', rates), null)
+  assert.equal(lookupModelPrice('too-many', rates), null)
+
+  // Valid entry on another line still parses cleanly
+  assert.equal(lookupModelPriceDetail('valid-model', rates)?.isCustom, true)
+  assert.deepEqual(lookupModelPrice('valid-model', rates), { input: 4, cached: 0.4, cacheWrite: 5, output: 20 })
+})
+
+test('v1.11.0 Review Fix #4: honest custom-only vs mixed vs official copy across Live, History, Cache Health, Heatmap & CSV in EN and ZH', () => {
+  const now = new Date(2026, 11, 17, 16, 0, 0).getTime()
+  const day = toLocalDateKey(now)
+  const customRates = parseCustomModelRates('my-private-model=5,0.5,25')
+
+  const customOnlySess: SessionMetrics = {
+    key: 'pi:custom-only',
+    source: 'pi',
+    sessionId: 'custom-only',
+    title: 'Custom only',
+    cwd: '/proj/custom',
+    model: 'my-private-model',
+    updatedAt: now - 10 * 60_000,
+    running: false,
+    turnCount: 1,
+    totals: { input: 100_000, cached: 100_000, cacheWrite: 0, output: 10_000, reasoning: 0, totalTokens: 210_000, cachePct: 50 },
+    latestTurn: {
+      turnIndex: 1,
+      startedAt: now - 10 * 60_000 - 2000,
+      endedAt: now - 10 * 60_000,
+      model: 'my-private-model',
+      input: 100_000,
+      cached: 100_000,
+      cacheWrite: 0,
+      output: 10_000,
+      reasoning: 0,
+      ttftMs: 250,
+      genMs: 1000,
+      durMs: 1250,
+      tps: 10,
+      live: false,
+      endContextTokens: 210_000
+    },
+    latestContext: { input: 100_000, cached: 100_000, cacheWrite: 0, output: 10_000, reasoning: 0, totalTokens: 210_000, cachePct: 50 },
+    avgTps: 10,
+    avgTtftMs: 250,
+    turns: [],
+    usageBuckets: [
+      { date: day, model: 'my-private-model', input: 100_000, cached: 100_000, cacheWrite: 0, output: 10_000, reasoning: 0, totalTokens: 210_000, turns: 1, calls: 1 }
+    ]
+  }
+
+  const officialSess: SessionMetrics = {
+    ...customOnlySess,
+    key: 'codex:official-only',
+    source: 'codex',
+    sessionId: 'official-only',
+    model: 'gpt-5.4',
+    latestTurn: { ...customOnlySess.latestTurn!, model: 'gpt-5.4' },
+    usageBuckets: [
+      { date: day, model: 'gpt-5.4', input: 100_000, cached: 100_000, cacheWrite: 0, output: 10_000, reasoning: 0, totalTokens: 210_000, turns: 1, calls: 1 }
+    ]
+  }
+
+  const customLiveCost = computeSessionCostSummary(customOnlySess, customRates)!
+  const customCacheHealth = computeCacheHealth(customOnlySess, {
+    nowMs: now,
+    cacheTtlMinutes: 5,
+    compactRecommendK: 120,
+    customRates
+  })
+  const customHist = buildUsageHistory([customOnlySess], '30d', now, undefined, { customRates })
+  const mixedHist = buildUsageHistory([customOnlySess, officialSess], '30d', now, undefined, { customRates })
+
+  assert.equal(customLiveCost.pricingRateSource, 'custom')
+  assert.equal(customCacheHealth.isCustomRate, true)
+  assert.equal(customHist.pricingRateSource, 'custom')
+  assert.equal(mixedHist.pricingRateSource, 'mixed')
+
+  for (const lang of ['en', 'zh'] as const) {
+    const h = createPanelHarness({ lang })
+    try {
+      // 1. Custom-only Live Session strip & tooltip
+      h.ui.renderLiveCostStrip(customOnlySess, customLiveCost, { immediate: true })
+      const liveLabel = h.getEl('liveCostLabel').textContent
+      const liveTip = h.getEl('liveCostStrip').title
+      if (lang === 'en') {
+        assert.match(liveLabel, /Custom/i)
+        assert.match(liveTip, /user-supplied offline custom rates/i)
+        assert.doesNotMatch(liveTip, /Estimated using official vendor API list prices/i)
+        assert.doesNotMatch(liveTip, CJK_RE)
+      } else {
+        assert.match(liveLabel, /自定义单价估值/)
+        assert.match(liveTip, /按用户离线自定义单价估算/)
+        assert.doesNotMatch(liveTip, /按官方公开 API 刊例价估算/)
+      }
+
+      // 2. Custom-only Cache Health cost tooltip
+      h.ui.renderCacheHealth(customCacheHealth, now)
+      const chCostTitle = h.getEl('chCostText').title
+      if (lang === 'en') {
+        assert.match(chCostTitle, /user-supplied custom rates/i)
+        assert.doesNotMatch(chCostTitle, /public model pricing/i)
+        assert.doesNotMatch(chCostTitle, CJK_RE)
+      } else {
+        assert.match(chCostTitle, /用户离线自定义单价/)
+        assert.doesNotMatch(chCostTitle, /模型公开单价/)
+      }
+
+      // 3. Custom-only Usage History KPI tile & Heatmap & CSV Overview
+      h.ui.renderHistory(customHist, { immediate: true })
+      const kpiLabelCustom = h.getEl('kpiCostLabel').textContent
+      const kpiSubCustom = h.getEl('hCostSub').textContent
+      const kpiTitleCustom = h.getEl('kpiCostTile').title
+      const hmDayCustom = customHist.heatmapDays.find((d) => d.date === day)!
+      const hmTipCustom = h.i18n.formatHeatmapDayTip(hmDayCustom, '210k', lang, { showValue: true, fmtCost: (u: number) => `$${u.toFixed(2)}` })
+      if (lang === 'en') {
+        assert.match(kpiLabelCustom, /Custom Value/)
+        assert.match(kpiSubCustom, /Custom rates/)
+        assert.match(kpiTitleCustom, /user-supplied offline custom rates/i)
+        assert.doesNotMatch(kpiTitleCustom, /matched official vendor API list prices/i)
+        assert.match(hmTipCustom, /custom rate/i)
+        assert.doesNotMatch(kpiTitleCustom, CJK_RE)
+        assert.doesNotMatch(hmTipCustom, CJK_RE)
+      } else {
+        assert.match(kpiLabelCustom, /自定义估值/)
+        assert.match(kpiSubCustom, /自定义单价/)
+        assert.match(kpiTitleCustom, /用户离线自定义单价/)
+        assert.doesNotMatch(kpiTitleCustom, /均已匹配官方公开 API 刊例价/)
+        assert.match(hmTipCustom, /自定义单价/)
+      }
+
+      const ovCustom = parseCsvRows(h.ui.buildHistoryCsv(customHist, { scope: 'overview', valueDisplayMode: 'api-value', lang }))
+      assert.equal(ovCustom[1][ovCustom[0].indexOf('pricing_rate_source')], 'custom')
+
+      // 4. Mixed official + custom History KPI tile & Heatmap & CSV Overview
+      h.ui.renderHistory(mixedHist, { immediate: true })
+      const kpiSubMixed = h.getEl('hCostSub').textContent
+      const kpiTitleMixed = h.getEl('kpiCostTile').title
+      const hmDayMixed = mixedHist.heatmapDays.find((d) => d.date === day)!
+      const hmTipMixed = h.i18n.formatHeatmapDayTip(hmDayMixed, '420k', lang, { showValue: true, fmtCost: (u: number) => `$${u.toFixed(2)}` })
+      if (lang === 'en') {
+        assert.match(kpiSubMixed, /Official \+ custom/i)
+        assert.match(kpiTitleMixed, /mix of official vendor API list prices and user custom rates/i)
+        assert.match(hmTipMixed, /incl\. custom/i)
+        assert.doesNotMatch(kpiTitleMixed, CJK_RE)
+        assert.doesNotMatch(hmTipMixed, CJK_RE)
+      } else {
+        assert.match(kpiSubMixed, /官方 \+ 自定义单价/)
+        assert.match(kpiTitleMixed, /官方公开 API 刊例价与用户离线自定义单价/)
+        assert.match(hmTipMixed, /含自定义单价/)
+      }
+
+      const ovMixed = parseCsvRows(h.ui.buildHistoryCsv(mixedHist, { scope: 'overview', valueDisplayMode: 'api-value', lang }))
+      assert.equal(ovMixed[1][ovMixed[0].indexOf('pricing_rate_source')], 'mixed')
+    } finally {
+      h.dispose()
+    }
+  }
+})
+
+/* ============================================================================
  * Strict Manifest, Version & Capabilities Hygiene Gate
  * ========================================================================== */
 

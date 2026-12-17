@@ -246,12 +246,35 @@ function feedPiLine(state: PiParseState, line: string): void {
   const rawProvider = String(msg.provider || '').trim()
   const mModel = normalizeModelName(rawModel, rawProvider)
   if (mModel) state.model = mModel
-  // pi reports usage.output and usage.reasoning separately (additive-style)
+  // pi / OMP real logs emit `totalTokens` where `output` ALREADY includes `reasoning` (inclusive).
+  // Legacy/minimal fixtures without `totalTokens` (or with additive `totalTokens`) keep additive semantics.
+  const rawOutput = Math.max(0, Number(usage.output || 0))
   const reasoning = Math.max(0, Number(usage.reasoning || 0))
-  const output = Math.max(0, Number(usage.output || 0)) + reasoning
   const input = Math.max(0, Number(usage.input || 0))
   const cached = Math.max(0, Number(usage.cacheRead || usage.cache_read || 0))
   const cacheWrite = Math.max(0, Number(usage.cacheWrite || usage.cache_write || 0))
+  const rawTotal = Number(usage.totalTokens ?? usage.total_tokens ?? 0)
+  const reportedTotal = Number.isFinite(rawTotal) && rawTotal > 0 ? rawTotal : 0
+  const sumWithoutReasoning = input + cached + cacheWrite + rawOutput
+  const sumWithReasoning = sumWithoutReasoning + reasoning
+  let output: number
+  if (reasoning <= 0) {
+    output = rawOutput
+  } else if (reportedTotal > 0) {
+    const diffInclusive = Math.abs(reportedTotal - sumWithoutReasoning)
+    const diffAdditive = Math.abs(reportedTotal - sumWithReasoning)
+    if (diffInclusive <= 2 && diffInclusive < diffAdditive) {
+      output = Math.max(rawOutput, reasoning)
+    } else if (diffAdditive <= 2) {
+      output = rawOutput + reasoning
+    } else if (reportedTotal < sumWithReasoning && diffInclusive < diffAdditive) {
+      output = Math.max(rawOutput, reasoning)
+    } else {
+      output = rawOutput + reasoning
+    }
+  } else {
+    output = rawOutput + reasoning
+  }
 
   const explicitDurMs = readPositiveFiniteMs(msg.duration, msg.durationMs)
   const explicitTtftMs = readPositiveFiniteMs(msg.ttft, msg.ttftMs)

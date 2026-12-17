@@ -267,6 +267,7 @@ export function computeCacheHealth(
     coldCostUsd: costEst ? costEst.coldCostUsd : null,
     warmCostUsd: costEst ? costEst.warmCostUsd : null,
     extraCostUsd: costEst ? costEst.extraCostUsd : null,
+    ...(costEst?.isCustomRate ? { isCustomRate: true } : {}),
     suggestCompact,
     model
   }
