@@ -898,8 +898,24 @@
     return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`
   }
 
-  function formatRuntimeStatusBar(ms) {
+  function formatRuntimeStatusBar(ms, isLive) {
     if (ms == null || !Number.isFinite(ms) || ms < 0) return '--'
+    if (!isLive) {
+      if (ms > 0 && ms < 1000) return `${Math.round(ms)}ms`
+      if (ms < 59_950) {
+        const sec1 = Math.round(ms / 100) / 10
+        return Number.isInteger(sec1) ? `${sec1}s` : `${sec1.toFixed(1)}s`
+      }
+      const totalSec = Math.round(ms / 1000)
+      const totalMin = Math.floor(totalSec / 60)
+      if (totalMin < 60) {
+        const sec = totalSec % 60
+        return `${totalMin}m${String(sec).padStart(2, '0')}s`
+      }
+      const totalHours = Math.floor(totalMin / 60)
+      const remMin = totalMin % 60
+      return `${totalHours}h${String(remMin).padStart(2, '0')}m`
+    }
     const totalSec = Math.floor(ms / 1000)
     if (totalSec < 60) return `${totalSec}s`
     const totalMin = Math.floor(totalSec / 60)
@@ -912,8 +928,24 @@
     return `${totalHours}h${String(remMin).padStart(2, '0')}m`
   }
 
-  function formatRuntimeReadable(ms) {
+  function formatRuntimeReadable(ms, isLive) {
     if (ms == null || !Number.isFinite(ms) || ms < 0) return '—'
+    if (!isLive) {
+      if (ms > 0 && ms < 1000) return `${Math.round(ms)}ms`
+      if (ms < 59_950) {
+        const sec1 = Math.round(ms / 100) / 10
+        return Number.isInteger(sec1) ? `${sec1}s` : `${sec1.toFixed(1)}s`
+      }
+      const totalSec = Math.round(ms / 1000)
+      const totalMin = Math.floor(totalSec / 60)
+      if (totalMin < 60) {
+        const sec = totalSec % 60
+        return sec > 0 ? `${totalMin}m ${sec}s` : `${totalMin}m`
+      }
+      const totalHours = Math.floor(totalMin / 60)
+      const remMin = totalMin % 60
+      return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`
+    }
     const totalSec = Math.floor(ms / 1000)
     if (totalSec < 60) return `${totalSec}s`
     const totalMin = Math.floor(totalSec / 60)
@@ -940,9 +972,10 @@
       const remMin = totalMin % 60
       return `${totalHours}h ${remMin}m`
     }
+    if (ms === 0) return '0s'
     if (ms < 1000) return `${Math.round(ms)}ms`
-    if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`
-    const totalSec = Math.floor(ms / 1000)
+    if (ms < 59_950) return `${(ms / 1000).toFixed(1)}s`
+    const totalSec = Math.round(ms / 1000)
     const totalMin = Math.floor(totalSec / 60)
     if (totalMin < 60) {
       const sec = totalSec % 60
@@ -970,7 +1003,7 @@
   function formatSessionActiveRuntime(ms, timedTurns, totalTurns, active, source, lang) {
     const isObs = Boolean(active && source === 'observed')
     const hasVal = ms != null && Number.isFinite(ms) && ms >= 0
-    const durStr = hasVal ? formatRuntimeReadable(ms) : '—'
+    const durStr = hasVal ? formatRuntimeReadable(ms, Boolean(active)) : '—'
     const effTimed = Math.max(0, Number(timedTurns || 0)) + (active ? 1 : 0)
     const effTotal = Math.max(effTimed, Number(totalTurns || 0))
     const isPartial = hasVal && effTotal > 0 && effTimed < effTotal

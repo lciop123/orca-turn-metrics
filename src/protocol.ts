@@ -771,9 +771,28 @@ export function fmtTps(tps: number | null | undefined, live = false): string {
   return `${live ? '~' : ''}${tps.toFixed(1)} tok/s`
 }
 
-/** Compact runtime formatting for bottom status bar (`42s`, `1m24s`, `1h05m`). */
-export function fmtRuntimeStatusBar(ms: number | null | undefined): string {
+/** Compact runtime formatting for bottom status bar (`7.9s`, `42s`, `1m24s`, `1h05m`). */
+export function fmtRuntimeStatusBar(
+  ms: number | null | undefined,
+  isLive = false
+): string {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return '--'
+  if (!isLive) {
+    if (ms > 0 && ms < 1000) return `${Math.round(ms)}ms`
+    if (ms < 59_950) {
+      const sec1 = Math.round(ms / 100) / 10
+      return Number.isInteger(sec1) ? `${sec1}s` : `${sec1.toFixed(1)}s`
+    }
+    const totalSec = Math.round(ms / 1000)
+    const totalMin = Math.floor(totalSec / 60)
+    if (totalMin < 60) {
+      const sec = totalSec % 60
+      return `${totalMin}m${String(sec).padStart(2, '0')}s`
+    }
+    const totalHours = Math.floor(totalMin / 60)
+    const remMin = totalMin % 60
+    return `${totalHours}h${String(remMin).padStart(2, '0')}m`
+  }
   const totalSec = Math.floor(ms / 1000)
   if (totalSec < 60) return `${totalSec}s`
   const totalMin = Math.floor(totalSec / 60)
@@ -875,6 +894,7 @@ function composeSectionCandidates(params: {
   tpsShort: string
   tpsTight: string
   durationMs: number | null
+  durationLive?: boolean
 }): string[] {
   const set = new Set<StatusBarSection>(params.sections)
   const hasTok = set.has('tokens')
@@ -885,7 +905,9 @@ function composeSectionCandidates(params: {
   const hasSpeed = set.has('speed')
   const hasMeasuredDur = params.durationMs != null && Number.isFinite(params.durationMs) && params.durationMs >= 0
   const hasDur = set.has('duration') && (params.isCustom || hasMeasuredDur)
-  const durStr = hasMeasuredDur ? fmtRuntimeStatusBar(params.durationMs) : '--'
+  const durStr = hasMeasuredDur
+    ? fmtRuntimeStatusBar(params.durationMs, Boolean(params.durationLive))
+    : '--'
   const { lang, prefix, tok, cachePct, isCold, reasoning, reasoningPct, turns, ttftStr, ttftShort, tpsStr, tpsShort, tpsTight } = params
 
   const buildTier = (tier: number): string => {
@@ -1132,7 +1154,8 @@ export function formatStatusBarText(
       tpsStr,
       tpsShort,
       tpsTight,
-      durationMs
+      durationMs,
+      durationLive: Boolean(liveRuntime?.active)
     })
   } else if (reasoning > 0 || hasRuntime) {
     // Full preset with logged reasoning tokens or measured/live runtime -> compose all active sections cleanly
@@ -1152,7 +1175,8 @@ export function formatStatusBarText(
       tpsStr,
       tpsShort,
       tpsTight,
-      durationMs
+      durationMs,
+      durationLive: Boolean(liveRuntime?.active)
     })
   } else {
     // Full preset without logged reasoning tokens -> preserve exact compact v1.6.0 layout

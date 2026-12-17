@@ -345,11 +345,44 @@ export function rootsCacheKey(prefix: string, roots: readonly string[]): string 
   return `${prefix}:${JSON.stringify(roots.map(exactFsKey))}`
 }
 
+const realPathNormCache = new Map<string, string>()
+
+function normRealFsPath(raw?: string | null): string {
+  if (!raw) return ''
+  let cleaned = String(raw).trim().replace(/^file:\/\//i, '')
+  try {
+    if (/%[0-9a-f]{2}/i.test(cleaned)) cleaned = decodeURIComponent(cleaned)
+  } catch {
+    /* keep raw string */
+  }
+  cleaned = cleaned.replace(/^\/([A-Za-z]:\/)/, '$1')
+  if (!cleaned) return ''
+  const cached = realPathNormCache.get(cleaned)
+  if (cached !== undefined) return cached
+  let resolved = ''
+  try {
+    const real =
+      typeof fs.realpathSync.native === 'function'
+        ? fs.realpathSync.native(cleaned)
+        : fs.realpathSync(cleaned)
+    resolved = normFsPath(real)
+  } catch {
+    resolved = ''
+  }
+  if (realPathNormCache.size >= 256) realPathNormCache.clear()
+  realPathNormCache.set(cleaned, resolved)
+  return resolved
+}
+
 export function isPathInside(target?: string | null, root?: string | null): boolean {
   const t = normFsPath(target)
   const r = normFsPath(root)
   if (!t || !r) return false
-  return t === r || t.startsWith(`${r}/`)
+  if (t === r || t.startsWith(`${r}/`)) return true
+  const rt = normRealFsPath(target)
+  const rr = normRealFsPath(root)
+  if (!rt || !rr) return false
+  return rt === rr || rt.startsWith(`${rr}/`)
 }
 
 const KNOWN_SOURCE_PREFIX_RE = new RegExp(

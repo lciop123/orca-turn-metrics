@@ -271,7 +271,9 @@ export function isSessionInFocusedWorkspace(
   if (opts.strictWorkspaceIsolation) return false
   if (isOwnedByOtherWorkspace(session, opts.otherWorkspaceNativeIds)) return false
   if (opts.focusedPath && session.cwd) {
-    return isPathInside(session.cwd, opts.focusedPath) || isPathInside(opts.focusedPath, session.cwd)
+    // Only match sessions inside (or equal to) the focused workspace — NEVER match an
+    // ancestor directory outside the workspace (e.g. $HOME matching a child worktree).
+    return isPathInside(session.cwd, opts.focusedPath)
   }
   return false
 }

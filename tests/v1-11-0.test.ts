@@ -57,6 +57,11 @@ import {
   type SessionMetrics
 } from '../src/protocol.ts'
 import { ActiveRuntimeTracker, mergeTimeIntervalsMs } from '../src/runtime.ts'
+import {
+  isSessionInFocusedWorkspace,
+  orderSessionsForDisplay,
+  pickActiveSession
+} from '../src/selection.ts'
 import activate, { deactivate } from '../src/worker.ts'
 
 const REPO_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -2817,7 +2822,7 @@ test('v1.11.0 Runtime UI: renders live ticking header, session active runtime wi
       h.ui.render(doneState, { immediate: true })
       assert.equal(h.getEl('updatedAt').classList.contains('is-live-timer'), false)
       assert.equal(h.getEl('turnList').children.length, 3)
-      assert.equal(h.getEl('mDuration').textContent, '3m07s')
+      assert.equal(h.getEl('mDuration').textContent, '3m08s')
     } finally {
       h.dispose()
     }
@@ -3248,6 +3253,268 @@ test('v1.11.0 Runtime Fix #6: pi retains terminal aborted timestamp before usage
     assert.equal(sess.turns[0].durMs, 8_000)
     assert.equal(Math.round(sess.turns[0].tps!), 25)
   })
+})
+
+/* ============================================================================
+ * Ancestor-Path Workspace Isolation & Completed Duration Rounding Consistency
+ * ========================================================================== */
+
+test('v1.11.0 Workspace Isolation: ancestor session ($HOME C:/Users/ASUS) NEVER hijacks brand-new child workspace wahoo while child/exact/pin/no-workspace still match', () => {
+  const now = Date.now()
+  const makeAgySess = (id: string, cwd: string, title: string, ageMs = 3_600_000): SessionMetrics => ({
+    key: `antigravity:${id}`,
+    source: 'antigravity',
+    sessionId: id,
+    title,
+    cwd,
+    model: 'gemini-4-neon-high',
+    updatedAt: now - ageMs,
+    running: false,
+    turnCount: 1,
+    totals: { input: 4400, cached: 18000, cacheWrite: 0, output: 2000, reasoning: 0, totalTokens: 24400, cachePct: 80 },
+    latestTurn: {
+      turnIndex: 1,
+      startedAt: now - ageMs - 7900,
+      endedAt: now - ageMs,
+      model: 'gemini-4-neon-high',
+      input: 4400,
+      cached: 18000,
+      cacheWrite: 0,
+      output: 2000,
+      reasoning: 0,
+      ttftMs: 3300,
+      genMs: 4600,
+      durMs: 7900,
+      wallMs: 7900,
+      tps: 248.3,
+      live: false
+    },
+    latestContext: { input: 4400, cached: 18000, cacheWrite: 0, output: 2000, reasoning: 0, totalTokens: 24400, cachePct: 80 },
+    avgTps: 248.3,
+    avgTtftMs: 3300,
+    activeRuntimeMs: 7900,
+    priorActiveRuntimeMs: null,
+    timedTurnCount: 1,
+    runtimeTurnCount: 1,
+    turns: []
+  })
+
+  const homeSess = makeAgySess('home-nihao', 'C:/Users/ASUS', '你好')
+  const wahooChildSess = makeAgySess('wahoo-src', 'C:/Users/ASUS/orca/workspaces/测试111/wahoo/src', 'Build feature', 60_000)
+  const botExactSess = makeAgySess('bot-exact', 'C:/Users/ASUS/.orca/bots/bot', 'Bot task', 120_000)
+  const wahooPath = 'C:/Users/ASUS/orca/workspaces/测试111/wahoo'
+
+  // 1. Focused brand-new workspace wahoo + empty Antigravity chat MUST NOT match unrelated $HOME session
+  assert.equal(
+    isSessionInFocusedWorkspace(homeSess, {
+      focusedPath: wahooPath,
+      workspaceSessionPrefixes: new Set()
+    }),
+    false,
+    'ancestor C:/Users/ASUS must NEVER match child workspace C:/Users/ASUS/orca/workspaces/测试111/wahoo'
+  )
+
+  const emptyChatWithHint = pickActiveSession([homeSess, botExactSess], {
+    pinnedKey: null,
+    focusedPath: wahooPath,
+    hasFocusedWorkspace: true,
+    workspaceSessionPrefixes: new Set(),
+    focusedHint: { surface: 'chat', agent: 'antigravity' }
+  })
+  assert.equal(emptyChatWithHint.session, null)
+  assert.equal(emptyChatWithHint.followMode, 'empty-chat')
+
+  const emptyWsNoHint = pickActiveSession([homeSess, botExactSess], {
+    pinnedKey: null,
+    focusedPath: wahooPath,
+    hasFocusedWorkspace: true,
+    workspaceSessionPrefixes: new Set()
+  })
+  assert.equal(emptyWsNoHint.session, null)
+  assert.equal(emptyWsNoHint.followMode, 'empty-chat')
+
+  const ordered = orderSessionsForDisplay([homeSess], {
+    focusedPath: wahooPath,
+    workspaceSessionPrefixes: new Set()
+  })
+  assert.equal(ordered[0].inFocusedWorkspace, false)
+
+  // 2. Child subdirectory inside focused workspace (wahoo/src) STILL matches wahoo
+  assert.equal(
+    isSessionInFocusedWorkspace(wahooChildSess, {
+      focusedPath: wahooPath,
+      workspaceSessionPrefixes: new Set()
+    }),
+    true
+  )
+  const childPicked = pickActiveSession([homeSess, wahooChildSess], {
+    pinnedKey: null,
+    focusedPath: wahooPath,
+    hasFocusedWorkspace: true,
+    workspaceSessionPrefixes: new Set()
+  })
+  assert.equal(childPicked.session?.key, wahooChildSess.key)
+
+  // 3. Exact bot workspace match STILL works
+  const botPicked = pickActiveSession([homeSess, botExactSess], {
+    pinnedKey: null,
+    focusedPath: 'C:/Users/ASUS/.orca/bots/bot',
+    hasFocusedWorkspace: true,
+    workspaceSessionPrefixes: new Set()
+  })
+  assert.equal(botPicked.session?.key, botExactSess.key)
+
+  // 4. Manual session pin STILL selects the $HOME session when explicitly requested
+  const pinnedPicked = pickActiveSession([homeSess], {
+    pinnedKey: homeSess.key,
+    focusedPath: wahooPath,
+    hasFocusedWorkspace: true,
+    workspaceSessionPrefixes: new Set()
+  })
+  assert.equal(pinnedPicked.session?.key, homeSess.key)
+  assert.equal(pinnedPicked.followMode, 'pinned')
+
+  // 5. When NO workspace is focused at all, global fallback still works
+  const noWsFallback = pickActiveSession([homeSess], {
+    pinnedKey: null,
+    hasFocusedWorkspace: false,
+    workspaceSessionPrefixes: new Set()
+  })
+  assert.equal(noWsFallback.session?.key, homeSess.key)
+  assert.equal(noWsFallback.followMode, 'global-fallback')
+})
+
+test('v1.11.0 Duration Rounding: 1-turn completed 7900ms renders consistently as 7.9s across turn row, Active/累计, hero bar, status bar & tooltip while live ticking stays whole seconds', () => {
+  // Completed sub-minute durations preserve 0.1s precision (stripping trailing .0)
+  assert.equal(fmtRuntimeStatusBar(7900, false), '7.9s')
+  assert.equal(fmtRuntimeStatusBar(42000, false), '42s')
+  assert.equal(fmtRuntimeStatusBar(59960, false), '1m00s')
+  // Live ticking stays smooth whole seconds
+  assert.equal(fmtRuntimeStatusBar(7900, true), '7s')
+
+  const now = Date.now()
+  const sess: SessionMetrics = {
+    key: 'antigravity:dur-7900',
+    source: 'antigravity',
+    sessionId: 'dur-7900',
+    title: 'Single turn 7.9s',
+    cwd: '/proj/app',
+    model: 'gemini-4-neon-high',
+    updatedAt: now - 120_000,
+    running: false,
+    turnCount: 1,
+    totals: { input: 4400, cached: 18000, cacheWrite: 0, output: 2000, reasoning: 0, totalTokens: 24400, cachePct: 80 },
+    latestTurn: {
+      turnIndex: 1,
+      startedAt: now - 127_900,
+      endedAt: now - 120_000,
+      model: 'gemini-4-neon-high',
+      input: 4400,
+      cached: 18000,
+      cacheWrite: 0,
+      output: 2000,
+      reasoning: 0,
+      ttftMs: 3300,
+      genMs: 4600,
+      durMs: 7900,
+      wallMs: 7900,
+      tps: 248.3,
+      live: false
+    },
+    latestContext: { input: 4400, cached: 18000, cacheWrite: 0, output: 2000, reasoning: 0, totalTokens: 24400, cachePct: 80 },
+    avgTps: 248.3,
+    avgTtftMs: 3300,
+    activeRuntimeMs: 7900,
+    priorActiveRuntimeMs: null,
+    timedTurnCount: 1,
+    runtimeTurnCount: 1,
+    turns: [
+      {
+        turnIndex: 1,
+        startedAt: now - 127_900,
+        endedAt: now - 120_000,
+        model: 'gemini-4-neon-high',
+        input: 4400,
+        cached: 18000,
+        cacheWrite: 0,
+        output: 2000,
+        reasoning: 0,
+        ttftMs: 3300,
+        genMs: 4600,
+        durMs: 7900,
+        wallMs: 7900,
+        tps: 248.3,
+        live: false
+      }
+    ]
+  }
+
+  const completedRuntime: LiveRuntimeInfo = {
+    active: false,
+    sessionKey: sess.key,
+    activeTurnElapsedMs: null,
+    latestTurnWallMs: 7900,
+    completedRuntimeMs: 7900,
+    sessionActiveRuntimeMs: 7900,
+    timedTurnCount: 1,
+    totalTurnCount: 1
+  }
+
+  // Status bar & tooltip both report 7.9s (never floored to 7s!)
+  for (const lang of ['en', 'zh'] as const) {
+    const sb = formatStatusBarText(sess, 'session', false, lang, null, 'full', undefined, null, completedRuntime)
+    assert.ok(sb.includes('7.9s'), `${lang} status bar expected 7.9s, got: ${sb}`)
+    const tip = buildStatusBarTooltip(sess, 'session', 'workspace-recent', 'sidebar', undefined, lang, null, false, null, completedRuntime)
+    assert.ok(tip.includes('7.9s'), `${lang} tooltip expected 7.9s, got: ${tip}`)
+
+    const h = createPanelHarness({ lang })
+    try {
+      h.ui.render(
+        {
+          updatedAt: now,
+          config: {
+            clickOpenMode: 'sidebar',
+            defaultPanelTab: 'live',
+            popoverAutoClose: true,
+            tokenScope: 'session',
+            statusBarPreset: 'full',
+            statusBarSections: [...ALL_STATUS_BAR_SECTIONS],
+            panelTheme: 'dark',
+            language: lang,
+            showAgentPrefix: false,
+            pollIntervalSec: 3,
+            enableCacheExpiryWarning: true,
+            cacheTtlMinutes: 5,
+            compactRecommendK: 120,
+            opencodeDbPath: '',
+            piSessionsPath: '',
+            hermesStatePath: '',
+            customModelRates: '',
+            enabledSources: {}
+          },
+          resolvedLanguage: lang,
+          selectedKey: sess.key,
+          pinnedKey: null,
+          followMode: 'workspace-recent',
+          active: sess,
+          liveRuntime: completedRuntime,
+          sessions: [sess],
+          statusBarText: sb,
+          statusBarTone: 'neutral'
+        },
+        { immediate: true }
+      )
+
+      const turnWall = h.getEl('turnList').children[0]._refs.wallSpan.textContent
+      const sessSub = h.getEl('sessionRuntime').textContent
+      const heroDur = h.getEl('mDuration').textContent
+      assert.equal(turnWall, '7.9s')
+      assert.ok(sessSub.includes('7.9s'), `${lang} subtitle expected 7.9s, got: ${sessSub}`)
+      assert.equal(heroDur, '7.9s')
+    } finally {
+      h.dispose()
+    }
+  }
 })
 
 /* ============================================================================

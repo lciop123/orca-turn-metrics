@@ -3669,7 +3669,7 @@ function renderLiveRuntimeUi(nowMsOverride) {
     if (shouldShowHeroDur) {
       setStylePropIfChanged(mDurSep, 'display', 'inline-block')
       setStylePropIfChanged(mDurEl, 'display', 'inline-block')
-      setTextIfChanged(mDurEl, I18N.formatRuntimeStatusBar(scopedRuntimeMs))
+      setTextIfChanged(mDurEl, I18N.formatRuntimeStatusBar(scopedRuntimeMs, Boolean(live.active)))
     } else {
       setStylePropIfChanged(mDurSep, 'display', 'none')
       setStylePropIfChanged(mDurEl, 'display', 'none')

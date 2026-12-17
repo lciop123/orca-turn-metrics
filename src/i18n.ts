@@ -172,22 +172,23 @@ function formatTooltipRuntime(
       : session.latestTurn?.wallMs ?? null
   if (sessionMs == null && turnMs == null) return ''
   const isObs = Boolean(liveRuntime?.active && liveRuntime.source === 'observed')
+  const isLive = Boolean(liveRuntime?.active)
   if (lang === 'en') {
-    const sessPart = sessionMs != null ? `Active ${fmtRuntimeStatusBar(sessionMs)}` : ''
+    const sessPart = sessionMs != null ? `Active ${fmtRuntimeStatusBar(sessionMs, isLive)}` : ''
     const turnPart =
       turnMs != null
-        ? liveRuntime?.active
-          ? `This turn ${fmtRuntimeStatusBar(turnMs)}${isObs ? ' (Observed)' : ''}`
-          : `Last turn ${fmtRuntimeStatusBar(turnMs)}`
+        ? isLive
+          ? `This turn ${fmtRuntimeStatusBar(turnMs, true)}${isObs ? ' (Observed)' : ''}`
+          : `Last turn ${fmtRuntimeStatusBar(turnMs, false)}`
         : ''
     return sessPart && turnPart ? `${sessPart}, ${turnPart}` : sessPart || turnPart
   }
-  const sessPart = sessionMs != null ? `累计 ${fmtRuntimeStatusBar(sessionMs)}` : ''
+  const sessPart = sessionMs != null ? `累计 ${fmtRuntimeStatusBar(sessionMs, isLive)}` : ''
   const turnPart =
     turnMs != null
-      ? liveRuntime?.active
-        ? `本轮 ${fmtRuntimeStatusBar(turnMs)}${isObs ? '（已观察）' : ''}`
-        : `最近回合 ${fmtRuntimeStatusBar(turnMs)}`
+      ? isLive
+        ? `本轮 ${fmtRuntimeStatusBar(turnMs, true)}${isObs ? '（已观察）' : ''}`
+        : `最近回合 ${fmtRuntimeStatusBar(turnMs, false)}`
       : ''
   return sessPart && turnPart ? `${sessPart}，${turnPart}` : sessPart || turnPart
 }
