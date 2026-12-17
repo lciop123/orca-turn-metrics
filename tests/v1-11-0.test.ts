@@ -1633,6 +1633,213 @@ test('v1.11.0 Review Fix #4: honest custom-only vs mixed vs official copy across
   }
 })
 
+test('v1.11.0 Review Fix #5: display-only re-render (Tokens Only / API Value / language) never resets pending Agent filter or re-enables stale CSV export', async () => {
+  const now = new Date(2026, 11, 17, 16, 0, 0).getTime()
+  const day = toLocalDateKey(now)
+  const makeSess = (
+    source: 'dsh' | 'codex' | 'omp',
+    id: string,
+    model: string,
+    input: number,
+    cached: number,
+    output: number
+  ): SessionMetrics => ({
+    key: `${source}:${id}`,
+    source,
+    sessionId: id,
+    title: `${source} task`,
+    cwd: '/proj/app',
+    model,
+    updatedAt: now - 60_000,
+    running: false,
+    turnCount: 1,
+    totals: { input, cached, cacheWrite: 0, output, reasoning: 0, totalTokens: input + cached + output, cachePct: 0 },
+    latestTurn: {
+      turnIndex: 1,
+      startedAt: now - 62_000,
+      endedAt: now - 60_000,
+      model,
+      input,
+      cached,
+      cacheWrite: 0,
+      output,
+      reasoning: 0,
+      ttftMs: 200,
+      genMs: 1000,
+      durMs: 1200,
+      tps: 50,
+      live: false
+    },
+    latestContext: { input, cached, cacheWrite: 0, output, reasoning: 0, totalTokens: input + cached + output, cachePct: 0 },
+    avgTps: 50,
+    avgTtftMs: 200,
+    turns: [],
+    usageBuckets: [
+      {
+        date: day,
+        model,
+        input,
+        cached,
+        cacheWrite: 0,
+        output,
+        reasoning: 0,
+        totalTokens: input + cached + output,
+        turns: 1,
+        calls: 1
+      }
+    ]
+  })
+
+  const codexSess = makeSess('codex', 'c1', 'custom-x', 300_000, 20_000, 10_000)
+  const dshSess = makeSess('dsh', 'd1', 'deepseek-chat', 100_000, 0, 5_000)
+  const ompSess = makeSess('omp', 'o1', 'claude-sonnet-4-5', 80_000, 0, 4_000)
+  const allSessions = [codexSess, dshSess, ompSess]
+
+  let currentRatesStr = 'custom-x=2,0.2,33.95'
+  let currentValueMode: 'api-value' | 'tokens-only' = 'api-value'
+  let holdHistoryRequests = false
+  const historyRequests: Array<{ agent: string; range: string; rates: string }> = []
+  const pendingResolvers: Array<() => void> = []
+  const savedExports: Array<{ suggestedName: string; data: string }> = []
+
+  const buildState = (): MetricsStatePayload => {
+    const customRates = parseCustomModelRates(currentRatesStr)
+    return {
+      updatedAt: now,
+      config: {
+        clickOpenMode: 'sidebar',
+        defaultPanelTab: 'history',
+        popoverAutoClose: true,
+        tokenScope: 'session',
+        statusBarPreset: 'full',
+        statusBarSections: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed'],
+        panelTheme: 'dark',
+        language: 'en',
+        showAgentPrefix: false,
+        pollIntervalSec: 3,
+        enableCacheExpiryWarning: true,
+        cacheTtlMinutes: 5,
+        compactRecommendK: 120,
+        opencodeDbPath: '',
+        piSessionsPath: '',
+        hermesStatePath: '',
+        customModelRates: currentRatesStr,
+        enabledSources: {}
+      },
+      resolvedLanguage: 'en',
+      selectedKey: codexSess.key,
+      pinnedKey: null,
+      followMode: 'workspace-recent',
+      active: codexSess,
+      activeCost: computeSessionCostSummary(codexSess, customRates),
+      cacheHealth: computeCacheHealth(codexSess, {
+        nowMs: now,
+        cacheTtlMinutes: 5,
+        compactRecommendK: 120,
+        customRates
+      }),
+      sessions: allSessions,
+      valueDisplayMode: currentValueMode,
+      statusBarText: '330k',
+      statusBarTone: 'neutral'
+    }
+  }
+
+  const h = createPanelHarness({
+    lang: 'en',
+    saveAs: async (payload: { suggestedName: string; data: string }) => {
+      savedExports.push(payload)
+      return { status: 'saved' }
+    },
+    rpcHandler: async (name, input) => {
+      if (name === 'getState') return buildState()
+      if (name === 'setValueDisplayMode') {
+        currentValueMode = input?.mode === 'tokens-only' ? 'tokens-only' : 'api-value'
+        return buildState()
+      }
+      if (name === 'getHistory') {
+        const agent = input?.agent || 'all'
+        const range = input?.range || '365d'
+        const ratesSnapshot = currentRatesStr
+        historyRequests.push({ agent, range, rates: ratesSnapshot })
+        if (holdHistoryRequests) {
+          await new Promise<void>((resolve) => pendingResolvers.push(resolve))
+        }
+        return buildUsageHistory(allSessions, range, now, undefined, {
+          agentFilter: agent,
+          customRates: parseCustomModelRates(ratesSnapshot)
+        })
+      }
+      return {}
+    }
+  })
+
+  try {
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(h.ui.isHistoryAlignedForExport(), true)
+    assert.equal(h.ui.getHistoryAgentFilter(), 'all')
+
+    // Case 1: Select Codex while getHistory is in-flight, then toggle Tokens Only & language
+    holdHistoryRequests = true
+    historyRequests.length = 0
+    pendingResolvers.length = 0
+
+    h.ui.setHistoryAgentFilter('codex')
+    assert.equal(historyRequests.length, 1)
+    assert.equal(historyRequests[0].agent, 'codex')
+    assert.equal(h.ui.isHistoryAlignedForExport(), false)
+    assert.equal(h.getEl('exportCsvBtn').disabled, true)
+
+    await h.ui.setValueDisplayMode('tokens-only')
+    // Must NOT reset active filter back to 'all' or re-enable stale CSV export!
+    assert.equal(h.ui.getHistoryAgentFilter(), 'codex', 'Tokens Only toggle must preserve pending Codex filter')
+    assert.equal(h.ui.isHistoryAlignedForExport(), false, 'display-only re-render must keep export unaligned')
+    assert.equal(h.getEl('exportCsvBtn').disabled, true, 'export button must remain disabled while Codex is pending')
+
+    const staleAgentAttempt = await h.ui.exportHistoryCsv('all')
+    assert.equal(staleAgentAttempt.status, 'stale', 'must NOT export stale All (DSH/OMP) history')
+    assert.equal(savedExports.length, 0)
+
+    // Resolving pending Codex request must settle cleanly to Codex with NO spurious 'all' refetch
+    pendingResolvers.shift()!()
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(historyRequests.length, 1, 'must NOT trigger a spurious All refetch when Codex resolves')
+    assert.equal(h.ui.getHistoryAgentFilter(), 'codex')
+    assert.equal(h.ui.isHistoryAlignedForExport(), true)
+    assert.equal(h.getEl('exportCsvBtn').disabled, false)
+
+    // Case 2: Update customModelRates (2 -> 10) while pending, then toggle Tokens Only -> API Value
+    historyRequests.length = 0
+    pendingResolvers.length = 0
+    currentRatesStr = 'custom-x=10,0.2,33.95'
+    h.ui.render(buildState(), { immediate: true })
+    assert.equal(historyRequests.length, 1)
+    assert.equal(h.ui.isHistoryAlignedForExport(), false)
+    assert.equal(h.getEl('exportCsvBtn').disabled, true)
+
+    // Toggling Tokens Only -> API Value while new custom rates are still pending must NOT re-enable stale $0.9435 CSV!
+    await h.ui.setValueDisplayMode('api-value')
+    assert.equal(h.ui.isHistoryAlignedForExport(), false, 'API Value toggle must NOT overwrite loaded custom-rate signature')
+    assert.equal(h.getEl('exportCsvBtn').disabled, true)
+    const staleRateAttempt = await h.ui.exportHistoryCsv('overview')
+    assert.equal(staleRateAttempt.status, 'stale', 'must refuse saving stale $0.9435 while Live is $3.3435')
+    assert.equal(savedExports.length, 0)
+
+    // Resolve pending updated-rate history -> now aligned and saves $3.3435!
+    pendingResolvers.shift()!()
+    await new Promise((r) => setTimeout(r, 20))
+    assert.equal(h.ui.isHistoryAlignedForExport(), true)
+    assert.equal(h.getEl('exportCsvBtn').disabled, false)
+    const freshExport = await h.ui.exportHistoryCsv('overview')
+    assert.equal(freshExport.status, 'saved')
+    assert.equal(savedExports.length, 1)
+    assert.ok(savedExports[0].data.includes('3.3435'), `Expected $3.3435 in CSV:\n${savedExports[0].data}`)
+    assert.ok(!savedExports[0].data.includes('0.9435'), 'Must not contain stale $0.9435')
+  } finally {
+    h.dispose()
+  }
+})
+
 /* ============================================================================
  * Strict Manifest, Version & Capabilities Hygiene Gate
  * ========================================================================== */

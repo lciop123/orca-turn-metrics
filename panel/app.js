@@ -2367,16 +2367,23 @@ function renderModels(models, agents, opts = {}) {
 
 function renderHistory(data, opts = {}) {
   if (!data) return
-  lastHistory = data
+  const displayOnly = Boolean(opts.displayOnly)
+  if (!displayOnly) {
+    lastHistory = data
+  }
   const immediate = Boolean(opts.immediate)
   const animateReveal = Boolean(opts.animateReveal)
   const lang = activeLang
   const d = I18N.dict(lang)
   const normRange = normalizeHistoryRangeUi(data.range)
   const normAgent = normalizeHistoryAgentFilterUi(data.agentFilter ?? activeHistoryAgent)
-  activeRange = normRange
-  activeHistoryAgent = normAgent
-  historyCustomRatesSig = opts.ratesSig !== undefined ? opts.ratesSig : latestCustomRatesSig
+  if (!displayOnly) {
+    activeRange = normRange
+    activeHistoryAgent = normAgent
+    historyCustomRatesSig = opts.ratesSig !== undefined ? opts.ratesSig : latestCustomRatesSig
+  }
+  const uiActiveRange = displayOnly ? activeRange : normRange
+  const uiActiveAgent = displayOnly ? activeHistoryAgent : normAgent
   const availableAgents = Array.isArray(data.availableAgents)
     ? data.availableAgents
     : Array.isArray(data.agents)
@@ -2385,13 +2392,13 @@ function renderHistory(data, opts = {}) {
   renderAgentFilterBar(
     el('historyAgentFilter'),
     availableAgents,
-    normAgent,
+    uiActiveAgent,
     d.historyAgentFilterAria,
     lang
   )
 
   for (const btn of el('rangeCtrl').querySelectorAll('button')) {
-    btn.classList.toggle('on', normalizeHistoryRangeUi(btn.dataset.range) === normRange)
+    btn.classList.toggle('on', normalizeHistoryRangeUi(btn.dataset.range) === uiActiveRange)
   }
 
   const showValue = valueDisplayMode !== 'tokens-only'
@@ -2654,7 +2661,7 @@ function syncValueModeButtons() {
 function applyValueDisplayModeUi() {
   syncValueModeButtons()
   if (lastHistory) {
-    renderHistory(lastHistory, { immediate: true })
+    renderHistory(lastHistory, { immediate: true, displayOnly: true })
   }
   if (cacheHealthBase) {
     renderCacheHealth(cacheHealthBase)
@@ -4192,7 +4199,7 @@ function render(state, opts = {}) {
     }
     if (nextPref !== activeLangPref || nextResolved !== activeLang) {
       langChanged = applyPanelLanguage(nextPref, nextResolved)
-      if (lastHistory) renderHistory(lastHistory, { immediate: true })
+      if (lastHistory) renderHistory(lastHistory, { immediate: true, displayOnly: true })
     } else {
       syncLangButton()
     }
@@ -4214,7 +4221,7 @@ function render(state, opts = {}) {
       valueDisplayMode = nextValueMode
       persistValueDisplayModeLocal(nextValueMode)
       syncValueModeButtons()
-      if (lastHistory) renderHistory(lastHistory, { immediate: true })
+      if (lastHistory) renderHistory(lastHistory, { immediate: true, displayOnly: true })
     } else {
       syncValueModeButtons()
     }
@@ -4489,7 +4496,7 @@ function setupLanguageListeners() {
               }
               render(lastState, { immediate: true, preserveClockOffset: true })
             }
-            if (lastHistory) renderHistory(lastHistory, { immediate: true })
+            if (lastHistory) renderHistory(lastHistory, { immediate: true, displayOnly: true })
           }
         } else {
           syncLangButton()
@@ -4755,7 +4762,7 @@ async function init() {
       render(lastState, { immediate: true, preserveClockOffset: true })
     }
     if (lastHistory) {
-      renderHistory(lastHistory, { immediate: true })
+      renderHistory(lastHistory, { immediate: true, displayOnly: true })
     }
 
     if (bridge.canRequest()) {
