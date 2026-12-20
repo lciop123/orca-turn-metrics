@@ -87,7 +87,7 @@ export function normalizeAgentHint(agent?: string | null): AgentSource | null {
   if (low === 'hermes' || low === 'hermes-agent') return 'hermes'
   if (low === 'dsh' || low === 'deepseek-harness') return 'dsh'
   if (low === 'zcode') return 'zcode'
-  if (low === 'copilot' || low === 'github-copilot') return 'copilot'
+  if (low === 'copilot' || low === 'github-copilot' || low === 'copilot-cli' || low === 'github-copilot-cli') return 'copilot'
   if (low === 'omp') return 'omp'
   if (low === 'prime-agent' || low === 'prime') return 'prime-agent'
   if (low === 'openclaw' || low === 'clawdbot') return 'openclaw'

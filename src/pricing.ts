@@ -83,6 +83,7 @@ export const MODEL_PRICING: Array<{ pattern: RegExp; price: ModelPricePerM }> = 
   { pattern: /^gemini[-_ ]?4[-_ ]?carbon\b/i, price: { input: 4, cached: 0.2, cacheWrite: 4, output: 20 } },
   { pattern: /^gemini[-_ ]?4[-_ ]?neon\b/i, price: { input: 3, cached: 0.15, cacheWrite: 3, output: 15 } },
   { pattern: /^gemini[-_ ]?4[-_ ]?hydrogen\b/i, price: { input: 1.5, cached: 0.075, cacheWrite: 1.5, output: 7.5 } },
+  { pattern: /^gemini[-_ ]?(?:4[-_ ]?)?helium\b/i, price: { input: 1.5, cached: 0.075, cacheWrite: 1.5, output: 7.5 } },
   { pattern: /^gemini[-_ ]?3\.8[-_ ]?flash\b/i, price: { input: 0.75, cached: 0.075, cacheWrite: 0.75, output: 3.75 } },
   { pattern: /^gemini[-_ ]?3(?:\.[01])?[-_ ]?pro\b/i, price: { input: 2, cached: 0.2, cacheWrite: 2, output: 12 } },
   { pattern: /^gemini[-_ ]?3(?:\.0)?[-_ ]?flash\b/i, price: { input: 0.5, cached: 0.05, cacheWrite: 0.5, output: 3 } },
@@ -153,8 +154,8 @@ function normalizePricingCandidate(raw: string | undefined): string | null {
     const parts = s.split('/').filter(Boolean)
     s = parts[parts.length - 1] || s
   }
-  // Strip Bedrock/Vertex region/vendor dot prefixes (e.g. us.anthropic.claude-sonnet-4-5-v1:0)
-  s = s.replace(/^(?:(?:us|eu|ap|global)\.)?(?:anthropic|amazon|meta|mistral|deepseek)\./i, '')
+  // Strip Bedrock/Vertex region/vendor dot prefixes (e.g. us.anthropic.claude-sonnet-4-5-v1:0, google.gemini-4-helium)
+  s = s.replace(/^(?:(?:us|eu|ap|global)\.)?(?:anthropic|amazon|google|meta|mistral|deepseek)\./i, '')
   s = s
     .replace(/\[\d+[km]\]$/i, '')
     .replace(/@[a-z0-9-]+$/i, '')
@@ -170,9 +171,107 @@ function normalizePricingCandidate(raw: string | undefined): string | null {
 
 export type CustomModelRateMap = Map<string, ModelPricePerM>
 
+export const THINKING_EFFORT_LEVELS = [
+  'all',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max'
+] as const
+
+export type ThinkingEffort = (typeof THINKING_EFFORT_LEVELS)[number]
+export type SpecificThinkingEffort = Exclude<ThinkingEffort, 'all'>
+
+const SPECIFIC_EFFORT_SET = new Set<string>(['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const TRAILING_THINKING_EFFORT_RE = /^(.+?)[-_ ](minimal|low|medium|high|xhigh|max)$/i
+
+export interface CustomModelRateEntry {
+  /** Exact preserved key from input (or canonical `modelName` / `${modelName}-${effort}` for newly created entries). */
+  key: string
+  /** Optional raw key preserved verbatim when parsed from user-authored customModelRates. */
+  rawKey?: string
+  /** Base model name without trailing thinking effort suffix (vendor prefixes stripped, private prefixes preserved). */
+  modelName: string
+  effort: ThinkingEffort
+  input: number
+  cached: number
+  cacheWrite: number
+  explicitCacheWrite: boolean
+  output: number
+}
+
 export interface ResolvedModelPrice {
   price: ModelPricePerM
   isCustom: boolean
+}
+
+export function normalizeThinkingEffort(raw?: string | null): ThinkingEffort {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  if (s === 'all' || SPECIFIC_EFFORT_SET.has(s)) {
+    return s as ThinkingEffort
+  }
+  return 'all'
+}
+
+/**
+ * Strips a trailing thinking effort suffix (`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`, `-max`)
+ * if present. Returns null when no effort suffix is detected.
+ */
+export function stripTrailingThinkingEffort(
+  raw: string
+): { baseModel: string; effort: SpecificThinkingEffort } | null {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed) return null
+  const m = trimmed.match(TRAILING_THINKING_EFFORT_RE)
+  if (!m) return null
+  const baseModel = m[1].trim()
+  const effort = m[2].toLowerCase() as SpecificThinkingEffort
+  if (!baseModel || !SPECIFIC_EFFORT_SET.has(effort)) return null
+  return { baseModel, effort }
+}
+
+function cleanCustomModelNameInput(raw: string): string {
+  let s = String(raw || '').trim()
+  if (!s) return ''
+  // Normalize via normalizeModelName (strips public vendor prefixes like google/, antigravity/, openai/
+  // and date suffixes while preserving private/local prefixes like group/, local/, ollama/, custom/).
+  const norm = normalizeModelName(s)
+  if (norm) s = norm
+  // Strip Bedrock/Vertex vendor dot prefixes (e.g. google.gemini-4-helium)
+  s = s.replace(/^(?:(?:us|eu|ap|global)\.)?(?:anthropic|amazon|google|meta|mistral|deepseek)\./i, '').trim()
+  return s
+}
+
+/**
+ * Splits a detected or user-entered model ID into `(baseModel, effort)`.
+ * Examples:
+ *   `gemini-4-helium-high`        -> `{ baseModel: 'gemini-4-helium', effort: 'high' }`
+ *   `google/gemini-4-helium-xhigh`-> `{ baseModel: 'gemini-4-helium', effort: 'xhigh' }`
+ *   `my-model`                    -> `{ baseModel: 'my-model', effort: 'all' }`
+ */
+export function splitModelThinkingEffort(raw?: string | null): {
+  baseModel: string
+  effort: ThinkingEffort
+} {
+  const cleaned = cleanCustomModelNameInput(String(raw || ''))
+  if (!cleaned) return { baseModel: '', effort: 'all' }
+  const stripped = stripTrailingThinkingEffort(cleaned)
+  if (stripped) {
+    return { baseModel: stripped.baseModel, effort: stripped.effort }
+  }
+  return { baseModel: cleaned, effort: 'all' }
+}
+
+export function buildCustomModelRateKey(modelName: string, effort: ThinkingEffort = 'all'): string {
+  const eff = normalizeThinkingEffort(effort)
+  const cleaned = cleanCustomModelNameInput(modelName)
+  if (!cleaned) return ''
+  const stripped = stripTrailingThinkingEffort(cleaned)
+  const base = stripped ? stripped.baseModel : cleaned
+  if (!base) return ''
+  return eff === 'all' ? base : `${base}-${eff}`
 }
 
 function parseNonNegFinite(v: unknown): number | null {
@@ -188,15 +287,29 @@ function parseNonNegFinite(v: unknown): number | null {
   return null
 }
 
-function coerceCustomRateValue(raw: unknown): ModelPricePerM | null {
+function formatRateNum(n: number): string {
+  return Number(n.toFixed(6)).toString()
+}
+
+function coerceCustomRateValueWithMeta(raw: unknown): {
+  price: ModelPricePerM
+  explicitCacheWrite: boolean
+} | null {
   if (Array.isArray(raw)) {
     if (raw.length !== 3 && raw.length !== 4) return null
     const nums = raw.map(parseNonNegFinite)
     if (nums.some((n) => n === null)) return null
     const [inp, cached, third, fourth] = nums as number[]
-    return raw.length === 4
-      ? { input: inp, cached, cacheWrite: third, output: fourth }
-      : { input: inp, cached, cacheWrite: inp, output: third }
+    if (raw.length === 4) {
+      return {
+        price: { input: inp, cached, cacheWrite: third, output: fourth },
+        explicitCacheWrite: true
+      }
+    }
+    return {
+      price: { input: inp, cached, cacheWrite: inp, output: third },
+      explicitCacheWrite: false
+    }
   }
   if (!raw || typeof raw !== 'object') return null
   const rec = raw as Record<string, unknown>
@@ -207,10 +320,156 @@ function coerceCustomRateValue(raw: unknown): ModelPricePerM | null {
   const rawCached = rec.cacheRead ?? rec.cached ?? rec.cache_read
   const cached = rawCached === undefined ? input : parseNonNegFinite(rawCached)
   const rawWrite = rec.cacheWrite ?? rec.cache_write ?? rec.cacheCreation ?? rec.cache_creation
-  const cacheWrite = rawWrite === undefined ? input : parseNonNegFinite(rawWrite)
+  const hasExplicitWrite = rawWrite !== undefined
+  const cacheWrite = !hasExplicitWrite ? input : parseNonNegFinite(rawWrite)
   if (cached === null || cacheWrite === null) return null
 
-  return { input, cached, cacheWrite, output }
+  return {
+    price: { input, cached, cacheWrite, output },
+    explicitCacheWrite: hasExplicitWrite && Math.abs(cacheWrite - input) > 1e-9
+  }
+}
+
+function coerceCustomRateValue(raw: unknown): ModelPricePerM | null {
+  return coerceCustomRateValueWithMeta(raw)?.price ?? null
+}
+
+/**
+ * Parses `customModelRates` (JSON or shorthand) into structured editable entries
+ * preserving order (last duplicate key wins) and thinking-effort classification.
+ */
+export function parseCustomModelRateEntries(raw?: string | null): CustomModelRateEntry[] {
+  if (typeof raw !== 'string') return []
+  const trimmed = raw.trim()
+  if (!trimmed) return []
+
+  const byKey = new Map<string, CustomModelRateEntry>()
+  const pushEntry = (
+    rawKey: string,
+    price: ModelPricePerM,
+    explicitCacheWrite: boolean
+  ): void => {
+    const trimmedKey = rawKey.trim()
+    if (!trimmedKey) return
+    const { baseModel, effort } = splitModelThinkingEffort(trimmedKey)
+    if (!baseModel) return
+    const mapKey = trimmedKey.toLowerCase()
+    byKey.delete(mapKey)
+    byKey.set(mapKey, {
+      key: trimmedKey,
+      rawKey: trimmedKey,
+      modelName: baseModel,
+      effort,
+      input: price.input,
+      cached: price.cached,
+      cacheWrite: price.cacheWrite,
+      explicitCacheWrite: explicitCacheWrite || Math.abs(price.cacheWrite - price.input) > 1e-9,
+      output: price.output
+    })
+  }
+
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed: unknown = JSON.parse(trimmed)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+          const coerced = coerceCustomRateValueWithMeta(v)
+          if (coerced) pushEntry(k, coerced.price, coerced.explicitCacheWrite)
+        }
+        return [...byKey.values()]
+      }
+    } catch {
+      // Fall through to forgiving shorthand parser
+    }
+  }
+
+  for (const segment of trimmed.split(/[\r\n;]+/)) {
+    const line = segment.trim()
+    if (!line || line.startsWith('#') || line.startsWith('//')) continue
+    const eqIdx = line.indexOf('=')
+    if (eqIdx <= 0) continue
+    const rawKey = line.slice(0, eqIdx).trim()
+    const rawVals = line.slice(eqIdx + 1).trim()
+    if (!rawKey || !rawVals) continue
+    const parts = rawVals.split(',').map((s) => s.trim())
+    if (parts.length !== 3 && parts.length !== 4) continue
+    if (parts.some((s) => s.length === 0)) continue
+    const coerced = coerceCustomRateValueWithMeta(parts)
+    if (coerced) pushEntry(rawKey, coerced.price, coerced.explicitCacheWrite)
+  }
+
+  return [...byKey.values()]
+}
+
+/**
+ * Serializes structured custom model rate entries into canonical `customModelRates` string.
+ * Uses concise `; ` shorthand (`model=in,cached,out` or `model=in,cached,cacheWrite,out`)
+ * when all keys are shorthand-safe, falling back to JSON only if a legacy key contains `=`, `;`, or `,`.
+ */
+export function serializeCustomModelRateEntries(
+  entries: ReadonlyArray<
+    Pick<CustomModelRateEntry, 'modelName' | 'effort' | 'input' | 'cached' | 'output'> & {
+      rawKey?: string
+      cacheWrite?: number
+      explicitCacheWrite?: boolean
+    }
+  >
+): string {
+  if (!Array.isArray(entries) || entries.length === 0) return ''
+
+  const normalized = new Map<string, CustomModelRateEntry>()
+  for (const item of entries) {
+    if (!item || typeof item !== 'object') continue
+    const effort = normalizeThinkingEffort(item.effort)
+    const preservedRawKey =
+      typeof item.rawKey === 'string' && item.rawKey.trim() ? item.rawKey.trim() : ''
+    const key = preservedRawKey || buildCustomModelRateKey(item.modelName, effort)
+    if (!key) continue
+    const input = parseNonNegFinite(item.input)
+    const output = parseNonNegFinite(item.output)
+    const cached = item.cached === undefined ? 0 : parseNonNegFinite(item.cached)
+    const rawWrite = item.cacheWrite === undefined ? input : parseNonNegFinite(item.cacheWrite)
+    if (input === null || output === null || cached === null || rawWrite === null) continue
+    const explicitCacheWrite = Boolean(
+      item.explicitCacheWrite || Math.abs(rawWrite - input) > 1e-9
+    )
+    const { baseModel } = splitModelThinkingEffort(key)
+    const mapKey = key.toLowerCase()
+    normalized.delete(mapKey)
+    normalized.set(mapKey, {
+      key,
+      rawKey: key,
+      modelName: baseModel || key,
+      effort,
+      input,
+      cached,
+      cacheWrite: explicitCacheWrite ? rawWrite : input,
+      explicitCacheWrite,
+      output
+    })
+  }
+
+  const list = [...normalized.values()]
+  if (!list.length) return ''
+
+  const needsJson = list.some((e) => /[=;\r\n,]/.test(e.key))
+  if (needsJson) {
+    const obj: Record<string, Record<string, number>> = {}
+    for (const e of list) {
+      obj[e.key] = e.explicitCacheWrite
+        ? { input: e.input, cacheRead: e.cached, cacheWrite: e.cacheWrite, output: e.output }
+        : { input: e.input, cacheRead: e.cached, output: e.output }
+    }
+    return JSON.stringify(obj)
+  }
+
+  return list
+    .map((e) =>
+      e.explicitCacheWrite
+        ? `${e.key}=${formatRateNum(e.input)},${formatRateNum(e.cached)},${formatRateNum(e.cacheWrite)},${formatRateNum(e.output)}`
+        : `${e.key}=${formatRateNum(e.input)},${formatRateNum(e.cached)},${formatRateNum(e.output)}`
+    )
+    .join('; ')
 }
 
 /**
@@ -285,21 +544,38 @@ export function lookupModelPriceDetail(
   if (customRates && customRates.size > 0 && typeof model === 'string') {
     const raw = model.trim()
     if (raw && raw !== '<synthetic>' && raw !== 'unknown' && raw !== '未知模型' && raw !== '__unknown__') {
-      const exactHit = customRates.get(raw.toLowerCase())
-      if (exactHit) return { price: exactHit, isCustom: true }
+      const rawLower = raw.toLowerCase()
       const norm = normalizeModelName(raw)?.toLowerCase()
+      const cand = normalizePricingCandidate(raw)?.toLowerCase()
+
+      // 1. Exact custom match on full normalized model (including specific effort suffix)
+      const exactHit = customRates.get(rawLower)
+      if (exactHit) return { price: exactHit, isCustom: true }
       if (norm) {
         const normHit = customRates.get(norm)
         if (normHit) return { price: normHit, isCustom: true }
       }
-      const cand = normalizePricingCandidate(raw)?.toLowerCase()
       if (cand) {
         const candHit = customRates.get(cand)
         if (candHit) return { price: candHit, isCustom: true }
       }
+
+      // 2. Base-model custom match where an 'all'/generic rule exists
+      // (strip trailing thinking-effort suffix so `model` matches `model-minimal/-low/-medium/-high/-xhigh/-max`)
+      const baseCandidates = new Set<string>()
+      for (const variant of [rawLower, norm, cand]) {
+        if (!variant) continue
+        const stripped = stripTrailingThinkingEffort(variant)
+        if (stripped) baseCandidates.add(stripped.baseModel.toLowerCase())
+      }
+      for (const base of baseCandidates) {
+        const baseHit = customRates.get(base)
+        if (baseHit) return { price: baseHit, isCustom: true }
+      }
     }
   }
 
+  // 3. Built-in official MODEL_PRICING table
   const candidate = normalizePricingCandidate(model)
   if (!candidate) return null
   const matched = MODEL_PRICING.find((p) => p.pattern.test(candidate))

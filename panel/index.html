@@ -77,6 +77,81 @@
       <button data-tab="live" data-i18n="tabLive">Live Session</button>
     </nav>
 
+    <!-- Collapsible Offline Custom Model Rates Editor (zero clutter when closed) -->
+    <section class="card custom-rates-drawer" id="customRatesDrawer" style="display:none" aria-label="Custom Model Rates">
+      <div class="cr-head">
+        <div class="cr-head-text">
+          <span class="cr-title" data-i18n="crTitle">Custom Model Rates</span>
+          <span class="cr-subtitle muted" data-i18n="crSubtitle">Offline USD / 1M tokens · zero network · applies immediately</span>
+        </div>
+        <button type="button" class="btn-close cr-close-btn" id="crCloseBtn" title="Close (Esc)" aria-label="Close">✕</button>
+      </div>
+
+      <div class="cr-unpriced-wrap" id="crUnpricedWrap" style="display:none">
+        <span class="cr-section-label muted" data-i18n="crUnpricedLabel">Quick-fill unpriced models</span>
+        <div class="cr-unpriced-list" id="crUnpricedList"></div>
+      </div>
+
+      <form class="cr-form" id="crForm" novalidate>
+        <div class="cr-row-top">
+          <label class="cr-field cr-field-model">
+            <span class="cr-field-label" data-i18n="crModelLabel">Model Name</span>
+            <input class="cr-input" id="crModelInput" type="text" autocomplete="off" spellcheck="false" placeholder="e.g. gemini-4-helium or group/my-model">
+          </label>
+          <label class="cr-field cr-field-effort">
+            <span class="cr-field-label" data-i18n="crEffortLabel">Thinking Effort</span>
+            <select class="cr-select" id="crEffortSelect">
+              <option value="all" data-i18n="crEffortAll">All efforts (default)</option>
+              <option value="minimal">minimal</option>
+              <option value="low">low</option>
+              <option value="medium">medium</option>
+              <option value="high">high</option>
+              <option value="xhigh">xhigh</option>
+              <option value="max">max</option>
+            </select>
+          </label>
+        </div>
+        <div class="cr-effort-hint muted" id="crEffortHint" data-i18n="crEffortHint">All efforts matches every thinking tier unless overridden by a specific tier.</div>
+
+        <div class="cr-price-grid">
+          <label class="cr-field">
+            <span class="cr-field-label" data-i18n="crInputLabel">Input</span>
+            <input class="cr-input" id="crInputPrice" type="number" min="0" step="any" inputmode="decimal" placeholder="1.5">
+          </label>
+          <label class="cr-field">
+            <span class="cr-field-label" data-i18n="crOutputLabel">Output</span>
+            <input class="cr-input" id="crOutputPrice" type="number" min="0" step="any" inputmode="decimal" placeholder="7.5">
+          </label>
+          <label class="cr-field">
+            <span class="cr-field-label" data-i18n="crCachedLabel">Cache Read</span>
+            <input class="cr-input" id="crCachedPrice" type="number" min="0" step="any" inputmode="decimal" placeholder="0 if empty">
+          </label>
+          <label class="cr-field">
+            <span class="cr-field-label" data-i18n="crCacheWriteLabel">Cache Write (opt.)</span>
+            <input class="cr-input" id="crCacheWritePrice" type="number" min="0" step="any" inputmode="decimal" placeholder="Defaults to input price">
+          </label>
+        </div>
+
+        <div class="cr-preview muted" id="crPreview">Enter model name and input/output USD per 1M tokens to preview</div>
+        <div class="cr-error" id="crError" role="alert" style="display:none"></div>
+
+        <div class="cr-form-actions">
+          <button type="button" class="btn-icon cr-btn" id="crCancelEditBtn" data-i18n="crCancelEditBtn" style="display:none">Cancel</button>
+          <button type="submit" class="btn-icon toggle-pill on cr-btn cr-save-btn" id="crSaveBtn" data-i18n="crSaveBtn" disabled>Save Rate</button>
+        </div>
+      </form>
+
+      <div class="cr-saved-wrap">
+        <div class="cr-saved-head">
+          <span class="cr-section-label muted" data-i18n="crSavedTitle">Saved Custom Rates</span>
+          <span class="cr-saved-count muted" id="crSavedCount">0</span>
+        </div>
+        <div class="cr-saved-list" id="crSavedList">
+          <div class="cr-empty muted" data-i18n="crSavedEmpty">No custom rates yet. Saved rates immediately refresh Live Session, History &amp; CSV exports.</div>
+        </div>
+      </div>
+    </section>
+
     <!-- ========== View 1: Usage History (365-day activity, projects & models) ========== -->
     <div id="historyView" class="view-pane">
       <section class="card history-card" id="historyCard">
@@ -235,6 +310,10 @@
 
         <!-- Models sub-pane -->
         <div id="histModelsPane" class="hist-pane" style="display:none">
+          <div class="models-toolbar">
+            <span class="models-toolbar-title muted" data-i18n="modelsSectionTitle">Model Distribution</span>
+            <button type="button" class="btn-icon custom-rates-btn" id="customRatesBtn" aria-expanded="false" aria-controls="customRatesDrawer" title="Configure or override offline USD per-1M token rates (zero network requests)">Custom Rates</button>
+          </div>
           <div class="agent-dist" id="agentDist"></div>
           <div class="model-list" id="modelList">
             <div class="empty muted" data-i18n="emptyModels">No model usage in this range</div>
@@ -387,6 +466,7 @@
           <div class="live-cost-meta" id="sCostMeta">
             <span class="live-cost-pill is-saved" id="sCostSaved" style="display:none"></span>
             <span class="live-cost-pill is-note" id="sCostNote" style="display:none"></span>
+            <button type="button" class="live-set-rate-btn" id="liveSetRateBtn" data-i18n="liveSetRateBtn" style="display:none" title="Configure an offline custom API rate for this model">Set rate</button>
           </div>
         </div>
       </section>

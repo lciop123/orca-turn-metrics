@@ -229,7 +229,42 @@
       chResetBtn: '默认',
       settingsSaveFailed: '保存设置失败，已恢复原设置，请重试',
       settingsSavePartialFailed: '部分设置已写入且回滚失败，请核对当前生效值',
-      storageSaveFailed: '保存面板折叠状态失败，已恢复原状态'
+      storageSaveFailed: '保存面板折叠状态失败，已恢复原状态',
+      modelsSectionTitle: '模型分布',
+      customRatesBtn: '自定义单价',
+      customRatesBtnTitle: '离线配置或覆盖模型每百万 Token 单价（零联网请求）',
+      liveSetRateBtn: '去配置',
+      liveSetRateTitle: '为当前模型配置离线自定义单价',
+      crTitle: '自定义模型单价',
+      crSubtitle: '离线 USD / 1M tokens · 零联网 · 立即生效',
+      crUnpricedLabel: '快速填充未计价模型',
+      crModelLabel: '模型名称',
+      crModelPlaceholder: '如 gemini-4-helium 或 group/my-model',
+      crEffortLabel: '思考强度',
+      crEffortAll: '全部档位（通用）',
+      crEffortAllShort: '全部档位',
+      crEffortHint: '「全部档位」自动匹配所有思考强度，除非为某档位单独配置了覆盖规则。',
+      crInputLabel: '输入价',
+      crOutputLabel: '输出价',
+      crCachedLabel: '缓存读价',
+      crCacheWriteLabel: '缓存写价（可选）',
+      crCachedPlaceholder: '留空默认 0',
+      crCacheWritePlaceholder: '留空默认等于输入价',
+      crSaveBtn: '保存单价',
+      crUpdateBtn: '更新单价',
+      crCancelEditBtn: '取消编辑',
+      crEditBtn: '编辑',
+      crDeleteBtn: '删除',
+      crSavedTitle: '已配置的自定义单价',
+      crSavedEmpty: '暂无自定义单价，保存后会立即刷新当前会话、用量历史与 CSV 导出。',
+      crPreviewEmpty: '输入模型名称与输入/输出单价（USD / 1M）以实时预览',
+      crErrModelRequired: '请输入模型名称',
+      crErrModelChars: '模型名称不能包含 =、;、, 或换行符',
+      crErrInputRequired: '请输入有效的输入价（>= 0）',
+      crErrOutputRequired: '请输入有效的输出价（>= 0）',
+      crErrCachedInvalid: '缓存读价必须为 >= 0 的数字',
+      crErrWriteInvalid: '缓存写价必须为 >= 0 的数字',
+      crSaving: '保存中…'
     },
     en: {
       htmlLang: 'en',
@@ -427,7 +462,42 @@
       chResetBtn: 'Reset',
       settingsSaveFailed: 'Failed to save setting. Previous values restored — please try again.',
       settingsSavePartialFailed: 'Only part of the setting saved and rollback failed — please check active values.',
-      storageSaveFailed: 'Failed to save section state. Previous layout restored.'
+      storageSaveFailed: 'Failed to save section state. Previous layout restored.',
+      modelsSectionTitle: 'Model Distribution',
+      customRatesBtn: 'Custom Rates',
+      customRatesBtnTitle: 'Configure or override offline USD per-1M token rates (zero network requests)',
+      liveSetRateBtn: 'Set rate',
+      liveSetRateTitle: 'Configure an offline custom API rate for this model',
+      crTitle: 'Custom Model Rates',
+      crSubtitle: 'Offline USD / 1M tokens · zero network · applies immediately',
+      crUnpricedLabel: 'Quick-fill unpriced models',
+      crModelLabel: 'Model Name',
+      crModelPlaceholder: 'e.g. gemini-4-helium or group/my-model',
+      crEffortLabel: 'Thinking Effort',
+      crEffortAll: 'All efforts (default)',
+      crEffortAllShort: 'All efforts',
+      crEffortHint: 'All efforts matches every thinking tier unless overridden by a specific tier.',
+      crInputLabel: 'Input',
+      crOutputLabel: 'Output',
+      crCachedLabel: 'Cache Read',
+      crCacheWriteLabel: 'Cache Write (opt.)',
+      crCachedPlaceholder: '0 if empty',
+      crCacheWritePlaceholder: 'Defaults to input price',
+      crSaveBtn: 'Save Rate',
+      crUpdateBtn: 'Update Rate',
+      crCancelEditBtn: 'Cancel',
+      crEditBtn: 'Edit',
+      crDeleteBtn: 'Delete',
+      crSavedTitle: 'Saved Custom Rates',
+      crSavedEmpty: 'No custom rates yet. Saved rates immediately refresh Live Session, History & CSV exports.',
+      crPreviewEmpty: 'Enter model name and input/output USD per 1M tokens to preview',
+      crErrModelRequired: 'Model name is required',
+      crErrModelChars: 'Model name cannot contain =, ;, , or line breaks',
+      crErrInputRequired: 'Enter a valid non-negative Input price',
+      crErrOutputRequired: 'Enter a valid non-negative Output price',
+      crErrCachedInvalid: 'Cache Read price must be a number >= 0',
+      crErrWriteInvalid: 'Cache Write price must be a number >= 0',
+      crSaving: 'Saving…'
     }
   }
 
@@ -898,7 +968,7 @@
     return hours > 0 ? `${hours}:${mm}:${ss}` : `${mm}:${ss}`
   }
 
-  function formatRuntimeStatusBar(ms, isLive) {
+  function formatRuntimeStatusBar(ms, isLive, opts) {
     if (ms == null || !Number.isFinite(ms) || ms < 0) return '--'
     if (!isLive) {
       if (ms > 0 && ms < 1000) return `${Math.round(ms)}ms`
@@ -925,7 +995,11 @@
     }
     const totalHours = Math.floor(totalMin / 60)
     const remMin = totalMin % 60
-    return `${totalHours}h${String(remMin).padStart(2, '0')}m`
+    if (opts && opts.compactHours) {
+      return `${totalHours}h${String(remMin).padStart(2, '0')}m`
+    }
+    const remSec = totalSec % 60
+    return `${totalHours}h${String(remMin).padStart(2, '0')}m${String(remSec).padStart(2, '0')}s`
   }
 
   function formatRuntimeReadable(ms, isLive) {
@@ -951,11 +1025,12 @@
     const totalMin = Math.floor(totalSec / 60)
     if (totalMin < 60) {
       const sec = totalSec % 60
-      return sec > 0 ? `${totalMin}m ${sec}s` : `${totalMin}m`
+      return `${totalMin}m ${sec}s`
     }
     const totalHours = Math.floor(totalMin / 60)
     const remMin = totalMin % 60
-    return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`
+    const remSec = totalSec % 60
+    return `${totalHours}h ${String(remMin).padStart(2, '0')}m ${String(remSec).padStart(2, '0')}s`
   }
 
   function formatTurnWallDuration(ms, isLive) {
@@ -970,7 +1045,8 @@
       }
       const totalHours = Math.floor(totalMin / 60)
       const remMin = totalMin % 60
-      return `${totalHours}h ${remMin}m`
+      const remSec = totalSec % 60
+      return `${totalHours}h ${String(remMin).padStart(2, '0')}m ${String(remSec).padStart(2, '0')}s`
     }
     if (ms === 0) return '0s'
     if (ms < 1000) return `${Math.round(ms)}ms`
@@ -984,6 +1060,42 @@
     const totalHours = Math.floor(totalMin / 60)
     const remMin = totalMin % 60
     return remMin > 0 ? `${totalHours}h ${remMin}m` : `${totalHours}h`
+  }
+
+  function formatCustomRatesBtn(count, lang) {
+    const base = dict(lang).customRatesBtn
+    const n = Math.max(0, Math.round(Number(count) || 0))
+    return n > 0 ? `${base} (${n})` : base
+  }
+
+  function formatEffortLabel(effort, lang) {
+    const clean = typeof effort === 'string' ? effort.trim().toLowerCase() : 'all'
+    if (!clean || clean === 'all') return dict(lang).crEffortAllShort
+    return clean
+  }
+
+  function formatCustomRatePreview(entry, lang) {
+    if (!entry || !entry.modelName) return dict(lang).crPreviewEmpty
+    const effLabel = formatEffortLabel(entry.effort, lang)
+    const inp = formatUnitUsd(entry.input)
+    const cached = formatUnitUsd(entry.cached)
+    const write = formatUnitUsd(entry.cacheWrite)
+    const out = formatUnitUsd(entry.output)
+    if (lang === 'en') {
+      return `${entry.modelName} (${effLabel}) · In $${inp} · Cache $${cached} · Write $${write} · Out $${out} / 1M`
+    }
+    return `${entry.modelName}（${effLabel}）· 入 $${inp} · 缓读 $${cached} · 缓写 $${write} · 出 $${out} / 1M`
+  }
+
+  function formatCustomRateRowSummary(entry, lang) {
+    const inp = formatUnitUsd(entry.input)
+    const cached = formatUnitUsd(entry.cached)
+    const write = formatUnitUsd(entry.cacheWrite)
+    const out = formatUnitUsd(entry.output)
+    if (lang === 'en') {
+      return `$${inp} / $${cached} / $${write} / $${out} per 1M`
+    }
+    return `$${inp} / $${cached} / $${write} / $${out} /1M`
   }
 
   function formatActiveTurnHeader(elapsedMs, source, lang) {
@@ -1321,6 +1433,10 @@
     formatRuntimeStatusBar,
     formatRuntimeReadable,
     formatTurnWallDuration,
+    formatCustomRatesBtn,
+    formatEffortLabel,
+    formatCustomRatePreview,
+    formatCustomRateRowSummary,
     formatActiveTurnHeader,
     formatActiveTurnHeaderTitle,
     formatSessionActiveRuntime,
