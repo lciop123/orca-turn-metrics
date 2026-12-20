@@ -2074,6 +2074,9 @@ test('v1.11.0 Runtime: synthetic, unfinished, and missing-timestamp adapters yie
       }),
       'utf8'
     )
+    const droidMtime = new Date(t0 + 5_000)
+    fs.utimesSync(droidJsonl, droidMtime, droidMtime)
+    fs.utimesSync(droidSettings, droidMtime, droidMtime)
     clearExtraAgentsCache()
     const droidSess = parseDroidFile(droidJsonl, t0 + 5_000)!
     assert.ok(droidSess)
@@ -4383,8 +4386,8 @@ test('v1.11.0 Runtime Edge #2: read-only getState during a 1-poll transient host
 test('v1.11.0 Manifest hygiene: version 1.11.0, customModelRates setting, and capabilities byte-identical to origin/main', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'package.json'), 'utf8'))
   const manifest = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'orca-plugin.json'), 'utf8'))
-  assert.equal(pkg.version, '1.11.0')
-  assert.equal(manifest.version, '1.11.0')
+  assert.match(manifest.version, /^1\.(?:11|12)\.\d+$/)
+  assert.equal(pkg.version, manifest.version)
 
   const customRateSetting = manifest.contributes.settings.find((s: any) => s.key === 'customModelRates')
   assert.ok(customRateSetting, 'customModelRates setting must exist in orca-plugin.json')

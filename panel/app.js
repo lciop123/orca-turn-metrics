@@ -727,7 +727,13 @@ let cacheHealthTimer = null
 let liveRuntimeBase = null
 let liveRuntimeMonoAnchor = null
 let liveRuntimeTimer = null
+let lastLiveTimerRenderSig = ''
 let chConfigOpen = false
+let customRatesDrawerOpen = false
+let customRatesEditingKey = null
+let customRatesFormTouched = false
+let customRatesSaving = false
+let customRatesEntries = []
 let exportMenuOpen = false
 let panelDisposed = false
 let collapsedSections = new Set()
@@ -942,6 +948,8 @@ function applyStaticTranslations() {
   if (compactInput) setAttrIfChanged(compactInput, 'placeholder', d.chFieldThresholdPlaceholder)
   const ttlInput = el('chTtlInput')
   if (ttlInput) setAttrIfChanged(ttlInput, 'placeholder', d.chFieldWindowPlaceholder)
+
+  syncCustomRatesStaticTranslations()
 
   const launchBtn = el('launchPopoverBtn')
   if (launchBtn) {
@@ -1223,7 +1231,7 @@ function applyPanelTheme(mode) {
 /* ========== Skeleton Loading States ========== */
 
 function isHistoryAlignedForExport() {
-  if (!lastHistory || historyForceLoading) return false
+  if (!lastHistory || historyForceLoading || customRatesSaving) return false
   if (normalizeHistoryRangeUi(lastHistory.range) !== activeRange) return false
   const loadedAgent = normalizeHistoryAgentFilterUi(lastHistory.agentFilter ?? 'all')
   if (loadedAgent !== activeHistoryAgent) return false
@@ -1333,13 +1341,13 @@ function setMainTab(tab, opts = {}) {
   syncHeaderTitle()
   if (activeMainTab === 'history') {
     stopCacheHealthTimer()
-    stopLiveRuntimeTimer()
+    syncLiveRuntimeTimer()
     void loadHistory(false)
   } else {
     setExportMenuOpen(false)
     renderCacheHealth(cacheHealthBase)
     syncCacheHealthTimer()
-    renderLiveRuntimeUi()
+    renderLiveRuntimeUi(undefined, { force: true })
     syncLiveRuntimeTimer()
   }
 }
@@ -2631,6 +2639,7 @@ function renderHistory(data, opts = {}) {
   renderHeatmap(data.heatmapDays || [], { animateReveal })
   renderProjects(data.projects || [], { animateReveal, immediate })
   renderModels(data.models || [], data.agents || [], { animateReveal, immediate })
+  renderCustomRatesUnpricedPills()
 }
 
 /* ========== Value Display Mode & Reconciled CSV Export ========== */
@@ -3580,7 +3589,28 @@ function monotonicNowMs() {
   return Date.now()
 }
 
-function computeClientLiveRuntime(base, session, nowMsOverride) {
+/**
+ * Single unified monotonic live-timing snapshot shared by `#updatedAt` (This turn),
+ * active turn row `.turn-wall` in Turn Breakdown, `#sessionRuntime` (Active total),
+ * and `#mDuration` in the hero status bar so all 4 displays stay 100% in sync to the
+ * exact same integer second.
+ */
+function computeLiveTiming(stateOrSession, nowPerfOrEpoch) {
+  const isStateObj = Boolean(
+    stateOrSession &&
+      typeof stateOrSession === 'object' &&
+      ('active' in stateOrSession || 'liveRuntime' in stateOrSession)
+  )
+  const session = isStateObj ? stateOrSession.active || null : stateOrSession || null
+  const base = isStateObj
+    ? stateOrSession.liveRuntime !== undefined
+      ? stateOrSession.liveRuntime
+      : liveRuntimeBase
+    : liveRuntimeBase
+  return computeClientLiveRuntime(base, session, nowPerfOrEpoch)
+}
+
+function computeClientLiveRuntime(base, session, nowOverride) {
   if (!session) {
     return {
       active: false,
@@ -3589,7 +3619,9 @@ function computeClientLiveRuntime(base, session, nowMsOverride) {
       completedRuntimeMs: null,
       sessionActiveRuntimeMs: null,
       timedTurnCount: 0,
-      totalTurnCount: 0
+      totalTurnCount: 0,
+      activeSec: null,
+      sessionSec: null
     }
   }
   const hasBase = Boolean(base && typeof base === 'object')
@@ -3609,8 +3641,18 @@ function computeClientLiveRuntime(base, session, nowMsOverride) {
   if (hasBase && base.active && typeof base.startedAt === 'number' && Number.isFinite(base.startedAt) && base.startedAt > 0) {
     let activeTurnElapsedMs
     const turnKey = `${base.sessionKey || session.key}:${base.turnIndex || 0}`
-    if (typeof nowMsOverride === 'number' && Number.isFinite(nowMsOverride)) {
-      activeTurnElapsedMs = Math.max(0, Math.round(nowMsOverride - base.startedAt))
+    if (typeof nowOverride === 'number' && Number.isFinite(nowOverride)) {
+      if (liveRuntimeMonoAnchor && liveRuntimeMonoAnchor.key === turnKey && nowOverride < 1e12) {
+        // Monotonic performance.now() timestamp override
+        const rawElapsed =
+          liveRuntimeMonoAnchor.baseElapsedMs +
+          Math.max(0, nowOverride - liveRuntimeMonoAnchor.anchorMonoMs)
+        activeTurnElapsedMs = Math.max(liveRuntimeMonoAnchor.maxElapsedMs, Math.round(rawElapsed))
+        liveRuntimeMonoAnchor.maxElapsedMs = activeTurnElapsedMs
+      } else {
+        // Epoch ms override (used by unit tests)
+        activeTurnElapsedMs = Math.max(0, Math.round(nowOverride - base.startedAt))
+      }
     } else if (liveRuntimeMonoAnchor && liveRuntimeMonoAnchor.key === turnKey) {
       const monoNow = monotonicNowMs()
       const rawElapsed =
@@ -3627,15 +3669,18 @@ function computeClientLiveRuntime(base, session, nowMsOverride) {
     } else {
       activeTurnElapsedMs = Math.max(0, Math.round(Date.now() - base.startedAt))
     }
+    const sessionActiveRuntimeMs = (completedRuntimeMs ?? 0) + activeTurnElapsedMs
     return {
       ...base,
       active: true,
       activeTurnElapsedMs,
       latestTurnWallMs: activeTurnElapsedMs,
       completedRuntimeMs,
-      sessionActiveRuntimeMs: (completedRuntimeMs ?? 0) + activeTurnElapsedMs,
+      sessionActiveRuntimeMs,
       timedTurnCount,
-      totalTurnCount: Math.max(totalTurnCount, base.turnIndex || 0)
+      totalTurnCount: Math.max(totalTurnCount, base.turnIndex || 0),
+      activeSec: Math.floor(activeTurnElapsedMs / 1000),
+      sessionSec: Math.floor(sessionActiveRuntimeMs / 1000)
     }
   }
 
@@ -3660,15 +3705,32 @@ function computeClientLiveRuntime(base, session, nowMsOverride) {
     completedRuntimeMs: staticSessionMs,
     sessionActiveRuntimeMs: staticSessionMs,
     timedTurnCount,
-    totalTurnCount
+    totalTurnCount,
+    activeSec: null,
+    sessionSec: staticSessionMs != null ? Math.floor(staticSessionMs / 1000) : null
   }
 }
 
-function renderLiveRuntimeUi(nowMsOverride) {
+function findActiveTurnRow(turnList, turnIndex) {
+  if (!turnList || !turnList.children || !turnList.children.length) return null
+  for (let i = 0; i < turnList.children.length; i++) {
+    const row = turnList.children[i]
+    if (!row || !row._refs?.wallSpan) continue
+    if (row._isActiveTimedTurn || (turnIndex > 0 && row._turnIndex === turnIndex)) {
+      return row
+    }
+  }
+  return null
+}
+
+function renderLiveRuntimeUi(nowMsOverride, opts = {}) {
   const s = lastState?.active || null
   const lang = activeLang
   const d = I18N.dict(lang)
-  const live = computeClientLiveRuntime(liveRuntimeBase, s, nowMsOverride)
+  const live = computeLiveTiming(
+    { active: s, liveRuntime: liveRuntimeBase },
+    nowMsOverride
+  )
   const scope = lastState?.config?.tokenScope || 'session'
   const preset =
     pendingSectionMutations > 0 && optimisticPreset !== null
@@ -3681,6 +3743,19 @@ function renderLiveRuntimeUi(nowMsOverride) {
         ? live.activeTurnElapsedMs
         : live.latestTurnWallMs
       : live.sessionActiveRuntimeMs
+  const scopedSec =
+    scopedRuntimeMs != null && Number.isFinite(scopedRuntimeMs)
+      ? Math.floor(scopedRuntimeMs / 1000)
+      : null
+
+  // Tick-only fast path: skip all DOM touches when displayed integer second has not changed
+  const renderSig = live.active
+    ? `1|${s?.key || ''}|${live.turnIndex || 0}|${live.activeSec}|${live.sessionSec}|${scopedSec}|${scope}|${preset}|${showDurSection ? 1 : 0}|${live.source || ''}|${lang}`
+    : `0|${s?.key || ''}|${live.sessionActiveRuntimeMs ?? ''}|${live.latestTurnWallMs ?? ''}|${scope}|${preset}|${showDurSection ? 1 : 0}|${lang}|${s?.updatedAt || 0}`
+  if (opts.onlyOnSecondChange && renderSig === lastLiveTimerRenderSig) {
+    return live
+  }
+  lastLiveTimerRenderSig = renderSig
 
   const mDurEl = el('mDuration')
   const mDurSep = el('mDurationSep')
@@ -3761,14 +3836,13 @@ function renderLiveRuntimeUi(nowMsOverride) {
     }
   }
 
-  // Patch live turn wall duration cell in place on 1s ticks without rebuilding rows
+  // Patch active turn wall duration cell in place (textContent only, no DOM rebuild)
   if (live.active && live.activeTurnElapsedMs != null) {
-    const turnList = el('turnList')
-    const firstRow = turnList?.children?.[0]
-    if (firstRow && firstRow._refs?.wallSpan && firstRow._turnIndex === live.turnIndex) {
-      setTextIfChanged(firstRow._refs.wallSpan, I18N.formatTurnWallDuration(live.activeTurnElapsedMs, true))
+    const activeRow = findActiveTurnRow(el('turnList'), live.turnIndex)
+    if (activeRow && activeRow._refs?.wallSpan) {
+      setTextIfChanged(activeRow._refs.wallSpan, I18N.formatTurnWallDuration(live.activeTurnElapsedMs, true))
       setTitleIfChanged(
-        firstRow._refs.wallSpan,
+        activeRow._refs.wallSpan,
         live.source === 'observed' ? d.turnWallLiveObservedTooltip : d.turnWallLiveLogTooltip
       )
     }
@@ -3779,14 +3853,24 @@ function renderLiveRuntimeUi(nowMsOverride) {
 
 function shouldRunLiveRuntimeTimer() {
   if (panelDisposed) return false
-  if (activeMainTab !== 'live') return false
   if (document.hidden || document.visibilityState === 'hidden') return false
+  const hasVisibleLiveDisplay =
+    activeMainTab === 'live' || (!IS_POPOVER && currentEffectiveSections.includes('duration'))
+  if (!hasVisibleLiveDisplay) return false
   return Boolean(
     liveRuntimeBase &&
       liveRuntimeBase.active &&
       typeof liveRuntimeBase.startedAt === 'number' &&
       liveRuntimeBase.startedAt > 0
   )
+}
+
+function nextLiveRuntimeTickDelayMs(elapsedMs) {
+  if (typeof elapsedMs !== 'number' || !Number.isFinite(elapsedMs) || elapsedMs < 0) {
+    return 200
+  }
+  const rem = 1000 - (Math.floor(elapsedMs) % 1000)
+  return Math.min(250, Math.max(40, rem + 12))
 }
 
 function syncLiveRuntimeTimer() {
@@ -3798,10 +3882,12 @@ function syncLiveRuntimeTimer() {
   const tick = () => {
     liveRuntimeTimer = null
     if (!shouldRunLiveRuntimeTimer()) return
-    renderLiveRuntimeUi()
-    liveRuntimeTimer = setTimeout(tick, 1000)
+    const live = renderLiveRuntimeUi(undefined, { onlyOnSecondChange: true })
+    const delay = nextLiveRuntimeTickDelayMs(live?.activeTurnElapsedMs)
+    liveRuntimeTimer = setTimeout(tick, delay)
   }
-  liveRuntimeTimer = setTimeout(tick, 1000)
+  const initialLive = computeLiveTiming({ active: lastState?.active || null, liveRuntime: liveRuntimeBase })
+  liveRuntimeTimer = setTimeout(tick, nextLiveRuntimeTickDelayMs(initialLive?.activeTurnElapsedMs))
 }
 
 /* ========== Turn & Session Incremental Patchers ========== */
@@ -3954,6 +4040,7 @@ function renderTurns(session, d, liveRuntime) {
       const isActiveTimedTurn = Boolean(
         liveRuntime?.active && liveRuntime.turnIndex === t.turnIndex && liveRuntime.activeTurnElapsedMs != null
       )
+      row._isActiveTimedTurn = isActiveTimedTurn
       const isLiveTurn = Boolean(isPendingLive || isActiveTimedTurn || t.live || (session.running && idx === 0))
       const hasColdMiss = Boolean(!isPendingLive && showCacheMisses && t.cacheExpiredTokens && t.cacheExpiredTokens > 0)
 
@@ -4051,6 +4138,7 @@ function renderLiveCostStrip(activeSession, activeCost, opts = {}) {
   const valEl = el('sCost')
   const savedEl = el('sCostSaved')
   const noteEl = el('sCostNote')
+  const setRateBtn = el('liveSetRateBtn')
   const lang = activeLang
   const d = I18N.dict(lang)
   const immediate = Boolean(opts.immediate)
@@ -4074,6 +4162,9 @@ function renderLiveCostStrip(activeSession, activeCost, opts = {}) {
       setStylePropIfChanged(noteEl, 'display', 'none')
       noteEl.classList.remove('is-partial')
       setTextIfChanged(noteEl, '')
+    }
+    if (setRateBtn) {
+      setStylePropIfChanged(setRateBtn, 'display', 'none')
     }
     return
   }
@@ -4112,8 +4203,17 @@ function renderLiveCostStrip(activeSession, activeCost, opts = {}) {
       noteEl.classList.remove('is-partial')
       setTextIfChanged(noteEl, d.noPublicRates)
     }
+    if (setRateBtn) {
+      setStylePropIfChanged(setRateBtn, 'display', 'inline-flex')
+      setTextIfChanged(setRateBtn, d.liveSetRateBtn)
+      setTitleIfChanged(setRateBtn, d.liveSetRateTitle)
+    }
     setTitleIfChanged(strip, d.noPublicRatesTitle)
     return
+  }
+
+  if (setRateBtn) {
+    setStylePropIfChanged(setRateBtn, 'display', 'none')
   }
 
   if (valEl) {
@@ -4309,6 +4409,8 @@ function syncModeButtons(cfg) {
   if (compactInput) setAttrIfChanged(compactInput, 'placeholder', d.chFieldThresholdPlaceholder)
   const ttlInput = el('chTtlInput')
   if (ttlInput) setAttrIfChanged(ttlInput, 'placeholder', d.chFieldWindowPlaceholder)
+
+  syncCustomRatesStaticTranslations()
 }
 
 function syncSectionPills(preset, customSections, lang) {
@@ -4497,6 +4599,7 @@ function render(state, opts = {}) {
     historyCustomRatesSig = nextCustomRatesSig
   }
   latestCustomRatesSig = nextCustomRatesSig
+  syncCustomRatesFromConfig(nextCustomRatesSig)
   if (customRatesChanged) {
     syncExportCsvAvailability()
     if (lastHistory || activeMainTab === 'history') {
@@ -4833,6 +4936,704 @@ function render(state, opts = {}) {
   }
 
   renderSessions(state.sessions || [], state.selectedKey, d)
+  renderCustomRatesUnpricedPills()
+}
+
+/* ========== Visual Custom Model Pricing Editor ========== */
+
+const THINKING_EFFORT_LEVELS_UI = ['all', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
+const SPECIFIC_EFFORT_SET_UI = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
+const TRAILING_EFFORT_RE_UI = /^(.+?)[-_ ](minimal|low|medium|high|xhigh|max)$/i
+const PRIVATE_MODEL_SEG_RE_UI = /^(?:group|private|local|ollama|lmstudio|vllm|custom)$/i
+
+function normalizeThinkingEffortUi(raw) {
+  const s = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+  return s === 'all' || SPECIFIC_EFFORT_SET_UI.has(s) ? s : 'all'
+}
+
+function cleanCustomModelNameUi(raw) {
+  let s = String(raw || '').trim()
+  if (!s || s === '<synthetic>' || s === 'unknown' || s === '未知模型' || s === '__unknown__') {
+    return ''
+  }
+  s = s.replace(/\[\d+[km]\]$/i, '').replace(/@[a-z0-9-]+$/i, '')
+  const isFree = /:free$/i.test(s)
+  s = s.replace(/:(free|beta|latest)$/i, '')
+  let preservedPrefix = ''
+  if (s.includes('/')) {
+    const parts = s.split('/').filter(Boolean)
+    const localSeg = parts.slice(0, -1).find((seg) => PRIVATE_MODEL_SEG_RE_UI.test(seg))
+    if (localSeg) preservedPrefix = `${localSeg.toLowerCase()}/`
+    s = parts[parts.length - 1] || s
+  }
+  s = s
+    .replace(/^(?:(?:us|eu|ap|global)\.)?(?:anthropic|amazon|google|meta|mistral|deepseek)\./i, '')
+    .replace(/-\d{4}-\d{2}-\d{2}$/, '')
+    .replace(/-20\d{6}$/, '')
+    .trim()
+  if (!s) return ''
+  return `${preservedPrefix}${s}${isFree ? ':free' : ''}`
+}
+
+function splitModelThinkingEffort(raw) {
+  const cleaned = cleanCustomModelNameUi(raw)
+  if (!cleaned) return { baseModel: '', effort: 'all' }
+  const m = cleaned.match(TRAILING_EFFORT_RE_UI)
+  if (m && m[1] && m[2]) {
+    const baseModel = m[1].trim()
+    const effort = m[2].toLowerCase()
+    if (baseModel && SPECIFIC_EFFORT_SET_UI.has(effort)) {
+      return { baseModel, effort }
+    }
+  }
+  return { baseModel: cleaned, effort: 'all' }
+}
+
+function parseNonNegNumberUi(v) {
+  if (typeof v === 'number') {
+    return Number.isFinite(v) && v >= 0 ? v : null
+  }
+  if (typeof v === 'string') {
+    const t = v.trim()
+    if (!t) return null
+    const n = Number(t)
+    return Number.isFinite(n) && n >= 0 ? n : null
+  }
+  return null
+}
+
+function formatRateNumUi(n) {
+  return Number(n.toFixed(6)).toString()
+}
+
+function coerceCustomRateEntryValUi(raw) {
+  if (Array.isArray(raw)) {
+    if (raw.length !== 3 && raw.length !== 4) return null
+    const nums = raw.map(parseNonNegNumberUi)
+    if (nums.some((n) => n === null)) return null
+    if (raw.length === 4) {
+      return {
+        input: nums[0],
+        cached: nums[1],
+        cacheWrite: nums[2],
+        output: nums[3],
+        explicitCacheWrite: true
+      }
+    }
+    return {
+      input: nums[0],
+      cached: nums[1],
+      cacheWrite: nums[0],
+      output: nums[2],
+      explicitCacheWrite: false
+    }
+  }
+  if (!raw || typeof raw !== 'object') return null
+  const input = parseNonNegNumberUi(raw.input ?? raw.in)
+  const output = parseNonNegNumberUi(raw.output ?? raw.out)
+  if (input === null || output === null) return null
+  const rawCached = raw.cacheRead ?? raw.cached ?? raw.cache_read
+  const cached = rawCached === undefined ? input : parseNonNegNumberUi(rawCached)
+  const rawWrite = raw.cacheWrite ?? raw.cache_write ?? raw.cacheCreation ?? raw.cache_creation
+  const hasExplicitWrite = rawWrite !== undefined
+  const cacheWrite = !hasExplicitWrite ? input : parseNonNegNumberUi(rawWrite)
+  if (cached === null || cacheWrite === null) return null
+  return {
+    input,
+    cached,
+    cacheWrite,
+    output,
+    explicitCacheWrite: hasExplicitWrite && Math.abs(cacheWrite - input) > 1e-9
+  }
+}
+
+function parseCustomModelRateEntries(raw) {
+  if (typeof raw !== 'string') return []
+  const trimmed = raw.trim()
+  if (!trimmed) return []
+  const byKey = new Map()
+  const push = (rawKey, val) => {
+    const { baseModel, effort } = splitModelThinkingEffort(rawKey)
+    if (!baseModel) return
+    const key = effort === 'all' ? baseModel : `${baseModel}-${effort}`
+    const mapKey = key.toLowerCase()
+    byKey.delete(mapKey)
+    byKey.set(mapKey, {
+      key,
+      modelName: baseModel,
+      effort,
+      input: val.input,
+      cached: val.cached,
+      cacheWrite: val.cacheWrite,
+      explicitCacheWrite: Boolean(val.explicitCacheWrite || Math.abs(val.cacheWrite - val.input) > 1e-9),
+      output: val.output
+    })
+  }
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        for (const [k, v] of Object.entries(parsed)) {
+          const coerced = coerceCustomRateEntryValUi(v)
+          if (coerced) push(k, coerced)
+        }
+        return [...byKey.values()]
+      }
+    } catch {
+      /* fall through to shorthand parser */
+    }
+  }
+  for (const segment of trimmed.split(/[\r\n;]+/)) {
+    const line = segment.trim()
+    if (!line || line.startsWith('#') || line.startsWith('//')) continue
+    const eqIdx = line.indexOf('=')
+    if (eqIdx <= 0) continue
+    const rawKey = line.slice(0, eqIdx).trim()
+    const rawVals = line.slice(eqIdx + 1).trim()
+    if (!rawKey || !rawVals) continue
+    const parts = rawVals.split(',').map((s) => s.trim())
+    if (parts.length !== 3 && parts.length !== 4) continue
+    if (parts.some((s) => s.length === 0)) continue
+    const coerced = coerceCustomRateEntryValUi(parts)
+    if (coerced) push(rawKey, coerced)
+  }
+  return [...byKey.values()]
+}
+
+function serializeCustomModelRateEntries(entries) {
+  if (!Array.isArray(entries) || entries.length === 0) return ''
+  const map = new Map()
+  for (const item of entries) {
+    if (!item || typeof item !== 'object') continue
+    const effort = normalizeThinkingEffortUi(item.effort)
+    const { baseModel } = splitModelThinkingEffort(item.modelName || item.key || '')
+    if (!baseModel) continue
+    const input = parseNonNegNumberUi(item.input)
+    const output = parseNonNegNumberUi(item.output)
+    const cached = item.cached === undefined ? 0 : parseNonNegNumberUi(item.cached)
+    const rawWrite = item.cacheWrite === undefined ? input : parseNonNegNumberUi(item.cacheWrite)
+    if (input === null || output === null || cached === null || rawWrite === null) continue
+    const key = effort === 'all' ? baseModel : `${baseModel}-${effort}`
+    const explicitCacheWrite = Boolean(item.explicitCacheWrite || Math.abs(rawWrite - input) > 1e-9)
+    const mapKey = key.toLowerCase()
+    map.delete(mapKey)
+    map.set(mapKey, {
+      key,
+      modelName: baseModel,
+      effort,
+      input,
+      cached,
+      cacheWrite: explicitCacheWrite ? rawWrite : input,
+      explicitCacheWrite,
+      output
+    })
+  }
+  const list = [...map.values()]
+  if (!list.length) return ''
+  const needsJson = list.some((e) => /[=;\r\n,]/.test(e.key))
+  if (needsJson) {
+    const obj = {}
+    for (const e of list) {
+      obj[e.key] = e.explicitCacheWrite
+        ? { input: e.input, cacheRead: e.cached, cacheWrite: e.cacheWrite, output: e.output }
+        : { input: e.input, cacheRead: e.cached, output: e.output }
+    }
+    return JSON.stringify(obj)
+  }
+  return list
+    .map((e) =>
+      e.explicitCacheWrite
+        ? `${e.key}=${formatRateNumUi(e.input)},${formatRateNumUi(e.cached)},${formatRateNumUi(e.cacheWrite)},${formatRateNumUi(e.output)}`
+        : `${e.key}=${formatRateNumUi(e.input)},${formatRateNumUi(e.cached)},${formatRateNumUi(e.output)}`
+    )
+    .join('; ')
+}
+
+function collectDetectedUnpricedModels() {
+  const seen = new Set()
+  const out = []
+  const add = (raw) => {
+    const s = typeof raw === 'string' ? raw.trim() : ''
+    if (!s || s === 'unknown' || s === '未知模型' || s === '__unknown__' || s === '<synthetic>') {
+      return
+    }
+    const lower = s.toLowerCase()
+    if (seen.has(lower)) return
+    seen.add(lower)
+    out.push(s)
+  }
+  if (lastState?.activeCost && Array.isArray(lastState.activeCost.models)) {
+    for (const m of lastState.activeCost.models) {
+      if (m && m.hasPublicRate === false) add(m.model)
+    }
+  } else if (
+    lastState?.active?.model &&
+    lastState?.activeCost &&
+    lastState.activeCost.pricedTokens <= 0
+  ) {
+    add(lastState.active.model)
+  }
+  if (lastHistory && Array.isArray(lastHistory.models)) {
+    for (const m of lastHistory.models) {
+      if (m && m.hasPublicRate === false) add(m.model)
+    }
+  }
+  return out
+}
+
+function validateCustomRateFormFields() {
+  const rawModel = el('crModelInput') ? String(el('crModelInput').value || '') : ''
+  const rawEffort = el('crEffortSelect') ? String(el('crEffortSelect').value || 'all') : 'all'
+  const rawInput = el('crInputPrice') ? String(el('crInputPrice').value ?? '').trim() : ''
+  const rawOutput = el('crOutputPrice') ? String(el('crOutputPrice').value ?? '').trim() : ''
+  const rawCached = el('crCachedPrice') ? String(el('crCachedPrice').value ?? '').trim() : ''
+  const rawWrite = el('crCacheWritePrice') ? String(el('crCacheWritePrice').value ?? '').trim() : ''
+
+  const trimmedModel = rawModel.trim()
+  if (!trimmedModel) {
+    return { valid: false, errorKey: 'crErrModelRequired', emptyForm: !rawInput && !rawOutput && !rawCached && !rawWrite }
+  }
+  if (/[=;\r\n,]/.test(trimmedModel)) {
+    return { valid: false, errorKey: 'crErrModelChars', emptyForm: false }
+  }
+  const split = splitModelThinkingEffort(trimmedModel)
+  const modelName = split.baseModel
+  if (!modelName) {
+    return { valid: false, errorKey: 'crErrModelRequired', emptyForm: false }
+  }
+  const effort = normalizeThinkingEffortUi(rawEffort)
+
+  const input = parseNonNegNumberUi(rawInput)
+  if (input === null) {
+    return { valid: false, errorKey: 'crErrInputRequired', emptyForm: false }
+  }
+  const output = parseNonNegNumberUi(rawOutput)
+  if (output === null) {
+    return { valid: false, errorKey: 'crErrOutputRequired', emptyForm: false }
+  }
+  const cached = rawCached === '' ? 0 : parseNonNegNumberUi(rawCached)
+  if (cached === null) {
+    return { valid: false, errorKey: 'crErrCachedInvalid', emptyForm: false }
+  }
+  const hasExplicitWrite = rawWrite !== ''
+  const cacheWrite = hasExplicitWrite ? parseNonNegNumberUi(rawWrite) : input
+  if (cacheWrite === null) {
+    return { valid: false, errorKey: 'crErrWriteInvalid', emptyForm: false }
+  }
+
+  const key = effort === 'all' ? modelName : `${modelName}-${effort}`
+  return {
+    valid: true,
+    errorKey: null,
+    entry: {
+      key,
+      modelName,
+      effort,
+      input,
+      cached,
+      cacheWrite,
+      explicitCacheWrite: hasExplicitWrite && Math.abs(cacheWrite - input) > 1e-9,
+      output
+    }
+  }
+}
+
+function updateCustomRatesButton() {
+  const btn = el('customRatesBtn')
+  if (!btn) return
+  const d = I18N.dict(activeLang)
+  const count = customRatesEntries.length
+  setTextIfChanged(btn, I18N.formatCustomRatesBtn(count, activeLang))
+  setTitleIfChanged(btn, d.customRatesBtnTitle)
+  setAttrIfChanged(btn, 'aria-expanded', customRatesDrawerOpen ? 'true' : 'false')
+  btn.classList.toggle('has-rules', count > 0)
+  btn.classList.toggle('on', customRatesDrawerOpen)
+}
+
+function syncCustomRatesStaticTranslations() {
+  const d = I18N.dict(activeLang)
+  const modelInput = el('crModelInput')
+  if (modelInput) setAttrIfChanged(modelInput, 'placeholder', d.crModelPlaceholder)
+  const cachedInput = el('crCachedPrice')
+  if (cachedInput) setAttrIfChanged(cachedInput, 'placeholder', d.crCachedPlaceholder)
+  const writeInput = el('crCacheWritePrice')
+  if (writeInput) setAttrIfChanged(writeInput, 'placeholder', d.crCacheWritePlaceholder)
+  const closeBtn = el('crCloseBtn')
+  if (closeBtn) {
+    setTitleIfChanged(closeBtn, d.closeBtnTitle)
+    setAttrIfChanged(closeBtn, 'aria-label', d.closeBtnAria)
+  }
+  const drawer = el('customRatesDrawer')
+  if (drawer) setAttrIfChanged(drawer, 'aria-label', d.crTitle)
+  const liveSetBtn = el('liveSetRateBtn')
+  if (liveSetBtn) {
+    setTextIfChanged(liveSetBtn, d.liveSetRateBtn)
+    setTitleIfChanged(liveSetBtn, d.liveSetRateTitle)
+  }
+  updateCustomRatesButton()
+  renderCustomRateFormPreview()
+  renderCustomRatesSavedList()
+}
+
+function renderCustomRatesUnpricedPills() {
+  const wrap = el('crUnpricedWrap')
+  const listEl = el('crUnpricedList')
+  if (!wrap || !listEl) return
+  const models = collectDetectedUnpricedModels()
+  if (!models.length) {
+    setStylePropIfChanged(wrap, 'display', 'none')
+    reconcileKeyedChildren(
+      listEl,
+      [],
+      (x) => x,
+      () => document.createElement('button'),
+      () => {}
+    )
+    return
+  }
+  setStylePropIfChanged(wrap, 'display', 'flex')
+  reconcileKeyedChildren(
+    listEl,
+    models,
+    (m) => m.toLowerCase(),
+    () => {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'cr-unpriced-pill'
+      return btn
+    },
+    (btn, m) => {
+      if (btn.dataset) btn.dataset.model = m
+      setTextIfChanged(btn, m)
+      setTitleIfChanged(btn, m)
+    }
+  )
+}
+
+function renderCustomRateFormPreview() {
+  const d = I18N.dict(activeLang)
+  const previewEl = el('crPreview')
+  const errorEl = el('crError')
+  const saveBtn = el('crSaveBtn')
+  const cancelBtn = el('crCancelEditBtn')
+  const result = validateCustomRateFormFields()
+
+  if (saveBtn) {
+    saveBtn.disabled = customRatesSaving || !result.valid
+    setTextIfChanged(
+      saveBtn,
+      customRatesSaving
+        ? d.crSaving
+        : customRatesEditingKey
+          ? d.crUpdateBtn
+          : d.crSaveBtn
+    )
+  }
+  if (cancelBtn) {
+    setStylePropIfChanged(cancelBtn, 'display', customRatesEditingKey ? 'inline-flex' : 'none')
+    setTextIfChanged(cancelBtn, d.crCancelEditBtn)
+  }
+
+  if (previewEl) {
+    if (result.valid && result.entry) {
+      previewEl.classList?.add('is-valid')
+      setTextIfChanged(previewEl, I18N.formatCustomRatePreview(result.entry, activeLang))
+    } else {
+      previewEl.classList?.remove('is-valid')
+      setTextIfChanged(previewEl, d.crPreviewEmpty)
+    }
+  }
+
+  if (errorEl) {
+    const showErr = Boolean(!result.valid && !result.emptyForm && customRatesFormTouched && result.errorKey)
+    if (showErr) {
+      setStylePropIfChanged(errorEl, 'display', 'block')
+      setTextIfChanged(errorEl, d[result.errorKey] || d.settingsSaveFailed)
+    } else {
+      setStylePropIfChanged(errorEl, 'display', 'none')
+      setTextIfChanged(errorEl, '')
+    }
+  }
+  return result
+}
+
+function createCustomRateRowEl() {
+  const row = document.createElement('div')
+  row.className = 'cr-saved-row'
+
+  const info = document.createElement('div')
+  info.className = 'cr-saved-info'
+  const titleRow = document.createElement('div')
+  titleRow.className = 'cr-saved-title-row'
+  const modelSpan = document.createElement('span')
+  modelSpan.className = 'cr-saved-model'
+  const effortBadge = document.createElement('span')
+  effortBadge.className = 'cr-effort-badge'
+  titleRow.appendChild(modelSpan)
+  titleRow.appendChild(effortBadge)
+  const pricesSpan = document.createElement('span')
+  pricesSpan.className = 'cr-saved-prices'
+  info.appendChild(titleRow)
+  info.appendChild(pricesSpan)
+
+  const actions = document.createElement('div')
+  actions.className = 'cr-saved-actions'
+  const editBtn = document.createElement('button')
+  editBtn.type = 'button'
+  editBtn.className = 'btn-icon cr-row-btn'
+  const delBtn = document.createElement('button')
+  delBtn.type = 'button'
+  delBtn.className = 'btn-icon cr-row-btn is-danger'
+  actions.appendChild(editBtn)
+  actions.appendChild(delBtn)
+
+  row.appendChild(info)
+  row.appendChild(actions)
+  row._refs = { modelSpan, effortBadge, pricesSpan, editBtn, delBtn }
+  return row
+}
+
+function renderCustomRatesSavedList() {
+  const listEl = el('crSavedList')
+  const countEl = el('crSavedCount')
+  const d = I18N.dict(activeLang)
+  if (countEl) setTextIfChanged(countEl, String(customRatesEntries.length))
+  if (!listEl) return
+
+  if (!customRatesEntries.length) {
+    reconcileKeyedChildren(
+      listEl,
+      [],
+      (e) => e.key,
+      createCustomRateRowEl,
+      () => {}
+    )
+    listEl.innerHTML = ''
+    if (Array.isArray(listEl.children)) listEl.children.length = 0
+    const emptyEl = document.createElement('div')
+    emptyEl.className = 'cr-empty muted'
+    emptyEl.textContent = d.crSavedEmpty
+    listEl.appendChild(emptyEl)
+    return
+  }
+
+  reconcileKeyedChildren(
+    listEl,
+    customRatesEntries,
+    (e) => e.key.toLowerCase(),
+    createCustomRateRowEl,
+    (row, entry) => {
+      const r = row._refs
+      const isEditing =
+        Boolean(customRatesEditingKey && customRatesEditingKey.toLowerCase() === entry.key.toLowerCase())
+      row.classList?.toggle('is-editing', isEditing)
+      setTextIfChanged(r.modelSpan, entry.modelName)
+      setTitleIfChanged(r.modelSpan, entry.key)
+      setTextIfChanged(r.effortBadge, I18N.formatEffortLabel(entry.effort, activeLang))
+      setClassIfChanged(
+        r.effortBadge,
+        `cr-effort-badge${entry.effort === 'all' ? ' is-all' : ''}`
+      )
+      setTextIfChanged(r.pricesSpan, I18N.formatCustomRateRowSummary(entry, activeLang))
+      setTitleIfChanged(r.pricesSpan, I18N.formatCustomRatePreview(entry, activeLang))
+      setTextIfChanged(r.editBtn, d.crEditBtn)
+      setTextIfChanged(r.delBtn, d.crDeleteBtn)
+      if (r.editBtn.dataset) {
+        r.editBtn.dataset.crAction = 'edit'
+        r.editBtn.dataset.crKey = entry.key
+      }
+      if (r.delBtn.dataset) {
+        r.delBtn.dataset.crAction = 'delete'
+        r.delBtn.dataset.crKey = entry.key
+      }
+      r.editBtn.disabled = customRatesSaving
+      r.delBtn.disabled = customRatesSaving
+    }
+  )
+}
+
+function syncCustomRatesFromConfig(rawRates) {
+  customRatesEntries = parseCustomModelRateEntries(rawRates)
+  updateCustomRatesButton()
+  renderCustomRatesSavedList()
+  renderCustomRatesUnpricedPills()
+}
+
+function resetCustomRateForm() {
+  customRatesEditingKey = null
+  customRatesFormTouched = false
+  if (el('crModelInput')) el('crModelInput').value = ''
+  if (el('crEffortSelect')) el('crEffortSelect').value = 'all'
+  if (el('crInputPrice')) el('crInputPrice').value = ''
+  if (el('crOutputPrice')) el('crOutputPrice').value = ''
+  if (el('crCachedPrice')) el('crCachedPrice').value = ''
+  if (el('crCacheWritePrice')) el('crCacheWritePrice').value = ''
+  renderCustomRateFormPreview()
+  renderCustomRatesSavedList()
+}
+
+function prefillCustomRateModel(rawModel) {
+  const split = splitModelThinkingEffort(rawModel || '')
+  const baseModel = split.baseModel
+  const effort = split.effort || 'all'
+  const existing = customRatesEntries.find(
+    (e) =>
+      e.key.toLowerCase() === (effort === 'all' ? baseModel : `${baseModel}-${effort}`).toLowerCase()
+  )
+  if (existing) {
+    editCustomRateByKey(existing.key)
+    return
+  }
+  customRatesEditingKey = null
+  customRatesFormTouched = false
+  if (el('crModelInput')) el('crModelInput').value = baseModel
+  if (el('crEffortSelect')) el('crEffortSelect').value = effort
+  if (el('crInputPrice')) el('crInputPrice').value = ''
+  if (el('crOutputPrice')) el('crOutputPrice').value = ''
+  if (el('crCachedPrice')) el('crCachedPrice').value = ''
+  if (el('crCacheWritePrice')) el('crCacheWritePrice').value = ''
+  renderCustomRateFormPreview()
+  renderCustomRatesSavedList()
+  if (baseModel && el('crInputPrice') && typeof el('crInputPrice').focus === 'function') {
+    el('crInputPrice').focus()
+  } else if (el('crModelInput') && typeof el('crModelInput').focus === 'function') {
+    el('crModelInput').focus()
+  }
+}
+
+function editCustomRateByKey(key) {
+  const target = customRatesEntries.find((e) => e.key.toLowerCase() === String(key || '').toLowerCase())
+  if (!target) return
+  customRatesEditingKey = target.key
+  customRatesFormTouched = false
+  if (el('crModelInput')) el('crModelInput').value = target.modelName
+  if (el('crEffortSelect')) el('crEffortSelect').value = target.effort
+  if (el('crInputPrice')) el('crInputPrice').value = formatRateNumUi(target.input)
+  if (el('crOutputPrice')) el('crOutputPrice').value = formatRateNumUi(target.output)
+  if (el('crCachedPrice')) el('crCachedPrice').value = formatRateNumUi(target.cached)
+  if (el('crCacheWritePrice')) {
+    el('crCacheWritePrice').value = target.explicitCacheWrite ? formatRateNumUi(target.cacheWrite) : ''
+  }
+  renderCustomRateFormPreview()
+  renderCustomRatesSavedList()
+  if (el('crInputPrice') && typeof el('crInputPrice').focus === 'function') {
+    el('crInputPrice').focus()
+  }
+}
+
+function setCustomRatesDrawerOpen(open, prefillModel) {
+  customRatesDrawerOpen = Boolean(open)
+  const drawer = el('customRatesDrawer')
+  if (drawer) {
+    setStylePropIfChanged(drawer, 'display', customRatesDrawerOpen ? 'flex' : 'none')
+  }
+  updateCustomRatesButton()
+  if (customRatesDrawerOpen) {
+    renderCustomRatesUnpricedPills()
+    renderCustomRatesSavedList()
+    if (typeof prefillModel === 'string' && prefillModel.trim()) {
+      prefillCustomRateModel(prefillModel)
+    } else {
+      renderCustomRateFormPreview()
+      if (el('crModelInput') && typeof el('crModelInput').focus === 'function') {
+        el('crModelInput').focus()
+      }
+    }
+  } else {
+    resetCustomRateForm()
+  }
+}
+
+async function persistCustomRatesEntries(nextEntries) {
+  const serialized = serializeCustomModelRateEntries(nextEntries)
+  const prevEntries = [...customRatesEntries]
+  customRatesSaving = true
+  syncExportCsvAvailability()
+  renderCustomRateFormPreview()
+  renderCustomRatesSavedList()
+
+  if (!bridge.canRequest()) {
+    customRatesSaving = false
+    customRatesEntries = parseCustomModelRateEntries(serialized)
+    latestCustomRatesSig = serialized
+    syncExportCsvAvailability()
+    updateCustomRatesButton()
+    renderCustomRatesSavedList()
+    renderCustomRateFormPreview()
+    return { ok: true, serialized }
+  }
+
+  const seq = ++configMutationSeq
+  try {
+    const updated = await bridge.request('updateConfig', { customModelRates: serialized })
+    clearSettingsNotice()
+    customRatesSaving = false
+    if (updated) {
+      if (seq === configMutationSeq) {
+        render(updated, { immediate: true })
+      } else {
+        syncCustomRatesFromConfig(updated.config?.customModelRates ?? serialized)
+      }
+    } else {
+      syncCustomRatesFromConfig(serialized)
+    }
+    syncExportCsvAvailability()
+    return { ok: true, serialized }
+  } catch (err) {
+    customRatesSaving = false
+    customRatesEntries = prevEntries
+    syncExportCsvAvailability()
+    updateCustomRatesButton()
+    renderCustomRatesSavedList()
+    renderCustomRateFormPreview()
+    showSettingsNotice(err)
+    return { ok: false, error: err }
+  }
+}
+
+async function saveCustomRateFromForm() {
+  customRatesFormTouched = true
+  const check = renderCustomRateFormPreview()
+  if (!check.valid || !check.entry) return { ok: false, errorKey: check.errorKey }
+  const nextEntry = check.entry
+  const editingLower = customRatesEditingKey ? customRatesEditingKey.toLowerCase() : null
+  const nextKeyLower = nextEntry.key.toLowerCase()
+  const nextList = customRatesEntries.filter((e) => {
+    const k = e.key.toLowerCase()
+    if (k === nextKeyLower) return false
+    if (editingLower && k === editingLower) return false
+    return true
+  })
+  nextList.push(nextEntry)
+  const res = await persistCustomRatesEntries(nextList)
+  if (res.ok) {
+    resetCustomRateForm()
+  }
+  return res
+}
+
+async function deleteCustomRateByKey(key) {
+  const targetLower = String(key || '').toLowerCase()
+  if (!targetLower) return { ok: false }
+  const nextList = customRatesEntries.filter((e) => e.key.toLowerCase() !== targetLower)
+  if (customRatesEditingKey && customRatesEditingKey.toLowerCase() === targetLower) {
+    customRatesEditingKey = null
+  }
+  const res = await persistCustomRatesEntries(nextList)
+  if (res.ok && !customRatesEditingKey) {
+    renderCustomRateFormPreview()
+  }
+  return res
+}
+
+function getCustomRatesState() {
+  return {
+    open: customRatesDrawerOpen,
+    editingKey: customRatesEditingKey,
+    saving: customRatesSaving,
+    entries: customRatesEntries.map((e) => ({ ...e })),
+    unpricedModels: collectDetectedUnpricedModels()
+  }
 }
 
 function setupLanguageListeners() {
@@ -5000,9 +5801,19 @@ window.TurnMetricsUI = {
   syncCacheHealthTimer,
   stopCacheHealthTimer,
   computeClientLiveRuntime,
+  computeLiveTiming,
   renderLiveRuntimeUi,
   syncLiveRuntimeTimer,
   stopLiveRuntimeTimer,
+  splitModelThinkingEffort,
+  parseCustomModelRateEntries,
+  serializeCustomModelRateEntries,
+  setCustomRatesDrawerOpen,
+  prefillCustomRateModel,
+  editCustomRateByKey,
+  saveCustomRateFromForm,
+  deleteCustomRateByKey,
+  getCustomRatesState,
   render,
   renderHistory,
   renderLiveCostStrip,
@@ -5047,10 +5858,12 @@ async function init() {
         tweener.snapAll()
         stopCacheHealthTimer()
         stopLiveRuntimeTimer()
-      } else if (activeMainTab === 'live') {
-        renderCacheHealth(cacheHealthBase)
-        syncCacheHealthTimer()
-        renderLiveRuntimeUi()
+      } else {
+        if (activeMainTab === 'live') {
+          renderCacheHealth(cacheHealthBase)
+          syncCacheHealthTimer()
+        }
+        renderLiveRuntimeUi(undefined, { force: true })
         syncLiveRuntimeTimer()
       }
     }
@@ -5085,6 +5898,10 @@ async function init() {
         if (exportMenuOpen) {
           setExportMenuOpen(false)
           el('exportCsvBtn')?.focus?.()
+          return
+        }
+        if (customRatesDrawerOpen) {
+          setCustomRatesDrawerOpen(false)
           return
         }
         if (chConfigOpen) {
@@ -5296,10 +6113,15 @@ async function init() {
       setExportMenuOpen(false)
     }
     const onGlobalExportKeydown = (ev) => {
-      if (ev.key === 'Escape' && exportMenuOpen) {
-        ev.preventDefault?.()
-        setExportMenuOpen(false)
-        exportCsvBtnEl?.focus?.()
+      if (ev.key === 'Escape') {
+        if (exportMenuOpen) {
+          ev.preventDefault?.()
+          setExportMenuOpen(false)
+          exportCsvBtnEl?.focus?.()
+        } else if (customRatesDrawerOpen) {
+          ev.preventDefault?.()
+          setCustomRatesDrawerOpen(false)
+        }
       }
     }
     document.addEventListener('click', onOutsideExportClick)
@@ -5527,6 +6349,90 @@ async function init() {
         ev.stopPropagation?.()
         setChConfigEditorOpen(false)
       }
+    })
+  }
+
+  // Visual Custom Model Rates Editor listeners
+  const customRatesBtnEl = el('customRatesBtn')
+  if (customRatesBtnEl) {
+    customRatesBtnEl.addEventListener('click', () => {
+      setCustomRatesDrawerOpen(!customRatesDrawerOpen)
+    })
+  }
+
+  const liveSetRateBtnEl = el('liveSetRateBtn')
+  if (liveSetRateBtnEl) {
+    liveSetRateBtnEl.addEventListener('click', (ev) => {
+      ev.stopPropagation?.()
+      const activeModel =
+        lastState?.activeCost?.models?.find((m) => m && !m.hasPublicRate)?.model ||
+        lastState?.active?.model ||
+        lastState?.active?.latestTurn?.model ||
+        ''
+      setCustomRatesDrawerOpen(true, activeModel)
+    })
+  }
+
+  const crCloseBtnEl = el('crCloseBtn')
+  if (crCloseBtnEl) {
+    crCloseBtnEl.addEventListener('click', () => {
+      setCustomRatesDrawerOpen(false)
+    })
+  }
+
+  const crCancelEditBtnEl = el('crCancelEditBtn')
+  if (crCancelEditBtnEl) {
+    crCancelEditBtnEl.addEventListener('click', () => {
+      resetCustomRateForm()
+    })
+  }
+
+  const crUnpricedListEl = el('crUnpricedList')
+  if (crUnpricedListEl) {
+    crUnpricedListEl.addEventListener('click', (ev) => {
+      const btn =
+        typeof ev.target?.closest === 'function' ? ev.target.closest('button[data-model]') : null
+      if (!btn || !btn.dataset?.model) return
+      prefillCustomRateModel(btn.dataset.model)
+    })
+  }
+
+  const crSavedListEl = el('crSavedList')
+  if (crSavedListEl) {
+    crSavedListEl.addEventListener('click', (ev) => {
+      const btn =
+        typeof ev.target?.closest === 'function' ? ev.target.closest('button[data-cr-action]') : null
+      if (!btn || !btn.dataset?.crAction || !btn.dataset?.crKey) return
+      if (btn.dataset.crAction === 'edit') {
+        editCustomRateByKey(btn.dataset.crKey)
+      } else if (btn.dataset.crAction === 'delete') {
+        void deleteCustomRateByKey(btn.dataset.crKey)
+      }
+    })
+  }
+
+  const crFormEl = el('crForm')
+  if (crFormEl) {
+    const onFormChange = () => {
+      customRatesFormTouched = true
+      renderCustomRateFormPreview()
+    }
+    for (const id of [
+      'crModelInput',
+      'crEffortSelect',
+      'crInputPrice',
+      'crOutputPrice',
+      'crCachedPrice',
+      'crCacheWritePrice'
+    ]) {
+      const field = el(id)
+      if (!field) continue
+      field.addEventListener('input', onFormChange)
+      field.addEventListener('change', onFormChange)
+    }
+    crFormEl.addEventListener('submit', (ev) => {
+      ev.preventDefault?.()
+      void saveCustomRateFromForm()
     })
   }
 

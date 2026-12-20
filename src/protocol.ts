@@ -311,7 +311,7 @@ export function resolveOrcaAgentDisplayName(rawAgent?: string | null): string {
   if (low === 'kimi-code') return 'Kimi'
   if (low === 'qwen') return 'Qwen Code'
   if (low === 'cursor-agent') return 'Cursor'
-  if (low === 'github-copilot') return 'GitHub Copilot'
+  if (low === 'github-copilot' || low === 'copilot-cli' || low === 'github-copilot-cli') return 'GitHub Copilot'
   return clean
 }
 
@@ -773,10 +773,11 @@ export function fmtTps(tps: number | null | undefined, live = false): string {
   return `${live ? '~' : ''}${tps.toFixed(1)} tok/s`
 }
 
-/** Compact runtime formatting for bottom status bar (`7.9s`, `42s`, `1m24s`, `1h05m`). */
+/** Compact runtime formatting for bottom status bar (`7.9s`, `42s`, `1m24s`, `1h05m`, or `1h05m12s` live). */
 export function fmtRuntimeStatusBar(
   ms: number | null | undefined,
-  isLive = false
+  isLive = false,
+  opts?: { compactHours?: boolean }
 ): string {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return '--'
   if (!isLive) {
@@ -804,7 +805,11 @@ export function fmtRuntimeStatusBar(
   }
   const totalHours = Math.floor(totalMin / 60)
   const remMin = totalMin % 60
-  return `${totalHours}h${String(remMin).padStart(2, '0')}m`
+  if (opts?.compactHours) {
+    return `${totalHours}h${String(remMin).padStart(2, '0')}m`
+  }
+  const remSec = totalSec % 60
+  return `${totalHours}h${String(remMin).padStart(2, '0')}m${String(remSec).padStart(2, '0')}s`
 }
 
 /** Resolves status-bar runtime ms according to tokenScope: session/context -> session active runtime, turn -> latest/active turn runtime. */
@@ -910,6 +915,9 @@ function composeSectionCandidates(params: {
   const durStr = hasMeasuredDur
     ? fmtRuntimeStatusBar(params.durationMs, Boolean(params.durationLive))
     : '--'
+  const durCompact = hasMeasuredDur
+    ? fmtRuntimeStatusBar(params.durationMs, Boolean(params.durationLive), { compactHours: true })
+    : '--'
   const { lang, prefix, tok, cachePct, isCold, reasoning, reasoningPct, turns, ttftStr, ttftShort, tpsStr, tpsShort, tpsTight } = params
 
   const buildTier = (tier: number): string => {
@@ -987,11 +995,12 @@ function composeSectionCandidates(params: {
 
     if (hasDur) {
       const isSolePart = parts.length === 0
+      const tierDur = tier >= 5 ? durCompact : durStr
       if (hasMeasuredDur) {
         if (isSolePart) {
-          parts.push(lang === 'en' ? (tier <= 3 ? `Time ${durStr}` : durStr) : tier <= 3 ? `时长 ${durStr}` : durStr)
+          parts.push(lang === 'en' ? (tier <= 3 ? `Time ${tierDur}` : tierDur) : tier <= 3 ? `时长 ${tierDur}` : tierDur)
         } else {
-          parts.push(durStr)
+          parts.push(tierDur)
         }
       } else {
         parts.push(lang === 'en' ? (tier <= 3 ? 'Time --' : '--') : tier <= 3 ? '时长 --' : '--')

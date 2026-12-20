@@ -378,6 +378,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let pendingRefresh = false
   let inFlightRefresh: Promise<MetricsStatePayload> | null = null
   let pollTimer: ReturnType<typeof setTimeout> | null = null
+  let statusBarTickTimer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let pendingTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -1217,6 +1218,85 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
 
+  const stopStatusBarTickTimer = (): void => {
+    if (statusBarTickTimer) {
+      clearTimeout(statusBarTickTimer)
+      statusBarTickTimer = null
+    }
+  }
+
+  const shouldRunStatusBarTick = (): boolean => {
+    if (stopped || !orca.host.has('statusBar.update')) return false
+    if (!lastState?.active) return false
+    return Boolean(lastState.liveRuntime?.active || lastState.active.running)
+  }
+
+  const nextStatusBarTickDelayMs = (elapsedMs: number | null | undefined): number => {
+    if (typeof elapsedMs !== 'number' || !Number.isFinite(elapsedMs) || elapsedMs < 0) {
+      return 1000
+    }
+    const rem = 1000 - (Math.floor(elapsedMs) % 1000)
+    return Math.max(50, Math.min(1000, rem + 15))
+  }
+
+  const tickStatusBarLive = (): void => {
+    statusBarTickTimer = null
+    if (!shouldRunStatusBarTick() || !lastState?.active) return
+    const nowMs = Date.now()
+    const projected = runtimeTracker.project(lastState.active, {
+      hostWorking: lastHostWorkingKeys.has(lastState.active.key),
+      hostDone: lastHostExplicitDoneKeys.has(lastState.active.key),
+      fallbackLive: lastState.liveRuntime,
+      nowMs
+    })
+    if (!projected.active) {
+      return
+    }
+    const statusBarText = formatStatusBarText(
+      lastState.active,
+      lastState.config.tokenScope,
+      lastState.config.showAgentPrefix,
+      lastState.resolvedLanguage,
+      lastState.cacheHealth,
+      lastState.config.statusBarPreset,
+      lastState.config.statusBarSections,
+      lastState.focusedAgent,
+      projected
+    )
+    const projectedState: MetricsStatePayload = {
+      ...lastState,
+      liveRuntime: projected,
+      statusBarText
+    }
+    pushStatusBar(projectedState)
+    const delayMs = nextStatusBarTickDelayMs(
+      lastState.config.tokenScope === 'turn'
+        ? projected.activeTurnElapsedMs
+        : projected.sessionActiveRuntimeMs
+    )
+    statusBarTickTimer = setTimeout(tickStatusBarLive, delayMs)
+    statusBarTickTimer.unref?.()
+  }
+
+  const syncStatusBarTickTimer = (): void => {
+    if (!shouldRunStatusBarTick()) {
+      stopStatusBarTickTimer()
+      return
+    }
+    if (!lastState?.liveRuntime?.active) {
+      stopStatusBarTickTimer()
+      return
+    }
+    if (statusBarTickTimer) return
+    const delayMs = nextStatusBarTickDelayMs(
+      lastState.config.tokenScope === 'turn'
+        ? lastState.liveRuntime.activeTurnElapsedMs
+        : lastState.liveRuntime.sessionActiveRuntimeMs
+    )
+    statusBarTickTimer = setTimeout(tickStatusBarLive, delayMs)
+    statusBarTickTimer.unref?.()
+  }
+
   let broadcastState = (state: MetricsStatePayload): void => {
     if (stopped) return
     const payload = cleanJson(state)
@@ -1279,6 +1359,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
     lastState = nextState
     pushStatusBar(nextState)
+    syncStatusBarTickTimer()
     broadcastState(nextState)
     return nextState
   }
@@ -1463,6 +1544,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         if (stopped) return state
         lastState = state
         pushStatusBar(state)
+        syncStatusBarTickTimer()
         broadcastState(state)
         return state
       } finally {
@@ -1728,6 +1810,7 @@ export default function activate(orca: OrcaWorkerApi): void {
         const fresh = refreshStateFreshness(lastState)
         lastState = fresh
         pushStatusBar(fresh)
+        syncStatusBarTickTimer()
         return cleanJson(fresh)
       }
       case 'refresh':
@@ -1790,6 +1873,7 @@ export default function activate(orca: OrcaWorkerApi): void {
               statusBarTone: computeTone(pinned, cacheHealth)
             }
             pushStatusBar(lastState)
+            syncStatusBarTickTimer()
             broadcastState(lastState)
           } else {
             lastState = { ...lastState, pinnedKey }
@@ -1872,6 +1956,48 @@ export default function activate(orca: OrcaWorkerApi): void {
         return persistSettingChanges('cacheExpiryConfig', () => {
           const patch: Partial<PluginConfig> = {}
           const writes: Array<[string, unknown]> = []
+          if (rec.cacheTtlMinutes !== undefined) {
+            const nextTtl = normalizeCacheTtlMinutes(rec.cacheTtlMinutes)
+            patch.cacheTtlMinutes = nextTtl
+            writes.push(['cacheTtlMinutes', nextTtl])
+          }
+          if (rec.compactRecommendK !== undefined) {
+            const nextCompact = normalizeCompactRecommendK(rec.compactRecommendK)
+            patch.compactRecommendK = nextCompact
+            writes.push(['compactRecommendK', nextCompact])
+          }
+          return { patch, writes }
+        })
+      }
+      case 'setCustomModelRates':
+      case 'updateConfig': {
+        const hasCustomRates =
+          rec.customModelRates !== undefined || (name === 'setCustomModelRates' && rec.value !== undefined)
+        const rawCustomRates =
+          rec.customModelRates !== undefined ? rec.customModelRates : rec.value
+        return persistSettingChanges('updateConfig', () => {
+          const patch: Partial<PluginConfig> = {}
+          const writes: Array<[string, unknown]> = []
+          if (hasCustomRates) {
+            const nextRates = typeof rawCustomRates === 'string' ? rawCustomRates.trim() : ''
+            patch.customModelRates = nextRates
+            writes.push(['customModelRates', nextRates])
+          }
+          if (rec.tokenScope !== undefined) {
+            const nextScope = normalizeScope(rec.tokenScope)
+            patch.tokenScope = nextScope
+            writes.push(['tokenScope', nextScope])
+          }
+          if (rec.panelTheme !== undefined) {
+            const nextTheme = normalizeTheme(rec.panelTheme)
+            patch.panelTheme = nextTheme
+            writes.push(['panelTheme', nextTheme])
+          }
+          if (rec.language !== undefined) {
+            const nextLang = normalizeLanguage(rec.language)
+            patch.language = nextLang
+            writes.push(['language', nextLang])
+          }
           if (rec.cacheTtlMinutes !== undefined) {
             const nextTtl = normalizeCacheTtlMinutes(rec.cacheTtlMinutes)
             patch.cacheTtlMinutes = nextTtl
@@ -2053,6 +2179,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     'setClickOpenMode',
     'setCacheExpiryWarningEnabled',
     'setCacheExpiryConfig',
+    'setCustomModelRates',
+    'updateConfig',
     'setCollapsedSections',
     'setValueDisplayMode',
     'togglePopover',
@@ -2209,6 +2337,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   activeDispose = () => {
     stopped = true
     if (pollTimer) clearTimeout(pollTimer)
+    stopStatusBarTickTimer()
     if (debounceTimer) clearTimeout(debounceTimer)
     if (pendingTimer) clearTimeout(pendingTimer)
     pollTimer = null

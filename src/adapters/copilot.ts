@@ -23,6 +23,9 @@ import {
   type TurnWallBound
 } from './common.ts'
 
+const COPILOT_OPEN_TURN_MAX_IDLE_MS = 120_000
+const UNKNOWN_COPILOT_MODEL_KEY = '__unknown__'
+
 export function defaultCopilotSessionsRoot(homeDir = defaultHomeDir()): string {
   const envHome = (process.env.COPILOT_HOME ?? '').trim()
   const base = envHome || path.join(homeDir, '.copilot')
@@ -42,7 +45,15 @@ function extractCopilotFileIds(filePath: string): string[] {
   return out
 }
 
-const copilotCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
+interface CopilotCacheEntry {
+  sig: string
+  openTurnStartMs: number
+  openTurnActivityMs: number
+  openTurnIndex: number
+  session: SessionMetrics | null
+}
+
+const copilotCache = new LruCache<string, CopilotCacheEntry>(150)
 const copilotDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const copilotInternalIdIndex = new InternalFileIdIndex(2048)
 
@@ -52,7 +63,7 @@ export function clearCopilotCache(): void {
   copilotInternalIdIndex.clear()
 }
 
-interface CopilotModelUsage {
+export interface CopilotModelUsage {
   input: number
   cached: number
   cacheWrite: number
@@ -60,51 +71,303 @@ interface CopilotModelUsage {
   reasoning: number
 }
 
+function asRecord(v: unknown): Record<string, unknown> | null {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null
+}
+
+/**
+ * NaN-safe non-negative token extractor.
+ * Safely unwraps `{ tokenCount }` / `{ tokens }` / `{ count }` objects and returns 0
+ * for non-numeric, negative, NaN, Infinity, or unexpected object payloads.
+ */
+export function safeNum(v: unknown): number {
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    const rec = v as Record<string, unknown>
+    if ('tokenCount' in rec) return safeNum(rec.tokenCount)
+    if ('tokens' in rec) return safeNum(rec.tokens)
+    if ('count' in rec) return safeNum(rec.count)
+    return 0
+  }
+  if (typeof v === 'number') {
+    return Number.isFinite(v) && v > 0 ? v : 0
+  }
+  if (typeof v === 'string') {
+    const t = v.trim()
+    if (!t) return 0
+    const n = Number(t)
+    return Number.isFinite(n) && n > 0 ? n : 0
+  }
+  return 0
+}
+
+function pickSafeNum(...vals: unknown[]): number {
+  for (const v of vals) {
+    const n = safeNum(v)
+    if (n > 0) return n
+  }
+  return 0
+}
+
+/**
+ * Unified Copilot usage extractor supporting:
+ * - Copilot camelCase (`inputTokens`, `outputTokens`, `cacheReadTokens`, `cacheWriteTokens`, `reasoningTokens`)
+ * - snake_case (`input_tokens`, `output_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `reasoning_output_tokens`)
+ * - OpenAI aliases (`promptTokens`/`prompt_tokens`, `completionTokens`/`completion_tokens`, `cachedTokens`/`cached_tokens`, `prompt_tokens_details.cached_tokens`, `completion_tokens_details.reasoning_tokens`)
+ * - Gemini aliases (`promptTokenCount`, `candidatesTokenCount`, `cachedContentTokenCount`, `thoughtsTokenCount`)
+ * - Copilot `tokenDetails` maps (`tokenDetails.{input,cache_read,cache_write,output,reasoning}.tokenCount`)
+ * - Nested `usage`, `usageMetadata`, and `tokenDetails` containers
+ */
+export function extractCopilotUsage(raw: unknown): CopilotModelUsage | null {
+  const rec = asRecord(raw)
+  if (!rec) return null
+
+  const nestedUsage = asRecord(rec.usage) ?? asRecord(rec.usageMetadata)
+  const usage = nestedUsage ?? rec
+  const tokenDetails =
+    asRecord(rec.tokenDetails) ??
+    asRecord(usage.tokenDetails) ??
+    asRecord(rec.token_details) ??
+    asRecord(usage.token_details)
+
+  const promptDetails =
+    asRecord(usage.prompt_tokens_details) ??
+    asRecord(usage.promptTokensDetails) ??
+    asRecord(rec.prompt_tokens_details) ??
+    asRecord(rec.promptTokensDetails)
+  const compDetails =
+    asRecord(usage.completion_tokens_details) ??
+    asRecord(usage.completionTokensDetails) ??
+    asRecord(rec.completion_tokens_details) ??
+    asRecord(rec.completionTokensDetails)
+
+  // 1. Check flat/nested usage fields first (camelCase, snake_case, OpenAI, Gemini)
+  const rawIn = pickSafeNum(
+    usage.inputTokens,
+    usage.input_tokens,
+    usage.promptTokens,
+    usage.prompt_tokens,
+    usage.promptTokenCount
+  )
+  const flatCached = pickSafeNum(
+    usage.cacheReadTokens,
+    usage.cache_read_input_tokens,
+    usage.cache_read_tokens,
+    usage.cachedTokens,
+    usage.cached_tokens,
+    usage.cachedContentTokenCount,
+    promptDetails?.cached_tokens,
+    promptDetails?.cachedTokens
+  )
+  const flatCacheWrite = pickSafeNum(
+    usage.cacheWriteTokens,
+    usage.cache_creation_input_tokens,
+    usage.cache_write_tokens,
+    usage.cacheCreationTokens
+  )
+  const flatOut = pickSafeNum(
+    usage.outputTokens,
+    usage.output_tokens,
+    usage.completionTokens,
+    usage.completion_tokens,
+    usage.candidatesTokenCount
+  )
+  const flatReasoning = pickSafeNum(
+    usage.reasoningTokens,
+    usage.reasoning_output_tokens,
+    usage.reasoning_tokens,
+    usage.thoughtsTokenCount,
+    compDetails?.reasoning_tokens,
+    compDetails?.reasoningTokens
+  )
+
+  const hasFlat = rawIn + flatCached + flatCacheWrite + flatOut + flatReasoning > 0
+  if (hasFlat) {
+    const isGeminiExclusiveOutput =
+      usage.outputTokens === undefined &&
+      usage.output_tokens === undefined &&
+      usage.completionTokens === undefined &&
+      usage.completion_tokens === undefined &&
+      (usage.candidatesTokenCount !== undefined || usage.thoughtsTokenCount !== undefined)
+    const output = isGeminiExclusiveOutput ? flatOut + flatReasoning : Math.max(flatOut, flatReasoning)
+    // Safely handle cacheReadTokens > inputTokens (e.g. gemini-4-argon pattern) without negative inputs or NaN
+    const input =
+      rawIn >= flatCached + flatCacheWrite ? Math.max(0, rawIn - flatCached - flatCacheWrite) : rawIn
+    if (input + flatCached + flatCacheWrite + output > 0) {
+      return {
+        input,
+        cached: flatCached,
+        cacheWrite: flatCacheWrite,
+        output,
+        reasoning: flatReasoning
+      }
+    }
+  }
+
+  // 2. Fall back to Copilot `tokenDetails` map (where `input` is already uncached input)
+  if (tokenDetails) {
+    const tdIn = pickSafeNum(
+      tokenDetails.input,
+      tokenDetails.uncached_input,
+      tokenDetails.uncachedInput,
+      tokenDetails.prompt
+    )
+    const tdCached = pickSafeNum(
+      tokenDetails.cache_read,
+      tokenDetails.cacheRead,
+      tokenDetails.cached,
+      tokenDetails.cache_read_input
+    )
+    const tdCacheWrite = pickSafeNum(
+      tokenDetails.cache_write,
+      tokenDetails.cacheWrite,
+      tokenDetails.cache_creation,
+      tokenDetails.cacheCreation
+    )
+    const tdOut = pickSafeNum(tokenDetails.output, tokenDetails.completion)
+    const tdReasoning = pickSafeNum(
+      tokenDetails.reasoning,
+      tokenDetails.thoughts,
+      tokenDetails.thinking
+    )
+    const output = Math.max(tdOut, tdReasoning)
+    if (tdIn + tdCached + tdCacheWrite + output > 0) {
+      return {
+        input: tdIn,
+        cached: tdCached,
+        cacheWrite: tdCacheWrite,
+        output,
+        reasoning: tdReasoning
+      }
+    }
+  }
+
+  return null
+}
+
+function addModelUsage(target: Map<string, CopilotModelUsage>, modelKey: string, u: CopilotModelUsage): void {
+  const prev = target.get(modelKey)
+  if (prev) {
+    prev.input += u.input
+    prev.cached += u.cached
+    prev.cacheWrite += u.cacheWrite
+    prev.output += u.output
+    prev.reasoning += u.reasoning
+  } else {
+    target.set(modelKey, { ...u })
+  }
+}
+
 function sumModelMetrics(rawMetrics: Record<string, unknown>): Map<string, CopilotModelUsage> {
   const out = new Map<string, CopilotModelUsage>()
   for (const [rawModel, entry] of Object.entries(rawMetrics)) {
-    if (!entry || typeof entry !== 'object') continue
-    const rec = entry as Record<string, unknown>
-    const usage = (rec.usage && typeof rec.usage === 'object' ? rec.usage : rec) as Record<
-      string,
-      unknown
-    >
-    const rawIn = Math.max(0, Number(usage.inputTokens ?? usage.input_tokens ?? 0))
-    const cached = Math.max(0, Number(usage.cacheReadTokens ?? usage.cache_read_input_tokens ?? 0))
-    const cacheWrite = Math.max(
-      0,
-      Number(usage.cacheWriteTokens ?? usage.cache_creation_input_tokens ?? 0)
-    )
-    const rawOut = Math.max(0, Number(usage.outputTokens ?? usage.output_tokens ?? 0))
-    const reasoning = Math.max(0, Number(usage.reasoningTokens ?? usage.reasoning_output_tokens ?? 0))
-    const output = Math.max(rawOut, reasoning)
-    const input = rawIn >= cached + cacheWrite ? Math.max(0, rawIn - cached - cacheWrite) : rawIn
-    if (input + cached + cacheWrite + output <= 0) continue
-    const model = normalizeModelName(rawModel) || rawModel
-    const prev = out.get(model)
-    if (prev) {
-      prev.input += input
-      prev.cached += cached
-      prev.cacheWrite += cacheWrite
-      prev.output += output
-      prev.reasoning += reasoning
-    } else {
-      out.set(model, { input, cached, cacheWrite, output, reasoning })
-    }
+    const usage = extractCopilotUsage(entry)
+    if (!usage) continue
+    const model = normalizeModelName(rawModel) || rawModel.trim() || UNKNOWN_COPILOT_MODEL_KEY
+    addModelUsage(out, model, usage)
   }
   return out
+}
+
+function extractSnapshotUsageMap(
+  data: Record<string, unknown>,
+  fallbackModel?: string
+): Map<string, CopilotModelUsage> {
+  const rawMetrics = asRecord(data.modelMetrics)
+  if (rawMetrics) {
+    const byModel = sumModelMetrics(rawMetrics)
+    if (byModel.size > 0) return byModel
+  }
+  const snap = asRecord(data.accountingSnapshot)
+  const directUsage =
+    (snap ? extractCopilotUsage(snap) : null) ??
+    extractCopilotUsage(data)
+  if (directUsage) {
+    const out = new Map<string, CopilotModelUsage>()
+    const mKey = fallbackModel || UNKNOWN_COPILOT_MODEL_KEY
+    out.set(mKey, directUsage)
+    return out
+  }
+  return new Map()
+}
+
+function unquoteYamlValue(raw: string): string {
+  const t = raw.trim()
+  if (t.length >= 2) {
+    if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+      return t.slice(1, -1).trim()
+    }
+  }
+  return t
+}
+
+function readCopilotWorkspaceYaml(eventsFilePath: string): {
+  cwd?: string
+  summary?: string
+  branch?: string
+} {
+  const wsPath = path.join(path.dirname(eventsFilePath), 'workspace.yaml')
+  const st = statSafe(wsPath)
+  if (!st || !st.isFile() || st.size <= 0 || st.size > 65_536) return {}
+  let text = ''
+  try {
+    text = fs.readFileSync(wsPath, 'utf8')
+  } catch {
+    return {}
+  }
+  let cwd: string | undefined
+  let summary: string | undefined
+  let branch: string | undefined
+  for (const line of text.split(/\r?\n/)) {
+    if (!line || line.startsWith(' ') || line.startsWith('\t') || line.startsWith('#')) continue
+    const m = line.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/)
+    if (!m) continue
+    const k = m[1].toLowerCase()
+    const v = unquoteYamlValue(m[2])
+    if (!v || v === 'null' || v === '~') continue
+    if ((k === 'cwd' || k === 'git_root' || k === 'gitroot') && !cwd) {
+      cwd = v
+    } else if ((k === 'summary' || k === 'title') && !summary) {
+      summary = v
+    } else if (k === 'branch' && !branch) {
+      branch = v
+    }
+  }
+  return { cwd, summary, branch }
+}
+
+function isCopilotOpenTurnFresh(
+  openTurnStartMs: number,
+  openTurnActivityMs: number,
+  nowMs: number
+): boolean {
+  return (
+    openTurnStartMs > 0 &&
+    openTurnActivityMs > 0 &&
+    nowMs - openTurnActivityMs < COPILOT_OPEN_TURN_MAX_IDLE_MS
+  )
 }
 
 export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetrics | null {
   const st = statSafe(filePath)
   if (!st || !st.isFile() || st.size <= 0) return null
-  const sig = `${st.size}:${Math.round(st.mtimeMs)}`
+  const wsPath = path.join(path.dirname(filePath), 'workspace.yaml')
+  const wsSt = statSafe(wsPath)
+  const sig = `${st.size}:${Math.round(st.mtimeMs)}:${wsSt?.size || 0}:${Math.round(wsSt?.mtimeMs || 0)}`
+  const nowMs = Date.now()
   const hit = copilotCache.get(filePath)
   if (hit && hit.sig === sig) {
-    return cloneSessionMetrics(
-      hit.session,
-      hit.session ? Date.now() - hit.session.updatedAt < 8000 : undefined
-    )
+    if (!hit.session) return null
+    const logOpen = isCopilotOpenTurnFresh(hit.openTurnStartMs, hit.openTurnActivityMs, nowMs)
+    const copy = cloneSessionMetrics(hit.session, nowMs - hit.session.updatedAt < 8000 || logOpen)!
+    copy.hasLogRunningSignal = logOpen
+    if (logOpen) {
+      copy.openTurnStartedAt = hit.openTurnStartMs
+      copy.openTurnIndex = hit.openTurnIndex
+    } else {
+      delete copy.openTurnStartedAt
+      delete copy.openTurnIndex
+    }
+    return copy
   }
 
   let raw = ''
@@ -129,13 +392,47 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
   let lastEventTs = 0
   let lastTurnStartTs = 0
   const turnUserTs = new Map<number, number>()
+  const modelFirstSeenTs = new Map<string, number>()
   const perCallSteps: RawStep[] = []
+  const turnHasPrimaryUsage = new Set<number>()
+
+  // Mid-session chronological usage checkpoints (cumulative -> monotonic deltas)
+  const prevCheckpointByModel = new Map<string, CopilotModelUsage>()
+  let prevSessionSnapshotTotal: CopilotModelUsage = {
+    input: 0,
+    cached: 0,
+    cacheWrite: 0,
+    output: 0,
+    reasoning: 0
+  }
+  const checkpointSteps: RawStep[] = []
+  let lastCheckpointTs = 0
+
+  // Live output-only fallback from assistant.message (used ONLY when no primary usage exists)
+  const outputFallbackMsgs: Array<{
+    turnIndex: number
+    startedAt: number
+    ts: number
+    model?: string
+    output: number
+  }> = []
+
+  // Track open/in-progress turn from assistant.turn_start -> assistant.turn_end
+  let openTurnStartMs = 0
+  let openTurnActivityMs = 0
+  let openTurnIndex = 0
 
   // Track shutdown summaries (deduplicating cumulative snapshots when accountingSnapshot is present)
   let shutdownByModel = new Map<string, CopilotModelUsage>()
   let cumulativeSnapshotActive = false
   let shutdownTotalDurMs = 0
   let shutdownTs = 0
+
+  const noteModelSeen = (m: string | undefined, ts: number): void => {
+    if (!m || ts <= 0) return
+    const prev = modelFirstSeenTs.get(m)
+    if (prev == null || ts < prev) modelFirstSeenTs.set(m, ts)
+  }
 
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim()
@@ -154,11 +451,11 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
     if (ts > 0) {
       if (!firstEventTs || ts < firstEventTs) firstEventTs = ts
       if (ts > lastEventTs) lastEventTs = ts
+      if (openTurnStartMs > 0 && ts > openTurnActivityMs) {
+        openTurnActivityMs = ts
+      }
     }
-    const data =
-      row.data && typeof row.data === 'object' && !Array.isArray(row.data)
-        ? (row.data as Record<string, unknown>)
-        : {}
+    const data = asRecord(row.data) ?? {}
 
     if (evType === 'session.start') {
       if (typeof data.sessionId === 'string' && data.sessionId.trim()) {
@@ -172,20 +469,40 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
         if (!firstEventTs || stMs < firstEventTs) firstEventTs = stMs
         if (stMs > lastEventTs) lastEventTs = stMs
       }
-      const sm = normalizeModelName(typeof data.selectedModel === 'string' ? data.selectedModel : '')
-      if (sm) model = sm
-      const ctx = data.context as Record<string, unknown> | undefined
+      const sm = normalizeModelName(
+        typeof data.selectedModel === 'string'
+          ? data.selectedModel
+          : typeof data.model === 'string'
+            ? data.model
+            : ''
+      )
+      if (sm) {
+        model = sm
+        noteModelSeen(sm, stMs || ts)
+      }
+      const ctx = asRecord(data.context)
       if (ctx) {
         if (typeof ctx.cwd === 'string' && ctx.cwd.trim()) cwd = ctx.cwd.trim()
         else if (typeof ctx.gitRoot === 'string' && ctx.gitRoot.trim()) cwd = ctx.gitRoot.trim()
         if (typeof ctx.branch === 'string' && ctx.branch.trim()) branch = ctx.branch.trim()
+      } else if (typeof data.cwd === 'string' && data.cwd.trim()) {
+        cwd = data.cwd.trim()
       }
       continue
     }
 
     if (evType === 'session.model_change') {
-      const nm = normalizeModelName(typeof data.newModel === 'string' ? data.newModel : '')
-      if (nm) model = nm
+      const nm = normalizeModelName(
+        typeof data.newModel === 'string'
+          ? data.newModel
+          : typeof data.model === 'string'
+            ? data.model
+            : ''
+      )
+      if (nm) {
+        model = nm
+        noteModelSeen(nm, ts)
+      }
       continue
     }
 
@@ -214,33 +531,63 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       continue
     }
 
-    if (evType === 'assistant.turn_start' || evType === 'tool.execution_complete') {
+    if (evType === 'assistant.turn_start') {
+      const tIdx = Math.max(1, turnCount)
       if (ts > 0) {
         lastTurnStartTs = ts
-        if (evType === 'assistant.turn_start' && turnCount > 0 && !turnUserTs.has(turnCount)) {
+        if (turnCount > 0 && !turnUserTs.has(turnCount)) {
           turnUserTs.set(turnCount, ts)
         }
+        openTurnStartMs = ts
+        openTurnActivityMs = ts
+        openTurnIndex = tIdx
+      } else if (lastTurnStartTs > 0) {
+        openTurnStartMs = lastTurnStartTs
+        openTurnActivityMs = Math.max(lastTurnStartTs, lastEventTs)
+        openTurnIndex = tIdx
+      }
+      continue
+    }
+
+    if (evType === 'assistant.turn_end') {
+      openTurnStartMs = 0
+      openTurnActivityMs = 0
+      openTurnIndex = 0
+      continue
+    }
+
+    if (evType === 'tool.execution_complete') {
+      if (ts > 0) lastTurnStartTs = ts
+      continue
+    }
+
+    if (evType === 'assistant.message') {
+      const msgModel = normalizeModelName(typeof data.model === 'string' ? data.model : '') || model
+      if (msgModel) {
+        model = msgModel
+        noteModelSeen(msgModel, ts)
+      }
+      const outTok = pickSafeNum(data.outputTokens, data.output_tokens)
+      if (outTok > 0) {
+        outputFallbackMsgs.push({
+          turnIndex: Math.max(1, turnCount),
+          startedAt: lastTurnStartTs || ts,
+          ts,
+          model: msgModel,
+          output: outTok
+        })
       }
       continue
     }
 
     if (evType === 'assistant.usage') {
       const uModel = normalizeModelName(typeof data.model === 'string' ? data.model : '') || model
-      if (uModel) model = uModel
-      const rawIn = Math.max(0, Number(data.inputTokens ?? data.input_tokens ?? 0))
-      const cached = Math.max(0, Number(data.cacheReadTokens ?? data.cache_read_input_tokens ?? 0))
-      const cacheWrite = Math.max(
-        0,
-        Number(data.cacheWriteTokens ?? data.cache_creation_input_tokens ?? 0)
-      )
-      const rawOut = Math.max(0, Number(data.outputTokens ?? data.output_tokens ?? 0))
-      const reasoning = Math.max(
-        0,
-        Number(data.reasoningTokens ?? data.reasoning_output_tokens ?? 0)
-      )
-      const output = Math.max(rawOut, reasoning)
-      const input = rawIn >= cached + cacheWrite ? Math.max(0, rawIn - cached - cacheWrite) : rawIn
-      if (input + cached + cacheWrite + output > 0) {
+      if (uModel) {
+        model = uModel
+        noteModelSeen(uModel, ts)
+      }
+      const usage = extractCopilotUsage(data)
+      if (usage) {
         const explicitDur =
           typeof data.duration === 'number' && Number.isFinite(data.duration) && data.duration > 0
             ? data.duration
@@ -263,29 +610,163 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
           explicitWallMs: explicitDur,
           unreliableWallTime: !hasGenuineSpan && explicitDur == null,
           model: uModel,
-          input,
-          cached,
-          cacheWrite,
-          output,
-          reasoning,
+          input: usage.input,
+          cached: usage.cached,
+          cacheWrite: usage.cacheWrite,
+          output: usage.output,
+          reasoning: usage.reasoning,
           ttftMs: null,
           durMs
         })
+        turnHasPrimaryUsage.add(turnIdx)
       }
       if (ts > 0) lastTurnStartTs = ts
       continue
     }
 
+    if (evType === 'session.usage_checkpoint') {
+      const cpModel =
+        normalizeModelName(
+          typeof data.currentModel === 'string'
+            ? data.currentModel
+            : typeof data.model === 'string'
+              ? data.model
+              : ''
+        ) || model
+      if (cpModel) {
+        model = cpModel
+        noteModelSeen(cpModel, ts)
+      }
+      const rawMetrics = asRecord(data.modelMetrics)
+      const byModelMetrics = rawMetrics ? sumModelMetrics(rawMetrics) : new Map<string, CopilotModelUsage>()
+      const cpTs = ts || lastEventTs || mtimeMs
+      const turnIdx = Math.max(1, turnCount)
+
+      if (byModelMetrics.size > 0) {
+        let sumIn = 0
+        let sumCached = 0
+        let sumCacheWrite = 0
+        let sumOut = 0
+        let sumReas = 0
+        for (const [mKey, cur] of byModelMetrics.entries()) {
+          const prev = prevCheckpointByModel.get(mKey)
+          const dIn = Math.max(0, cur.input - (prev?.input || 0))
+          const dCached = Math.max(0, cur.cached - (prev?.cached || 0))
+          const dCacheWrite = Math.max(0, cur.cacheWrite - (prev?.cacheWrite || 0))
+          const dOut = Math.max(0, cur.output - (prev?.output || 0))
+          const dReas = Math.max(0, cur.reasoning - (prev?.reasoning || 0))
+          const nextHigh: CopilotModelUsage = {
+            input: Math.max(prev?.input || 0, cur.input),
+            cached: Math.max(prev?.cached || 0, cur.cached),
+            cacheWrite: Math.max(prev?.cacheWrite || 0, cur.cacheWrite),
+            output: Math.max(prev?.output || 0, cur.output),
+            reasoning: Math.max(prev?.reasoning || 0, cur.reasoning)
+          }
+          prevCheckpointByModel.set(mKey, nextHigh)
+          sumIn += nextHigh.input
+          sumCached += nextHigh.cached
+          sumCacheWrite += nextHigh.cacheWrite
+          sumOut += nextHigh.output
+          sumReas += nextHigh.reasoning
+          if (dIn + dCached + dCacheWrite + dOut > 0) {
+            const stepModel = mKey === UNKNOWN_COPILOT_MODEL_KEY ? undefined : mKey
+            if (stepModel) noteModelSeen(stepModel, cpTs)
+            checkpointSteps.push({
+              turnIndex: turnIdx,
+              startedAt: lastTurnStartTs || cpTs,
+              endedAt: cpTs,
+              unreliableWallTime: true,
+              model: stepModel,
+              input: dIn,
+              cached: dCached,
+              cacheWrite: dCacheWrite,
+              output: dOut,
+              reasoning: dReas,
+              ttftMs: null,
+              durMs: null
+            })
+            if (cpTs > lastCheckpointTs) lastCheckpointTs = cpTs
+          }
+        }
+        prevSessionSnapshotTotal = {
+          input: Math.max(prevSessionSnapshotTotal.input, sumIn),
+          cached: Math.max(prevSessionSnapshotTotal.cached, sumCached),
+          cacheWrite: Math.max(prevSessionSnapshotTotal.cacheWrite, sumCacheWrite),
+          output: Math.max(prevSessionSnapshotTotal.output, sumOut),
+          reasoning: Math.max(prevSessionSnapshotTotal.reasoning, sumReas)
+        }
+      } else {
+        // Session-wide cumulative snapshot (accountingSnapshot.tokenDetails) -> diff against total
+        // so switching models mid-session never double-counts prior models' tokens.
+        const snap = asRecord(data.accountingSnapshot)
+        const cur = (snap ? extractCopilotUsage(snap) : null) ?? extractCopilotUsage(data)
+        if (cur) {
+          const dIn = Math.max(0, cur.input - prevSessionSnapshotTotal.input)
+          const dCached = Math.max(0, cur.cached - prevSessionSnapshotTotal.cached)
+          const dCacheWrite = Math.max(0, cur.cacheWrite - prevSessionSnapshotTotal.cacheWrite)
+          const dOut = Math.max(0, cur.output - prevSessionSnapshotTotal.output)
+          const dReas = Math.max(0, cur.reasoning - prevSessionSnapshotTotal.reasoning)
+          prevSessionSnapshotTotal = {
+            input: Math.max(prevSessionSnapshotTotal.input, cur.input),
+            cached: Math.max(prevSessionSnapshotTotal.cached, cur.cached),
+            cacheWrite: Math.max(prevSessionSnapshotTotal.cacheWrite, cur.cacheWrite),
+            output: Math.max(prevSessionSnapshotTotal.output, cur.output),
+            reasoning: Math.max(prevSessionSnapshotTotal.reasoning, cur.reasoning)
+          }
+          if (dIn + dCached + dCacheWrite + dOut > 0) {
+            const mKey = cpModel || UNKNOWN_COPILOT_MODEL_KEY
+            const prevM = prevCheckpointByModel.get(mKey)
+            prevCheckpointByModel.set(mKey, {
+              input: (prevM?.input || 0) + dIn,
+              cached: (prevM?.cached || 0) + dCached,
+              cacheWrite: (prevM?.cacheWrite || 0) + dCacheWrite,
+              output: (prevM?.output || 0) + dOut,
+              reasoning: (prevM?.reasoning || 0) + dReas
+            })
+            if (cpModel) noteModelSeen(cpModel, cpTs)
+            checkpointSteps.push({
+              turnIndex: turnIdx,
+              startedAt: lastTurnStartTs || cpTs,
+              endedAt: cpTs,
+              unreliableWallTime: true,
+              model: cpModel,
+              input: dIn,
+              cached: dCached,
+              cacheWrite: dCacheWrite,
+              output: dOut,
+              reasoning: dReas,
+              ttftMs: null,
+              durMs: null
+            })
+            if (cpTs > lastCheckpointTs) lastCheckpointTs = cpTs
+          }
+        }
+      }
+      continue
+    }
+
     if (evType === 'session.shutdown') {
-      const cm = normalizeModelName(typeof data.currentModel === 'string' ? data.currentModel : '')
-      if (cm) model = cm
-      const dur = Number(data.totalApiDurationMs || 0)
-      if (Number.isFinite(dur) && dur > 0) shutdownTotalDurMs = dur
+      openTurnStartMs = 0
+      openTurnActivityMs = 0
+      openTurnIndex = 0
+      const cm = normalizeModelName(
+        typeof data.currentModel === 'string'
+          ? data.currentModel
+          : typeof data.model === 'string'
+            ? data.model
+            : ''
+      )
+      if (cm) {
+        model = cm
+        noteModelSeen(cm, ts)
+      }
+      const dur = safeNum(data.totalApiDurationMs)
+      if (dur > 0) shutdownTotalDurMs = dur
       if (ts > 0) shutdownTs = ts
 
-      const isCumulative = data.accountingSnapshot !== null && typeof data.accountingSnapshot === 'object'
-      if (data.modelMetrics && typeof data.modelMetrics === 'object') {
-        const parsedMap = sumModelMetrics(data.modelMetrics as Record<string, unknown>)
+      const isCumulative = asRecord(data.accountingSnapshot) !== null
+      const parsedMap = extractSnapshotUsageMap(data, cm || model)
+      if (parsedMap.size > 0) {
         if (isCumulative) {
           shutdownByModel = parsedMap
           cumulativeSnapshotActive = true
@@ -294,23 +775,25 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
           cumulativeSnapshotActive = false
         } else {
           for (const [mk, mv] of parsedMap.entries()) {
-            const prev = shutdownByModel.get(mk)
-            if (prev) {
-              prev.input += mv.input
-              prev.cached += mv.cached
-              prev.cacheWrite += mv.cacheWrite
-              prev.output += mv.output
-              prev.reasoning += mv.reasoning
-            } else {
-              shutdownByModel.set(mk, { ...mv })
-            }
+            addModelUsage(shutdownByModel, mk, mv)
           }
         }
       }
     }
   }
 
-  let steps: RawStep[] = perCallSteps
+  // Fallback to sibling workspace.yaml when cwd / title / branch are absent from events.jsonl
+  if (!cwd || !title || !branch) {
+    const wsMeta = readCopilotWorkspaceYaml(filePath)
+    if (!cwd && wsMeta.cwd) cwd = wsMeta.cwd
+    if (!branch && wsMeta.branch) branch = wsMeta.branch
+    if (!title && wsMeta.summary) {
+      const cleaned = extractCleanSessionTitle(wsMeta.summary)
+      if (cleaned) title = cleaned
+    }
+  }
+
+  const steps: RawStep[] = [...perCallSteps]
   let hasMeasuredContext: boolean | undefined
   let extraSessionTotals:
     | {
@@ -331,42 +814,64 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       }
     | undefined
 
-  if (steps.length === 0 && shutdownByModel.size > 0) {
-    // Session only logged aggregate shutdown modelMetrics (no per-call assistant.usage).
-    hasMeasuredContext = false
-    const startDate = firstEventTs > 0 ? toLocalDateKey(firstEventTs) : ''
-    const endTs = shutdownTs || lastEventTs || mtimeMs
-    const endDate = endTs > 0 ? toLocalDateKey(endTs) : ''
-    const isSingleDay = Boolean(endDate && (!startDate || startDate === endDate))
+  // Merge chronological checkpoint steps for models not already covered by per-call assistant.usage
+  if (checkpointSteps.length > 0) {
+    const perCallModels = new Set(perCallSteps.map((s) => s.model || UNKNOWN_COPILOT_MODEL_KEY))
+    let addedCheckpoints = false
+    for (const cs of checkpointSteps) {
+      const mKey = cs.model || UNKNOWN_COPILOT_MODEL_KEY
+      if (!perCallModels.has(mKey)) {
+        steps.push(cs)
+        addedCheckpoints = true
+      }
+    }
+    if (perCallSteps.length === 0 && addedCheckpoints) {
+      hasMeasuredContext = false
+    }
+  }
 
-    if (isSingleDay) {
-      let idx = 0
-      const effectiveTurns = Math.max(1, turnCount)
-      const modelCount = shutdownByModel.size
-      for (const [mKey, u] of shutdownByModel.entries()) {
-        idx++
-        steps.push({
-          turnIndex: 1,
-          startedAt: firstEventTs || endTs,
-          endedAt: endTs,
-          model: mKey,
-          input: u.input,
-          cached: u.cached,
-          cacheWrite: u.cacheWrite,
-          output: u.output,
-          reasoning: u.reasoning,
-          ttftMs: null,
-          durMs: modelCount === 1 && shutdownTotalDurMs > 0 ? shutdownTotalDurMs : null,
-          representedTurns: idx === 1 ? effectiveTurns : 0
+  // Reconcile shutdownByModel per-model residuals against all already-emitted steps (fixes Bug 3!)
+  if (shutdownByModel.size > 0) {
+    const emittedByModel = new Map<string, CopilotModelUsage>()
+    for (const stStep of steps) {
+      addModelUsage(emittedByModel, stStep.model || UNKNOWN_COPILOT_MODEL_KEY, {
+        input: stStep.input,
+        cached: stStep.cached,
+        cacheWrite: stStep.cacheWrite,
+        output: stStep.output,
+        reasoning: stStep.reasoning
+      })
+    }
+
+    const residualByModel = new Map<string, CopilotModelUsage>()
+    for (const [mKey, shutU] of shutdownByModel.entries()) {
+      const em = emittedByModel.get(mKey)
+      const rIn = Math.max(0, shutU.input - (em?.input || 0))
+      const rCached = Math.max(0, shutU.cached - (em?.cached || 0))
+      const rCacheWrite = Math.max(0, shutU.cacheWrite - (em?.cacheWrite || 0))
+      const rOut = Math.max(0, shutU.output - (em?.output || 0))
+      const rReas = Math.max(0, shutU.reasoning - (em?.reasoning || 0))
+      if (rIn + rCached + rCacheWrite + rOut > 0) {
+        residualByModel.set(mKey, {
+          input: rIn,
+          cached: rCached,
+          cacheWrite: rCacheWrite,
+          output: rOut,
+          reasoning: rReas
         })
       }
-    } else {
-      let input = 0
-      let cached = 0
-      let cacheWrite = 0
-      let output = 0
-      let reasoning = 0
-      const byModel: Array<{
+    }
+
+    if (residualByModel.size > 0) {
+      const hadNoPriorSteps = steps.length === 0
+      if (hadNoPriorSteps) hasMeasuredContext = false
+      const startDate = firstEventTs > 0 ? toLocalDateKey(firstEventTs) : ''
+      const endTs = shutdownTs || lastEventTs || mtimeMs
+      const endDate = endTs > 0 ? toLocalDateKey(endTs) : ''
+      const isSingleDay = Boolean(endDate && (!startDate || startDate === endDate))
+      const lastCpDate = lastCheckpointTs > 0 ? toLocalDateKey(lastCheckpointTs) : ''
+
+      const unattributedResiduals: Array<{
         model: string
         input: number
         cached: number
@@ -374,30 +879,104 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
         output: number
         reasoning: number
       }> = []
-      for (const [mKey, u] of shutdownByModel.entries()) {
-        input += u.input
-        cached += u.cached
-        cacheWrite += u.cacheWrite
-        output += u.output
-        reasoning += u.reasoning
-        byModel.push({
-          model: mKey,
-          input: u.input,
-          cached: u.cached,
-          cacheWrite: u.cacheWrite,
-          output: u.output,
-          reasoning: u.reasoning
-        })
+
+      let emittedResidualIdx = 0
+      const effectiveTurns = Math.max(1, turnCount)
+      const modelCount = residualByModel.size
+      const residualTurnIndex = hadNoPriorSteps ? 1 : Math.max(1, turnCount)
+
+      for (const [mKey, u] of residualByModel.entries()) {
+        const mSeenTs = modelFirstSeenTs.get(mKey) || 0
+        const mSeenDate = mSeenTs > 0 ? toLocalDateKey(mSeenTs) : ''
+        const canDateResidual = Boolean(
+          endDate &&
+            (isSingleDay ||
+              (lastCpDate && lastCpDate === endDate) ||
+              (!hadNoPriorSteps && mSeenDate && mSeenDate === endDate))
+        )
+        if (canDateResidual) {
+          emittedResidualIdx++
+          steps.push({
+            turnIndex: residualTurnIndex,
+            startedAt: hadNoPriorSteps ? firstEventTs || endTs : Math.max(mSeenTs, lastCheckpointTs) || endTs,
+            endedAt: endTs,
+            unreliableWallTime: true,
+            model: mKey === UNKNOWN_COPILOT_MODEL_KEY ? undefined : mKey,
+            input: u.input,
+            cached: u.cached,
+            cacheWrite: u.cacheWrite,
+            output: u.output,
+            reasoning: u.reasoning,
+            ttftMs: null,
+            durMs: hadNoPriorSteps && modelCount === 1 && shutdownTotalDurMs > 0 ? shutdownTotalDurMs : null,
+            representedTurns: hadNoPriorSteps ? (emittedResidualIdx === 1 ? effectiveTurns : 0) : 0
+          })
+        } else {
+          unattributedResiduals.push({
+            model: mKey === UNKNOWN_COPILOT_MODEL_KEY ? model || 'unknown' : mKey,
+            input: u.input,
+            cached: u.cached,
+            cacheWrite: u.cacheWrite,
+            output: u.output,
+            reasoning: u.reasoning
+          })
+        }
       }
-      extraSessionTotals = {
-        input,
-        cached,
-        cacheWrite,
-        output,
-        reasoning,
-        turns: Math.max(1, turnCount),
-        byModel
+
+      if (unattributedResiduals.length > 0) {
+        let input = 0
+        let cached = 0
+        let cacheWrite = 0
+        let output = 0
+        let reasoning = 0
+        for (const r of unattributedResiduals) {
+          input += r.input
+          cached += r.cached
+          cacheWrite += r.cacheWrite
+          output += r.output
+          reasoning += r.reasoning
+        }
+        extraSessionTotals = {
+          input,
+          cached,
+          cacheWrite,
+          output,
+          reasoning,
+          turns: hadNoPriorSteps ? effectiveTurns : 0,
+          byModel: unattributedResiduals
+        }
       }
+    }
+  }
+
+  // Output-only live fallback from assistant.message ONLY when no checkpoint/shutdown aggregate
+  // exists and that turn had no assistant.usage tokens (never fabricates prompt/context resend numbers).
+  if (
+    checkpointSteps.length === 0 &&
+    shutdownByModel.size === 0 &&
+    outputFallbackMsgs.length > 0
+  ) {
+    let addedOutputOnly = false
+    for (const msg of outputFallbackMsgs) {
+      if (turnHasPrimaryUsage.has(msg.turnIndex)) continue
+      steps.push({
+        turnIndex: msg.turnIndex,
+        startedAt: msg.startedAt || msg.ts || lastEventTs || mtimeMs,
+        endedAt: msg.ts || lastEventTs || mtimeMs,
+        unreliableWallTime: true,
+        model: msg.model,
+        input: 0,
+        cached: 0,
+        cacheWrite: 0,
+        output: msg.output,
+        reasoning: 0,
+        ttftMs: null,
+        durMs: null
+      })
+      addedOutputOnly = true
+    }
+    if (addedOutputOnly && perCallSteps.length === 0) {
+      hasMeasuredContext = false
     }
   }
 
@@ -407,6 +986,8 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       if (uTs > 0) turnWallBounds.set(tNum, { startedAt: uTs })
     }
   }
+
+  const logOpen = isCopilotOpenTurnFresh(openTurnStartMs, openTurnActivityMs, nowMs)
   const updatedAt = resolveEffectiveUpdatedAt(steps, Math.max(mtimeMs, st.mtimeMs), lastEventTs)
   const session = buildSessionMetrics({
     source: 'copilot',
@@ -417,15 +998,24 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
     branch,
     model,
     updatedAt,
-    running: Date.now() - updatedAt < 8000,
+    running: nowMs - updatedAt < 8000 || logOpen,
     turnCount,
     steps,
     ...(turnWallBounds.size > 0 ? { turnWallBounds } : {}),
     hasMeasuredContext,
-    extraSessionTotals
+    extraSessionTotals,
+    openTurnStartedAt: logOpen ? openTurnStartMs : 0,
+    openTurnIndex: logOpen ? openTurnIndex : 0,
+    hasLogRunningSignal: logOpen
   })
 
-  copilotCache.set(filePath, { sig, session })
+  copilotCache.set(filePath, {
+    sig,
+    openTurnStartMs,
+    openTurnActivityMs,
+    openTurnIndex,
+    session
+  })
   if (session) {
     copilotInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
     for (const a of session.sessionIdAliases || []) {
