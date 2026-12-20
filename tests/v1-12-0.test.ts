@@ -1385,6 +1385,496 @@ test('v1.12.0 Worker: lightweight 1s status-bar live ticker updates without disk
 })
 
 /* ============================================================================
+ * Astra Review Regression Fixes (#1 - #6)
+ * ========================================================================== */
+
+test('v1.12.0 Astra Review Fix #1: visual custom-rate editor preserves untouched raw keys & values (gemini-4-helium + google.gemini-4-helium) on add/edit/delete', async () => {
+  const initialRaw = 'gemini-4-helium=1,0.1,2; google.gemini-4-helium=3,0.2,4'
+  const written: string[] = []
+  let curRates = initialRaw
+
+  const makeState = (rates: string): MetricsStatePayload => ({
+    updatedAt: Date.now(),
+    workerGeneration: 'gen-fix1',
+    stateSeq: written.length + 1,
+    focusedWorkspace: null,
+    config: {
+      clickOpenMode: 'sidebar',
+      defaultPanelTab: 'history',
+      popoverAutoClose: true,
+      tokenScope: 'session',
+      statusBarPreset: 'full',
+      statusBarSections: [...ALL_STATUS_BAR_SECTIONS],
+      panelTheme: 'dark',
+      language: 'en',
+      showAgentPrefix: false,
+      pollIntervalSec: 3,
+      enableCacheExpiryWarning: false,
+      cacheTtlMinutes: 0,
+      compactRecommendK: 120,
+      opencodeDbPath: '',
+      piSessionsPath: '',
+      hermesStatePath: '',
+      customModelRates: rates,
+      enabledSources: {}
+    },
+    resolvedLanguage: 'en',
+    selectedKey: null,
+    pinnedKey: null,
+    followMode: 'empty-chat',
+    active: null,
+    activeCost: null,
+    liveRuntime: null,
+    cacheHealth: {
+      enabled: false,
+      status: 'disabled',
+      coldResendTokens: 0,
+      lastActivityAt: 0,
+      idleMs: 0,
+      ttlMs: 0,
+      remainingMs: 0,
+      cacheTtlMinutes: 0,
+      effectiveTtlMinutes: 5,
+      isAutoTtl: true,
+      compactRecommendK: 120,
+      coldCostUsd: null,
+      warmCostUsd: null,
+      extraCostUsd: null,
+      suggestCompact: false
+    },
+    sessions: [],
+    statusBarText: '0 tokens',
+    statusBarTone: 'neutral'
+  })
+
+  // Also verify src/pricing.ts parser & serializer preserve both distinct raw keys
+  const srcParsed = parseCustomModelRateEntries(initialRaw)
+  assert.equal(srcParsed.length, 2)
+  assert.equal(serializeCustomModelRateEntries(srcParsed), initialRaw)
+
+  const h = createPanelHarness({
+    lang: 'en',
+    rpcHandler: async (name, input) => {
+      if (name === 'updateConfig') {
+        curRates = String(input?.customModelRates ?? '')
+        written.push(curRates)
+        return makeState(curRates)
+      }
+      return makeState(curRates)
+    }
+  })
+
+  try {
+    h.ui.render(makeState(initialRaw), { immediate: true })
+    assert.equal(h.ui.getCustomRatesState().entries.length, 2)
+
+    // 1. Add an unrelated model -> both gemini-4-helium=1,0.1,2 and google.gemini-4-helium=3,0.2,4 stay intact!
+    h.ui.setCustomRatesDrawerOpen(true)
+    h.getEl('crModelInput').value = 'other-model'
+    h.getEl('crEffortSelect').value = 'all'
+    h.getEl('crInputPrice').value = '5'
+    h.getEl('crCachedPrice').value = '0.5'
+    h.getEl('crOutputPrice').value = '25'
+    const addRes = await h.ui.saveCustomRateFromForm()
+    assert.equal(addRes.ok, true)
+    assert.equal(
+      curRates,
+      'gemini-4-helium=1,0.1,2; google.gemini-4-helium=3,0.2,4; other-model=5,0.5,25'
+    )
+
+    // 2. Edit google.gemini-4-helium price -> keeps gemini-4-helium=1,0.1,2 completely untouched!
+    h.ui.editCustomRateByKey('google.gemini-4-helium')
+    assert.equal(h.getEl('crModelInput').value, 'google.gemini-4-helium')
+    h.getEl('crInputPrice').value = '3.5'
+    h.getEl('crCachedPrice').value = '0.25'
+    h.getEl('crOutputPrice').value = '5'
+    const editRes = await h.ui.saveCustomRateFromForm()
+    assert.equal(editRes.ok, true)
+    assert.equal(
+      curRates,
+      'gemini-4-helium=1,0.1,2; other-model=5,0.5,25; google.gemini-4-helium=3.5,0.25,5'
+    )
+
+    // 3. Delete unrelated model -> both gemini-4-helium and google.gemini-4-helium remain intact!
+    const delRes = await h.ui.deleteCustomRateByKey('other-model')
+    assert.equal(delRes.ok, true)
+    assert.equal(curRates, 'gemini-4-helium=1,0.1,2; google.gemini-4-helium=3.5,0.25,5')
+  } finally {
+    h.dispose()
+  }
+})
+
+test('v1.12.0 Astra Review Fix #2: mixed Copilot session nets cumulative session-wide checkpoint against prior per-call assistant.usage (1200 + 3500 = 4700)', async () => {
+  clearCopilotCache()
+  await withTempDir((dir) => {
+    const eventsPath = path.join(dir, 'events.jsonl')
+    const t0 = new Date(2026, 11, 20, 10, 0, 0).getTime()
+    fs.writeFileSync(
+      eventsPath,
+      [
+        JSON.stringify({
+          type: 'session.start',
+          timestamp: new Date(t0).toISOString(),
+          data: { sessionId: 'cpl-fix2', selectedModel: 'claude-sonnet-4-5', context: { cwd: '/proj/fix2' } }
+        }),
+        JSON.stringify({ type: 'user.message', timestamp: new Date(t0 + 1000).toISOString(), data: { content: 'Turn 1 Claude' } }),
+        // Claude assistant.usage = 600 in + 400 cached + 200 out = 1200 total
+        JSON.stringify({
+          type: 'assistant.usage',
+          timestamp: new Date(t0 + 5000).toISOString(),
+          data: { model: 'claude-sonnet-4-5', inputTokens: 1000, cacheReadTokens: 400, outputTokens: 200 }
+        }),
+        JSON.stringify({ type: 'session.model_change', timestamp: new Date(t0 + 10_000).toISOString(), data: { newModel: 'gemini-4-helium' } }),
+        JSON.stringify({ type: 'user.message', timestamp: new Date(t0 + 11_000).toISOString(), data: { content: 'Turn 2 Gemini' } }),
+        // First session-wide checkpoint reports cumulative session total = 4700 (Claude 1200 + Gemini 3500)
+        JSON.stringify({
+          type: 'session.usage_checkpoint',
+          timestamp: new Date(t0 + 20_000).toISOString(),
+          data: {
+            accountingSnapshot: {
+              tokenDetails: {
+                input: { tokenCount: 2100 },
+                cache_read: { tokenCount: 1900 },
+                cache_write: { tokenCount: 0 },
+                output: { tokenCount: 700 }
+              }
+            }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+
+    const sess = parseCopilotFile(eventsPath, t0 + 20_000)!
+    assert.ok(sess)
+    // Must equal 4700 (Claude 1200 + Gemini 3500), NEVER 5900!
+    assert.equal(sess.totals.input, 2100)
+    assert.equal(sess.totals.cached, 1900)
+    assert.equal(sess.totals.output, 700)
+    assert.equal(sess.totals.totalTokens, 4700)
+
+    const hist = buildUsageHistory([sess], '7d', t0 + 60_000)
+    assert.equal(hist.totalTokens, 4700)
+    assert.equal(hist.models.find((m) => m.model === 'claude-sonnet-4-5')?.totalTokens, 1200)
+    assert.equal(hist.models.find((m) => m.model === 'gemini-4-helium')?.totalTokens, 3500)
+  })
+})
+
+test('v1.12.0 Astra Review Fix #3: mixed Copilot shutdown residual omits representedTurns so Live and History turn counts stay consistent', async () => {
+  clearCopilotCache()
+  await withTempDir((dir) => {
+    const eventsPath = path.join(dir, 'events.jsonl')
+    const t0 = new Date(2026, 11, 20, 11, 0, 0).getTime()
+    fs.writeFileSync(
+      eventsPath,
+      [
+        JSON.stringify({
+          type: 'session.start',
+          timestamp: new Date(t0).toISOString(),
+          data: { sessionId: 'cpl-fix3', selectedModel: 'claude-sonnet-4-5', context: { cwd: '/proj/fix3' } }
+        }),
+        JSON.stringify({ type: 'user.message', timestamp: new Date(t0 + 1000).toISOString(), data: { content: 'Turn 1' } }),
+        JSON.stringify({
+          type: 'assistant.usage',
+          timestamp: new Date(t0 + 4000).toISOString(),
+          data: { model: 'claude-sonnet-4-5', inputTokens: 1000, cacheReadTokens: 400, outputTokens: 200 }
+        }),
+        JSON.stringify({ type: 'session.model_change', timestamp: new Date(t0 + 8000).toISOString(), data: { newModel: 'gemini-4-helium' } }),
+        JSON.stringify({ type: 'user.message', timestamp: new Date(t0 + 9000).toISOString(), data: { content: 'Turn 2' } }),
+        JSON.stringify({
+          type: 'session.shutdown',
+          timestamp: new Date(t0 + 20_000).toISOString(),
+          data: {
+            currentModel: 'gemini-4-helium',
+            modelMetrics: {
+              'claude-sonnet-4-5': { usage: { inputTokens: 1000, cacheReadTokens: 400, outputTokens: 200 } },
+              'gemini-4-helium': { usage: { inputTokens: 3000, cacheReadTokens: 1500, outputTokens: 500 } }
+            }
+          }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+
+    const sess = parseCopilotFile(eventsPath, t0 + 20_000)!
+    assert.ok(sess)
+    assert.equal(sess.turnCount, 2)
+
+    const hist = buildUsageHistory([sess], '7d', t0 + 60_000)
+    assert.equal(hist.turnCount, 2, 'History turn count must match Live turnCount (2) for mixed shutdown residual')
+    assert.equal(hist.models.find((m) => m.model === 'claude-sonnet-4-5')?.turnCount, 1)
+    assert.equal(hist.models.find((m) => m.model === 'gemini-4-helium')?.turnCount, 1)
+  })
+})
+
+test('v1.12.0 Astra Review Fix #4: reverse-order mixed Copilot session (Gemini 3500 checkpoint first, then Claude 1200) orders steps chronologically so latestContext is Claude 1200', async () => {
+  clearCopilotCache()
+  await withTempDir((dir) => {
+    const eventsPath = path.join(dir, 'events.jsonl')
+    const t0 = new Date(2026, 11, 20, 12, 0, 0).getTime()
+    fs.writeFileSync(
+      eventsPath,
+      [
+        JSON.stringify({
+          type: 'session.start',
+          timestamp: new Date(t0).toISOString(),
+          data: { sessionId: 'cpl-fix4', selectedModel: 'gemini-4-helium', context: { cwd: '/proj/fix4' } }
+        }),
+        JSON.stringify({ type: 'user.message', timestamp: new Date(t0 + 1000).toISOString(), data: { content: 'Turn 1 Gemini' } }),
+        // Earlier Gemini checkpoint (3500 total)
+        JSON.stringify({
+          type: 'session.usage_checkpoint',
+          timestamp: new Date(t0 + 6000).toISOString(),
+          data: {
+            accountingSnapshot: {
+              tokenDetails: {
+                input: { tokenCount: 1500 },
+                cache_read: { tokenCount: 1500 },
+                cache_write: { tokenCount: 0 },
+                output: { tokenCount: 500 }
+              }
+            }
+          }
+        }),
+        JSON.stringify({ type: 'session.model_change', timestamp: new Date(t0 + 10_000).toISOString(), data: { newModel: 'claude-sonnet-4-5' } }),
+        JSON.stringify({ type: 'user.message', timestamp: new Date(t0 + 11_000).toISOString(), data: { content: 'Turn 2 Claude' } }),
+        // Later Claude assistant.usage (1200 total)
+        JSON.stringify({
+          type: 'assistant.usage',
+          timestamp: new Date(t0 + 18_000).toISOString(),
+          data: { model: 'claude-sonnet-4-5', inputTokens: 1000, cacheReadTokens: 400, outputTokens: 200 }
+        })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+
+    const sess = parseCopilotFile(eventsPath, t0 + 18_000)!
+    assert.ok(sess)
+    assert.equal(sess.totals.totalTokens, 4700)
+    assert.equal(sess.latestContext?.totalTokens, 1200, 'latestContext must reflect the chronologically latest Claude 1200 step, not stale Gemini 3500')
+    assert.equal(sess.latestTurn?.model, 'claude-sonnet-4-5')
+    assert.equal(sess.latestTurn?.turnIndex, 2)
+  })
+})
+
+test('v1.12.0 Astra Review Fix #5: live assistant.message output tokens after last covered checkpoint add to total (200 + 100 = 300) without double-counting prior messages', async () => {
+  clearCopilotCache()
+  await withTempDir((dir) => {
+    const eventsPath = path.join(dir, 'events.jsonl')
+    const t0 = new Date(2026, 11, 20, 13, 0, 0).getTime()
+    fs.writeFileSync(
+      eventsPath,
+      [
+        JSON.stringify({
+          type: 'session.start',
+          timestamp: new Date(t0).toISOString(),
+          data: { sessionId: 'cpl-fix5', selectedModel: 'gemini-4-helium', context: { cwd: '/proj/fix5' } }
+        }),
+        JSON.stringify({ type: 'user.message', timestamp: new Date(t0 + 1000).toISOString(), data: { content: 'Turn 1' } }),
+        // Earlier assistant.message (covered by subsequent checkpoint -> must NOT double-count!)
+        JSON.stringify({ type: 'assistant.message', timestamp: new Date(t0 + 4000).toISOString(), data: { outputTokens: 200 } }),
+        JSON.stringify({
+          type: 'session.usage_checkpoint',
+          timestamp: new Date(t0 + 5000).toISOString(),
+          data: {
+            accountingSnapshot: {
+              tokenDetails: {
+                input: { tokenCount: 1000 },
+                cache_read: { tokenCount: 0 },
+                cache_write: { tokenCount: 0 },
+                output: { tokenCount: 200 }
+              }
+            }
+          }
+        }),
+        // Live Turn 2 assistant.message arriving AFTER the last checkpoint -> MUST be included!
+        JSON.stringify({ type: 'user.message', timestamp: new Date(t0 + 10_000).toISOString(), data: { content: 'Turn 2 live' } }),
+        JSON.stringify({ type: 'assistant.message', timestamp: new Date(t0 + 14_000).toISOString(), data: { outputTokens: 100 } })
+      ].join('\n') + '\n',
+      'utf8'
+    )
+
+    const sess = parseCopilotFile(eventsPath, t0 + 14_000)!
+    assert.ok(sess)
+    assert.equal(sess.totals.input, 1000)
+    assert.equal(sess.totals.output, 300, 'Expected 200 from checkpoint + 100 from post-checkpoint live assistant.message = 300')
+    assert.equal(sess.latestTurn?.turnIndex, 2)
+    assert.equal(sess.latestTurn?.output, 100)
+    assert.equal(sess.latestTurn?.endContextMeasured, false)
+  })
+})
+
+test('v1.12.0 Astra Review Fix #6: worker 1s status-bar ticker skips redundant IPC pushes when bar text is unchanged (Standard preset)', async () => {
+  await withTempDir(async (tmpDir) => {
+    const prevCopilotHome = process.env.COPILOT_HOME
+    const prevHome = process.env.HOME
+    const prevUserProfile = process.env.USERPROFILE
+    try {
+      const copilotRoot = path.join(tmpDir, '.copilot')
+      const sessDir = path.join(copilotRoot, 'session-state', 'std-preset-sess-0001')
+      fs.mkdirSync(sessDir, { recursive: true })
+      const eventsPath = path.join(sessDir, 'events.jsonl')
+      const now = Date.now()
+      const wsDir = path.join(tmpDir, 'proj-std')
+      fs.mkdirSync(wsDir, { recursive: true })
+
+      fs.writeFileSync(
+        eventsPath,
+        [
+          JSON.stringify({
+            type: 'session.start',
+            timestamp: new Date(now - 5_000).toISOString(),
+            data: { sessionId: 'std-preset-sess-0001', selectedModel: 'gemini-4-helium', context: { cwd: wsDir } }
+          }),
+          JSON.stringify({
+            type: 'user.message',
+            timestamp: new Date(now - 4_000).toISOString(),
+            data: { content: 'Standard preset task' }
+          }),
+          JSON.stringify({
+            type: 'assistant.turn_start',
+            timestamp: new Date(now - 3_500).toISOString(),
+            data: {}
+          }),
+          JSON.stringify({
+            type: 'assistant.usage',
+            timestamp: new Date(now - 2_000).toISOString(),
+            data: { model: 'gemini-4-helium', inputTokens: 10_000, cacheReadTokens: 5_000, outputTokens: 1_000 }
+          })
+        ].join('\n') + '\n',
+        'utf8'
+      )
+
+      process.env.COPILOT_HOME = copilotRoot
+      process.env.HOME = tmpDir
+      process.env.USERPROFILE = tmpDir
+      clearCopilotCache()
+
+      let delayNextAgentsList = false
+      let releaseSlowAgentsList: (() => void) | null = null
+      const settings: Record<string, unknown> = {
+        language: 'en',
+        pollIntervalSec: 3,
+        statusBarPreset: 'standard', // omits `duration` from bar text!
+        tokenScope: 'session',
+        customModelRates: '',
+        enableAntigravity: false,
+        enableClaude: false,
+        enableCodex: false,
+        enableOpenCode: false,
+        enableGemini: false,
+        enablePi: false,
+        enableHermes: false,
+        enableDsh: false,
+        enableZcode: false,
+        enableCopilot: true,
+        enableOmp: false,
+        enablePrimeAgent: false,
+        enableOpenClaw: false,
+        enableQoder: false,
+        enableKimi: false,
+        enableMuse: false,
+        enableDevin: false,
+        enableJcode: false,
+        enableDroid: false,
+        enableQwenCode: false
+      }
+      const rpcHandlers = new Map<string, (input: unknown) => Promise<unknown>>()
+      const statusBarUpdates: Array<{ text: string; tooltip: string }> = []
+      const storage = new Map<string, unknown>()
+
+      const mockOrca: any = {
+        log: () => undefined,
+        settings: {
+          get: async () => ({ ...settings }),
+          set: async (k: string, v: unknown) => {
+            settings[k] = v
+          },
+          onDidChange: () => ({ dispose: () => undefined })
+        },
+        storage: {
+          get: async (k: string) => storage.get(k),
+          set: async (k: string, v: unknown) => {
+            storage.set(k, v)
+          },
+          onDidChange: () => ({ dispose: () => undefined })
+        },
+        panels: {
+          handle: (name: string, fn: (input: unknown) => Promise<unknown>) => {
+            rpcHandlers.set(name, fn)
+            return { dispose: () => undefined }
+          },
+          post: () => undefined
+        },
+        commands: { register: () => ({ dispose: () => undefined }) },
+        events: { on: () => ({ dispose: () => undefined }) },
+        host: {
+          has: (m: string) =>
+            ['statusBar.update', 'workspace.readContext', 'workspace.list', 'agents.list'].includes(m),
+          call: async (m: string, arg: any) => {
+            if (m === 'statusBar.update') {
+              statusBarUpdates.push({ text: String(arg?.text || ''), tooltip: String(arg?.tooltip || '') })
+              return { ok: true }
+            }
+            if (m === 'workspace.readContext') {
+              return {
+                workspaceId: 'ws-std',
+                displayName: 'proj-std',
+                activeAgent: { surface: 'terminal', agent: 'copilot-cli', providerSessionId: 'std-preset-sess-0001' }
+              }
+            }
+            if (m === 'workspace.list') {
+              return { workspaces: [{ id: 'ws-std', name: 'proj-std', path: wsDir }] }
+            }
+            if (m === 'agents.list') {
+              if (delayNextAgentsList) {
+                await new Promise<void>((resolve) => {
+                  releaseSlowAgentsList = resolve
+                })
+              }
+              return {
+                agents: [
+                  { terminalId: 't1', sessionId: 'std-preset-sess-0001', state: 'working', agent: 'copilot-cli', workspaceId: 'ws-std' }
+                ]
+              }
+            }
+            return null
+          }
+        }
+      }
+
+      activate(mockOrca)
+      const st = (await rpcHandlers.get('getState')!({})) as MetricsStatePayload
+      assert.equal(st.liveRuntime?.active, true)
+      assert.equal(st.config.statusBarPreset, 'standard')
+
+      // Stall next poll so only the 1s status-bar live ticker runs for 2.2s
+      delayNextAgentsList = true
+      const countBefore = statusBarUpdates.length
+      await new Promise((r) => setTimeout(r, 2200))
+      assert.equal(
+        statusBarUpdates.length,
+        countBefore,
+        `1s ticker must NOT fire redundant statusBar.update IPC pushes when Standard preset bar text is unchanged (got ${statusBarUpdates.length - countBefore} extra pushes)`
+      )
+
+      delayNextAgentsList = false
+      releaseSlowAgentsList?.()
+      await new Promise((r) => setTimeout(r, 40))
+    } finally {
+      deactivate()
+      if (prevCopilotHome === undefined) delete process.env.COPILOT_HOME
+      else process.env.COPILOT_HOME = prevCopilotHome
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = prevUserProfile
+      clearCopilotCache()
+    }
+  })
+})
+
+/* ============================================================================
  * Deliverable 4: Manifest Version 1.12.0 & Byte-Identical Capabilities Gate
  * ========================================================================== */
 

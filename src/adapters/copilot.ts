@@ -393,23 +393,28 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
   let lastTurnStartTs = 0
   const turnUserTs = new Map<number, number>()
   const modelFirstSeenTs = new Map<string, number>()
-  const perCallSteps: RawStep[] = []
+  const perCallSteps: Array<{ seq: number; step: RawStep }> = []
   const turnHasPrimaryUsage = new Set<number>()
 
-  // Mid-session chronological usage checkpoints (cumulative -> monotonic deltas)
-  const prevCheckpointByModel = new Map<string, CopilotModelUsage>()
-  let prevSessionSnapshotTotal: CopilotModelUsage = {
+  // Running accounted totals (combining per-call assistant.usage + checkpoints chronologically)
+  // so session-wide cumulative snapshots never double-count already-accounted per-call steps.
+  const accountedByModel = new Map<string, CopilotModelUsage>()
+  let accountedSessionTotal: CopilotModelUsage = {
     input: 0,
     cached: 0,
     cacheWrite: 0,
     output: 0,
     reasoning: 0
   }
-  const checkpointSteps: RawStep[] = []
+  const checkpointSteps: Array<{ seq: number; step: RawStep }> = []
   let lastCheckpointTs = 0
+  let eventSeq = 0
+  let lastCoveredUsageSeq = 0
+  let shutdownSeq = 0
 
-  // Live output-only fallback from assistant.message (used ONLY when no primary usage exists)
+  // Live output-only fallback from assistant.message (used strictly for messages after last covered usage/checkpoint)
   const outputFallbackMsgs: Array<{
+    seq: number
     turnIndex: number
     startedAt: number
     ts: number
@@ -447,6 +452,7 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
     }
 
     const evType = String(row.type || '')
+    eventSeq++
     const ts = parseIsoMs(row.timestamp)
     if (ts > 0) {
       if (!firstEventTs || ts < firstEventTs) firstEventTs = ts
@@ -570,6 +576,7 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       const outTok = pickSafeNum(data.outputTokens, data.output_tokens)
       if (outTok > 0) {
         outputFallbackMsgs.push({
+          seq: eventSeq,
           turnIndex: Math.max(1, turnCount),
           startedAt: lastTurnStartTs || ts,
           ts,
@@ -602,22 +609,34 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
         const turnIdx = Math.max(1, turnCount)
         const hasGenuineSpan = ts > 0 && lastTurnStartTs > 0 && ts > lastTurnStartTs
         perCallSteps.push({
-          turnIndex: turnIdx,
-          startedAt: lastTurnStartTs || ts,
-          endedAt: ts,
-          wallStartedAt: hasGenuineSpan ? lastTurnStartTs : undefined,
-          wallEndedAt: ts > 0 ? ts : undefined,
-          explicitWallMs: explicitDur,
-          unreliableWallTime: !hasGenuineSpan && explicitDur == null,
-          model: uModel,
-          input: usage.input,
-          cached: usage.cached,
-          cacheWrite: usage.cacheWrite,
-          output: usage.output,
-          reasoning: usage.reasoning,
-          ttftMs: null,
-          durMs
+          seq: eventSeq,
+          step: {
+            turnIndex: turnIdx,
+            startedAt: lastTurnStartTs || ts,
+            endedAt: ts,
+            wallStartedAt: hasGenuineSpan ? lastTurnStartTs : undefined,
+            wallEndedAt: ts > 0 ? ts : undefined,
+            explicitWallMs: explicitDur,
+            unreliableWallTime: !hasGenuineSpan && explicitDur == null,
+            model: uModel,
+            input: usage.input,
+            cached: usage.cached,
+            cacheWrite: usage.cacheWrite,
+            output: usage.output,
+            reasoning: usage.reasoning,
+            ttftMs: null,
+            durMs
+          }
         })
+        addModelUsage(accountedByModel, uModel || UNKNOWN_COPILOT_MODEL_KEY, usage)
+        accountedSessionTotal = {
+          input: accountedSessionTotal.input + usage.input,
+          cached: accountedSessionTotal.cached + usage.cached,
+          cacheWrite: accountedSessionTotal.cacheWrite + usage.cacheWrite,
+          output: accountedSessionTotal.output + usage.output,
+          reasoning: accountedSessionTotal.reasoning + usage.reasoning
+        }
+        lastCoveredUsageSeq = eventSeq
         turnHasPrimaryUsage.add(turnIdx)
       }
       if (ts > 0) lastTurnStartTs = ts
@@ -643,13 +662,14 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       const turnIdx = Math.max(1, turnCount)
 
       if (byModelMetrics.size > 0) {
+        lastCoveredUsageSeq = eventSeq
         let sumIn = 0
         let sumCached = 0
         let sumCacheWrite = 0
         let sumOut = 0
         let sumReas = 0
         for (const [mKey, cur] of byModelMetrics.entries()) {
-          const prev = prevCheckpointByModel.get(mKey)
+          const prev = accountedByModel.get(mKey)
           const dIn = Math.max(0, cur.input - (prev?.input || 0))
           const dCached = Math.max(0, cur.cached - (prev?.cached || 0))
           const dCacheWrite = Math.max(0, cur.cacheWrite - (prev?.cacheWrite || 0))
@@ -662,7 +682,7 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
             output: Math.max(prev?.output || 0, cur.output),
             reasoning: Math.max(prev?.reasoning || 0, cur.reasoning)
           }
-          prevCheckpointByModel.set(mKey, nextHigh)
+          accountedByModel.set(mKey, nextHigh)
           sumIn += nextHigh.input
           sumCached += nextHigh.cached
           sumCacheWrite += nextHigh.cacheWrite
@@ -672,71 +692,78 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
             const stepModel = mKey === UNKNOWN_COPILOT_MODEL_KEY ? undefined : mKey
             if (stepModel) noteModelSeen(stepModel, cpTs)
             checkpointSteps.push({
-              turnIndex: turnIdx,
-              startedAt: lastTurnStartTs || cpTs,
-              endedAt: cpTs,
-              unreliableWallTime: true,
-              model: stepModel,
-              input: dIn,
-              cached: dCached,
-              cacheWrite: dCacheWrite,
-              output: dOut,
-              reasoning: dReas,
-              ttftMs: null,
-              durMs: null
+              seq: eventSeq,
+              step: {
+                turnIndex: turnIdx,
+                startedAt: lastTurnStartTs || cpTs,
+                endedAt: cpTs,
+                unreliableWallTime: true,
+                model: stepModel,
+                input: dIn,
+                cached: dCached,
+                cacheWrite: dCacheWrite,
+                output: dOut,
+                reasoning: dReas,
+                ttftMs: null,
+                durMs: null
+              }
             })
             if (cpTs > lastCheckpointTs) lastCheckpointTs = cpTs
           }
         }
-        prevSessionSnapshotTotal = {
-          input: Math.max(prevSessionSnapshotTotal.input, sumIn),
-          cached: Math.max(prevSessionSnapshotTotal.cached, sumCached),
-          cacheWrite: Math.max(prevSessionSnapshotTotal.cacheWrite, sumCacheWrite),
-          output: Math.max(prevSessionSnapshotTotal.output, sumOut),
-          reasoning: Math.max(prevSessionSnapshotTotal.reasoning, sumReas)
+        accountedSessionTotal = {
+          input: Math.max(accountedSessionTotal.input, sumIn),
+          cached: Math.max(accountedSessionTotal.cached, sumCached),
+          cacheWrite: Math.max(accountedSessionTotal.cacheWrite, sumCacheWrite),
+          output: Math.max(accountedSessionTotal.output, sumOut),
+          reasoning: Math.max(accountedSessionTotal.reasoning, sumReas)
         }
       } else {
-        // Session-wide cumulative snapshot (accountingSnapshot.tokenDetails) -> diff against total
-        // so switching models mid-session never double-counts prior models' tokens.
+        // Session-wide cumulative snapshot (accountingSnapshot.tokenDetails) -> net against
+        // total already-accounted usage (including prior assistant.usage + checkpoints)
+        // so mixed sessions and mid-session model switches never double-count prior models.
         const snap = asRecord(data.accountingSnapshot)
         const cur = (snap ? extractCopilotUsage(snap) : null) ?? extractCopilotUsage(data)
         if (cur) {
-          const dIn = Math.max(0, cur.input - prevSessionSnapshotTotal.input)
-          const dCached = Math.max(0, cur.cached - prevSessionSnapshotTotal.cached)
-          const dCacheWrite = Math.max(0, cur.cacheWrite - prevSessionSnapshotTotal.cacheWrite)
-          const dOut = Math.max(0, cur.output - prevSessionSnapshotTotal.output)
-          const dReas = Math.max(0, cur.reasoning - prevSessionSnapshotTotal.reasoning)
-          prevSessionSnapshotTotal = {
-            input: Math.max(prevSessionSnapshotTotal.input, cur.input),
-            cached: Math.max(prevSessionSnapshotTotal.cached, cur.cached),
-            cacheWrite: Math.max(prevSessionSnapshotTotal.cacheWrite, cur.cacheWrite),
-            output: Math.max(prevSessionSnapshotTotal.output, cur.output),
-            reasoning: Math.max(prevSessionSnapshotTotal.reasoning, cur.reasoning)
+          lastCoveredUsageSeq = eventSeq
+          const dIn = Math.max(0, cur.input - accountedSessionTotal.input)
+          const dCached = Math.max(0, cur.cached - accountedSessionTotal.cached)
+          const dCacheWrite = Math.max(0, cur.cacheWrite - accountedSessionTotal.cacheWrite)
+          const dOut = Math.max(0, cur.output - accountedSessionTotal.output)
+          const dReas = Math.max(0, cur.reasoning - accountedSessionTotal.reasoning)
+          accountedSessionTotal = {
+            input: Math.max(accountedSessionTotal.input, cur.input),
+            cached: Math.max(accountedSessionTotal.cached, cur.cached),
+            cacheWrite: Math.max(accountedSessionTotal.cacheWrite, cur.cacheWrite),
+            output: Math.max(accountedSessionTotal.output, cur.output),
+            reasoning: Math.max(accountedSessionTotal.reasoning, cur.reasoning)
           }
           if (dIn + dCached + dCacheWrite + dOut > 0) {
             const mKey = cpModel || UNKNOWN_COPILOT_MODEL_KEY
-            const prevM = prevCheckpointByModel.get(mKey)
-            prevCheckpointByModel.set(mKey, {
-              input: (prevM?.input || 0) + dIn,
-              cached: (prevM?.cached || 0) + dCached,
-              cacheWrite: (prevM?.cacheWrite || 0) + dCacheWrite,
-              output: (prevM?.output || 0) + dOut,
-              reasoning: (prevM?.reasoning || 0) + dReas
-            })
-            if (cpModel) noteModelSeen(cpModel, cpTs)
-            checkpointSteps.push({
-              turnIndex: turnIdx,
-              startedAt: lastTurnStartTs || cpTs,
-              endedAt: cpTs,
-              unreliableWallTime: true,
-              model: cpModel,
+            addModelUsage(accountedByModel, mKey, {
               input: dIn,
               cached: dCached,
               cacheWrite: dCacheWrite,
               output: dOut,
-              reasoning: dReas,
-              ttftMs: null,
-              durMs: null
+              reasoning: dReas
+            })
+            if (cpModel) noteModelSeen(cpModel, cpTs)
+            checkpointSteps.push({
+              seq: eventSeq,
+              step: {
+                turnIndex: turnIdx,
+                startedAt: lastTurnStartTs || cpTs,
+                endedAt: cpTs,
+                unreliableWallTime: true,
+                model: cpModel,
+                input: dIn,
+                cached: dCached,
+                cacheWrite: dCacheWrite,
+                output: dOut,
+                reasoning: dReas,
+                ttftMs: null,
+                durMs: null
+              }
             })
             if (cpTs > lastCheckpointTs) lastCheckpointTs = cpTs
           }
@@ -767,6 +794,8 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       const isCumulative = asRecord(data.accountingSnapshot) !== null
       const parsedMap = extractSnapshotUsageMap(data, cm || model)
       if (parsedMap.size > 0) {
+        lastCoveredUsageSeq = eventSeq
+        shutdownSeq = eventSeq
         if (isCumulative) {
           shutdownByModel = parsedMap
           cumulativeSnapshotActive = true
@@ -793,8 +822,15 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
     }
   }
 
-  const steps: RawStep[] = [...perCallSteps]
+  // Combine already-netted per-call steps and chronological checkpoint deltas
+  const taggedSteps: Array<{ seq: number; step: RawStep }> = [
+    ...perCallSteps,
+    ...checkpointSteps
+  ]
   let hasMeasuredContext: boolean | undefined
+  if (perCallSteps.length === 0 && checkpointSteps.length > 0) {
+    hasMeasuredContext = false
+  }
   let extraSessionTotals:
     | {
         input: number
@@ -814,26 +850,10 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       }
     | undefined
 
-  // Merge chronological checkpoint steps for models not already covered by per-call assistant.usage
-  if (checkpointSteps.length > 0) {
-    const perCallModels = new Set(perCallSteps.map((s) => s.model || UNKNOWN_COPILOT_MODEL_KEY))
-    let addedCheckpoints = false
-    for (const cs of checkpointSteps) {
-      const mKey = cs.model || UNKNOWN_COPILOT_MODEL_KEY
-      if (!perCallModels.has(mKey)) {
-        steps.push(cs)
-        addedCheckpoints = true
-      }
-    }
-    if (perCallSteps.length === 0 && addedCheckpoints) {
-      hasMeasuredContext = false
-    }
-  }
-
   // Reconcile shutdownByModel per-model residuals against all already-emitted steps (fixes Bug 3!)
   if (shutdownByModel.size > 0) {
     const emittedByModel = new Map<string, CopilotModelUsage>()
-    for (const stStep of steps) {
+    for (const { step: stStep } of taggedSteps) {
       addModelUsage(emittedByModel, stStep.model || UNKNOWN_COPILOT_MODEL_KEY, {
         input: stStep.input,
         cached: stStep.cached,
@@ -863,7 +883,7 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
     }
 
     if (residualByModel.size > 0) {
-      const hadNoPriorSteps = steps.length === 0
+      const hadNoPriorSteps = taggedSteps.length === 0
       if (hadNoPriorSteps) hasMeasuredContext = false
       const startDate = firstEventTs > 0 ? toLocalDateKey(firstEventTs) : ''
       const endTs = shutdownTs || lastEventTs || mtimeMs
@@ -884,6 +904,7 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       const effectiveTurns = Math.max(1, turnCount)
       const modelCount = residualByModel.size
       const residualTurnIndex = hadNoPriorSteps ? 1 : Math.max(1, turnCount)
+      const resSeq = shutdownSeq || ++eventSeq
 
       for (const [mKey, u] of residualByModel.entries()) {
         const mSeenTs = modelFirstSeenTs.get(mKey) || 0
@@ -896,20 +917,23 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
         )
         if (canDateResidual) {
           emittedResidualIdx++
-          steps.push({
-            turnIndex: residualTurnIndex,
-            startedAt: hadNoPriorSteps ? firstEventTs || endTs : Math.max(mSeenTs, lastCheckpointTs) || endTs,
-            endedAt: endTs,
-            unreliableWallTime: true,
-            model: mKey === UNKNOWN_COPILOT_MODEL_KEY ? undefined : mKey,
-            input: u.input,
-            cached: u.cached,
-            cacheWrite: u.cacheWrite,
-            output: u.output,
-            reasoning: u.reasoning,
-            ttftMs: null,
-            durMs: hadNoPriorSteps && modelCount === 1 && shutdownTotalDurMs > 0 ? shutdownTotalDurMs : null,
-            representedTurns: hadNoPriorSteps ? (emittedResidualIdx === 1 ? effectiveTurns : 0) : 0
+          taggedSteps.push({
+            seq: resSeq,
+            step: {
+              turnIndex: residualTurnIndex,
+              startedAt: hadNoPriorSteps ? firstEventTs || endTs : Math.max(mSeenTs, lastCheckpointTs) || endTs,
+              endedAt: endTs,
+              unreliableWallTime: true,
+              model: mKey === UNKNOWN_COPILOT_MODEL_KEY ? undefined : mKey,
+              input: u.input,
+              cached: u.cached,
+              cacheWrite: u.cacheWrite,
+              output: u.output,
+              reasoning: u.reasoning,
+              ttftMs: null,
+              durMs: hadNoPriorSteps && modelCount === 1 && shutdownTotalDurMs > 0 ? shutdownTotalDurMs : null,
+              ...(hadNoPriorSteps ? { representedTurns: emittedResidualIdx === 1 ? effectiveTurns : 0 } : {})
+            }
           })
         } else {
           unattributedResiduals.push({
@@ -949,29 +973,29 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
     }
   }
 
-  // Output-only live fallback from assistant.message ONLY when no checkpoint/shutdown aggregate
-  // exists and that turn had no assistant.usage tokens (never fabricates prompt/context resend numbers).
-  if (
-    checkpointSteps.length === 0 &&
-    shutdownByModel.size === 0 &&
-    outputFallbackMsgs.length > 0
-  ) {
+  // Output-only live fallback from assistant.message strictly for messages occurring AFTER
+  // the last covered usage/checkpoint/shutdown event (and on turns without assistant.usage).
+  if (outputFallbackMsgs.length > 0) {
     let addedOutputOnly = false
     for (const msg of outputFallbackMsgs) {
+      if (msg.seq <= lastCoveredUsageSeq) continue
       if (turnHasPrimaryUsage.has(msg.turnIndex)) continue
-      steps.push({
-        turnIndex: msg.turnIndex,
-        startedAt: msg.startedAt || msg.ts || lastEventTs || mtimeMs,
-        endedAt: msg.ts || lastEventTs || mtimeMs,
-        unreliableWallTime: true,
-        model: msg.model,
-        input: 0,
-        cached: 0,
-        cacheWrite: 0,
-        output: msg.output,
-        reasoning: 0,
-        ttftMs: null,
-        durMs: null
+      taggedSteps.push({
+        seq: msg.seq,
+        step: {
+          turnIndex: msg.turnIndex,
+          startedAt: msg.startedAt || msg.ts || lastEventTs || mtimeMs,
+          endedAt: msg.ts || lastEventTs || mtimeMs,
+          unreliableWallTime: true,
+          model: msg.model,
+          input: 0,
+          cached: 0,
+          cacheWrite: 0,
+          output: msg.output,
+          reasoning: 0,
+          ttftMs: null,
+          durMs: null
+        }
       })
       addedOutputOnly = true
     }
@@ -979,6 +1003,16 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       hasMeasuredContext = false
     }
   }
+
+  // Sort merged steps chronologically so latestContext always reflects the genuinely most recent step
+  taggedSteps.sort((a, b) => {
+    const ta = a.step.endedAt || a.step.startedAt || 0
+    const tb = b.step.endedAt || b.step.startedAt || 0
+    if (ta !== tb) return ta - tb
+    if (a.step.turnIndex !== b.step.turnIndex) return a.step.turnIndex - b.step.turnIndex
+    return a.seq - b.seq
+  })
+  const steps: RawStep[] = taggedSteps.map((t) => t.step)
 
   const turnWallBounds = new Map<number, TurnWallBound>()
   if (perCallSteps.length > 0) {

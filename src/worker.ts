@@ -350,6 +350,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   }
   let cachedOpenTarget: { bin: string; key: string } | null = null
   let lastBarSig = ''
+  let lastBarText = ''
   let lastBarErrorLog = ''
   let lastEventWorkspaceId: string | null = null
   let lastEventFocusedHint: FocusedSessionHint | null = null
@@ -1195,6 +1196,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const sig = `${text}\n${state.statusBarTone}\n${tooltip}`
     if (sig !== lastBarSig) {
       lastBarSig = sig
+      lastBarText = text
       void orca.host
         .call('statusBar.update', {
           id: ITEM_ID,
@@ -1208,7 +1210,10 @@ export default function activate(orca: OrcaWorkerApi): void {
           if (lastBarSig === sig) lastBarErrorLog = ''
         })
         .catch((err) => {
-          if (lastBarSig === sig) lastBarSig = ''
+          if (lastBarSig === sig) {
+            lastBarSig = ''
+            lastBarText = ''
+          }
           const msg = err instanceof Error ? err.message : String(err)
           if (msg && msg !== lastBarErrorLog) {
             lastBarErrorLog = msg
@@ -1263,12 +1268,15 @@ export default function activate(orca: OrcaWorkerApi): void {
       lastState.focusedAgent,
       projected
     )
-    const projectedState: MetricsStatePayload = {
-      ...lastState,
-      liveRuntime: projected,
-      statusBarText
+    const clampedText = clampStatusBarText(statusBarText)
+    if (clampedText !== lastBarText) {
+      const projectedState: MetricsStatePayload = {
+        ...lastState,
+        liveRuntime: projected,
+        statusBarText
+      }
+      pushStatusBar(projectedState)
     }
-    pushStatusBar(projectedState)
     const delayMs = nextStatusBarTickDelayMs(
       lastState.config.tokenScope === 'turn'
         ? projected.activeTurnElapsedMs

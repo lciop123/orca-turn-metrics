@@ -5053,13 +5053,15 @@ function parseCustomModelRateEntries(raw) {
   if (!trimmed) return []
   const byKey = new Map()
   const push = (rawKey, val) => {
-    const { baseModel, effort } = splitModelThinkingEffort(rawKey)
+    const exactKey = String(rawKey || '').trim()
+    if (!exactKey) return
+    const { baseModel, effort } = splitModelThinkingEffort(exactKey)
     if (!baseModel) return
-    const key = effort === 'all' ? baseModel : `${baseModel}-${effort}`
-    const mapKey = key.toLowerCase()
+    const mapKey = exactKey.toLowerCase()
     byKey.delete(mapKey)
     byKey.set(mapKey, {
-      key,
+      key: exactKey,
+      rawKey: exactKey,
       modelName: baseModel,
       effort,
       input: val.input,
@@ -5106,19 +5108,27 @@ function serializeCustomModelRateEntries(entries) {
   for (const item of entries) {
     if (!item || typeof item !== 'object') continue
     const effort = normalizeThinkingEffortUi(item.effort)
-    const { baseModel } = splitModelThinkingEffort(item.modelName || item.key || '')
-    if (!baseModel) continue
+    const preservedRawKey = typeof item.rawKey === 'string' && item.rawKey.trim() ? item.rawKey.trim() : ''
+    let key = preservedRawKey
+    let baseModel = ''
+    if (key) {
+      baseModel = splitModelThinkingEffort(key).baseModel || key
+    } else {
+      baseModel = splitModelThinkingEffort(item.modelName || item.key || '').baseModel
+      if (!baseModel) continue
+      key = effort === 'all' ? baseModel : `${baseModel}-${effort}`
+    }
     const input = parseNonNegNumberUi(item.input)
     const output = parseNonNegNumberUi(item.output)
     const cached = item.cached === undefined ? 0 : parseNonNegNumberUi(item.cached)
     const rawWrite = item.cacheWrite === undefined ? input : parseNonNegNumberUi(item.cacheWrite)
     if (input === null || output === null || cached === null || rawWrite === null) continue
-    const key = effort === 'all' ? baseModel : `${baseModel}-${effort}`
     const explicitCacheWrite = Boolean(item.explicitCacheWrite || Math.abs(rawWrite - input) > 1e-9)
     const mapKey = key.toLowerCase()
     map.delete(mapKey)
     map.set(mapKey, {
       key,
+      rawKey: key,
       modelName: baseModel,
       effort,
       input,
@@ -5427,7 +5437,12 @@ function renderCustomRatesSavedList() {
       const isEditing =
         Boolean(customRatesEditingKey && customRatesEditingKey.toLowerCase() === entry.key.toLowerCase())
       row.classList?.toggle('is-editing', isEditing)
-      setTextIfChanged(r.modelSpan, entry.modelName)
+      const canonicalKey = entry.effort === 'all' ? entry.modelName : `${entry.modelName}-${entry.effort}`
+      const displayLabel =
+        entry.rawKey && entry.rawKey.toLowerCase() !== canonicalKey.toLowerCase()
+          ? entry.rawKey
+          : entry.modelName
+      setTextIfChanged(r.modelSpan, displayLabel)
       setTitleIfChanged(r.modelSpan, entry.key)
       setTextIfChanged(r.effortBadge, I18N.formatEffortLabel(entry.effort, activeLang))
       setClassIfChanged(
@@ -5506,7 +5521,12 @@ function editCustomRateByKey(key) {
   if (!target) return
   customRatesEditingKey = target.key
   customRatesFormTouched = false
-  if (el('crModelInput')) el('crModelInput').value = target.modelName
+  const canonicalKey = target.effort === 'all' ? target.modelName : `${target.modelName}-${target.effort}`
+  const editModelVal =
+    target.rawKey && target.rawKey.toLowerCase() !== canonicalKey.toLowerCase()
+      ? target.rawKey
+      : target.modelName
+  if (el('crModelInput')) el('crModelInput').value = editModelVal
   if (el('crEffortSelect')) el('crEffortSelect').value = target.effort
   if (el('crInputPrice')) el('crInputPrice').value = formatRateNumUi(target.input)
   if (el('crOutputPrice')) el('crOutputPrice').value = formatRateNumUi(target.output)
@@ -5595,8 +5615,21 @@ async function saveCustomRateFromForm() {
   customRatesFormTouched = true
   const check = renderCustomRateFormPreview()
   if (!check.valid || !check.entry) return { ok: false, errorKey: check.errorKey }
-  const nextEntry = check.entry
+  const nextEntry = { ...check.entry }
   const editingLower = customRatesEditingKey ? customRatesEditingKey.toLowerCase() : null
+  if (editingLower) {
+    const editingTarget = customRatesEntries.find((e) => e.key.toLowerCase() === editingLower)
+    const rawModelVal = el('crModelInput') ? String(el('crModelInput').value || '').trim() : ''
+    if (
+      editingTarget &&
+      editingTarget.rawKey &&
+      rawModelVal.toLowerCase() === editingTarget.rawKey.toLowerCase() &&
+      nextEntry.effort === editingTarget.effort
+    ) {
+      nextEntry.key = editingTarget.rawKey
+      nextEntry.rawKey = editingTarget.rawKey
+    }
+  }
   const nextKeyLower = nextEntry.key.toLowerCase()
   const nextList = customRatesEntries.filter((e) => {
     const k = e.key.toLowerCase()

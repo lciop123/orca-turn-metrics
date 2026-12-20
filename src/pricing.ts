@@ -188,8 +188,10 @@ const SPECIFIC_EFFORT_SET = new Set<string>(['minimal', 'low', 'medium', 'high',
 const TRAILING_THINKING_EFFORT_RE = /^(.+?)[-_ ](minimal|low|medium|high|xhigh|max)$/i
 
 export interface CustomModelRateEntry {
-  /** Canonical storage key (`modelName` for effort `'all'`, or `${modelName}-${effort}` for specific effort). */
+  /** Exact preserved key from input (or canonical `modelName` / `${modelName}-${effort}` for newly created entries). */
   key: string
+  /** Optional raw key preserved verbatim when parsed from user-authored customModelRates. */
+  rawKey?: string
   /** Base model name without trailing thinking effort suffix (vendor prefixes stripped, private prefixes preserved). */
   modelName: string
   effort: ThinkingEffort
@@ -351,11 +353,11 @@ export function parseCustomModelRateEntries(raw?: string | null): CustomModelRat
     if (!trimmedKey) return
     const { baseModel, effort } = splitModelThinkingEffort(trimmedKey)
     if (!baseModel) return
-    const canonicalKey = effort === 'all' ? baseModel : `${baseModel}-${effort}`
-    const mapKey = canonicalKey.toLowerCase()
+    const mapKey = trimmedKey.toLowerCase()
     byKey.delete(mapKey)
     byKey.set(mapKey, {
-      key: canonicalKey,
+      key: trimmedKey,
+      rawKey: trimmedKey,
       modelName: baseModel,
       effort,
       input: price.input,
@@ -407,6 +409,7 @@ export function parseCustomModelRateEntries(raw?: string | null): CustomModelRat
 export function serializeCustomModelRateEntries(
   entries: ReadonlyArray<
     Pick<CustomModelRateEntry, 'modelName' | 'effort' | 'input' | 'cached' | 'output'> & {
+      rawKey?: string
       cacheWrite?: number
       explicitCacheWrite?: boolean
     }
@@ -418,7 +421,9 @@ export function serializeCustomModelRateEntries(
   for (const item of entries) {
     if (!item || typeof item !== 'object') continue
     const effort = normalizeThinkingEffort(item.effort)
-    const key = buildCustomModelRateKey(item.modelName, effort)
+    const preservedRawKey =
+      typeof item.rawKey === 'string' && item.rawKey.trim() ? item.rawKey.trim() : ''
+    const key = preservedRawKey || buildCustomModelRateKey(item.modelName, effort)
     if (!key) continue
     const input = parseNonNegFinite(item.input)
     const output = parseNonNegFinite(item.output)
@@ -433,7 +438,8 @@ export function serializeCustomModelRateEntries(
     normalized.delete(mapKey)
     normalized.set(mapKey, {
       key,
-      modelName: baseModel,
+      rawKey: key,
+      modelName: baseModel || key,
       effort,
       input,
       cached,
