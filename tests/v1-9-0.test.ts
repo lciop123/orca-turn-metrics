@@ -1008,7 +1008,7 @@ test('v1.9.0 Deliverable 4: manifest version 1.9.0, zero new capabilities, hones
   const manifest = JSON.parse(fs.readFileSync(path.join(repoDir, 'orca-plugin.json'), 'utf8'))
   const pkg = JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8'))
 
-  assert.match(manifest.version, /^1\.(?:9|10|11|12)\.\d+$/)
+  assert.match(manifest.version, /^1\.(?:9|10|11|12|13)\.\d+$/)
   assert.equal(pkg.version, manifest.version)
   assert.deepEqual(
     (manifest.capabilities || []).map((c: any) => c.kind),

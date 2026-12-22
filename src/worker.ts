@@ -1,10 +1,14 @@
-import { execFile } from 'node:child_process'
+import { execFile, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
-import { collectAllSessions } from './adapters/index.ts'
+import { collectAllSessionsAsync, hydrateCompactedSession } from './adapters/index.ts'
+import {
+  PERSISTENT_SESSION_CACHE_STORAGE_KEY,
+  persistentSessionCache
+} from './session-cache.ts'
 import {
   defaultHomeDir,
   normFsPath,
@@ -352,10 +356,12 @@ export default function activate(orca: OrcaWorkerApi): void {
   let lastBarSig = ''
   let lastBarText = ''
   let lastBarErrorLog = ''
+  let lastBroadcastSig = ''
   let lastEventWorkspaceId: string | null = null
   let lastEventFocusedHint: FocusedSessionHint | null = null
   const lastEventSessionByWorkspace = new Map<string, { sessionId: string; source: AgentSource | null }>()
   const pendingPings = new Map<string, () => void>()
+  const activeChildProcs = new Set<ChildProcess>()
   const runtimeTracker = new ActiveRuntimeTracker()
   let lastHostWorkingKeys = new Set<string>()
   let lastHostExplicitDoneKeys = new Set<string>()
@@ -377,11 +383,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   let stopped = false
   let refreshing = false
   let pendingRefresh = false
+  let pendingFullHydrate = false
   let inFlightRefresh: Promise<MetricsStatePayload> | null = null
   let pollTimer: ReturnType<typeof setTimeout> | null = null
   let statusBarTickTimer: ReturnType<typeof setTimeout> | null = null
   let debounceTimer: ReturnType<typeof setTimeout> | null = null
   let pendingTimer: ReturnType<typeof setTimeout> | null = null
+  let stage2Timer: ReturnType<typeof setImmediate> | null = null
+  let cacheFlushTimer: ReturnType<typeof setTimeout> | null = null
+  let lastKeepFullTurnKeys = new Set<string>()
 
   const subs: Disposable[] = []
 
@@ -484,7 +494,46 @@ export default function activate(orca: OrcaWorkerApi): void {
       return false
     }
   }
-  const initialStorageReady = Promise.all([syncCollapsedSections(), syncValueDisplayMode()])
+  const syncPersistentSessionCache = async (): Promise<boolean> => {
+    if (stopped) return false
+    if (!orca.storage || typeof orca.storage.get !== 'function') return false
+    try {
+      const stored = await orca.storage.get(PERSISTENT_SESSION_CACHE_STORAGE_KEY)
+      if (stopped) return false
+      return persistentSessionCache.loadFromStorage(stored)
+    } catch {
+      return false
+    }
+  }
+
+  const schedulePersistentCacheFlush = (keepFullKeys?: ReadonlySet<string>): void => {
+    if (keepFullKeys && keepFullKeys.size > 0) {
+      lastKeepFullTurnKeys = new Set(keepFullKeys)
+    }
+    if (stopped || !persistentSessionCache.isDirty()) return
+    if (!orca.storage || typeof orca.storage.set !== 'function') return
+    if (cacheFlushTimer) return
+    cacheFlushTimer = setTimeout(() => {
+      cacheFlushTimer = null
+      if (stopped || !persistentSessionCache.isDirty()) return
+      try {
+        const blob = persistentSessionCache.serializeForStorage(lastKeepFullTurnKeys)
+        persistentSessionCache.markClean()
+        void orca.storage.set(PERSISTENT_SESSION_CACHE_STORAGE_KEY, blob).catch(() => {
+          /* best-effort cache persistence */
+        })
+      } catch {
+        /* ignore serialization errors */
+      }
+    }, 3_000)
+    cacheFlushTimer.unref?.()
+  }
+
+  const initialStorageReady = Promise.all([
+    syncCollapsedSections(),
+    syncValueDisplayMode(),
+    syncPersistentSessionCache()
+  ])
 
   const buildPriorityLookupSpec = (params: {
     pinnedKey: string | null
@@ -803,19 +852,36 @@ export default function activate(orca: OrcaWorkerApi): void {
         lastKnownFocusedWorkspace = null
       }
 
-      if (orca.host.has('workspace.list')) {
-        const wsList = await orca.host.call('workspace.list', { includeStatus: false }).catch(() => null)
-        if (wsList?.workspaces && focusedWorkspace?.id) {
-          const match = wsList.workspaces.find((w) => w.id === focusedWorkspace?.id)
-          if (match) {
-            focusedWorkspace.path = match.path
-            if (!focusedWorkspace.name) focusedWorkspace.name = match.project || match.name
-            if (!focusedWorkspace.branch && match.branch) focusedWorkspace.branch = match.branch
-            const normMatchPath = normFsPath(match.path)
-            if (normMatchPath) {
-              const siblings = wsList.workspaces.filter((w) => normFsPath(w.path) === normMatchPath)
-              if (siblings.length > 1) isSharedPathWorkspace = true
-            }
+      const focusedWsId = focusedWorkspace?.id
+      const [wsList, ag, sl] = await Promise.all([
+        orca.host.has('workspace.list')
+          ? orca.host.call('workspace.list', { includeStatus: false }).catch(() => null)
+          : Promise.resolve(null),
+        orca.host.has('agents.list')
+          ? orca.host
+              .call('agents.list', focusedWsId ? { workspaceId: focusedWsId } : undefined)
+              .catch(() => null)
+          : Promise.resolve(null),
+        orca.host.has('agent.listSessions')
+          ? orca.host
+              .call(
+                'agent.listSessions',
+                focusedWsId ? { workspaceId: focusedWsId, limit: 30 } : { limit: 30 }
+              )
+              .catch(() => null)
+          : Promise.resolve(null)
+      ])
+
+      if (wsList?.workspaces && focusedWorkspace?.id) {
+        const match = wsList.workspaces.find((w) => w.id === focusedWorkspace?.id)
+        if (match) {
+          focusedWorkspace.path = match.path
+          if (!focusedWorkspace.name) focusedWorkspace.name = match.project || match.name
+          if (!focusedWorkspace.branch && match.branch) focusedWorkspace.branch = match.branch
+          const normMatchPath = normFsPath(match.path)
+          if (normMatchPath) {
+            const siblings = wsList.workspaces.filter((w) => normFsPath(w.path) === normMatchPath)
+            if (siblings.length > 1) isSharedPathWorkspace = true
           }
         }
       }
@@ -829,61 +895,48 @@ export default function activate(orca: OrcaWorkerApi): void {
         }
       }
 
-      if (orca.host.has('agents.list')) {
-        const ag = await orca.host
-          .call('agents.list', focusedWorkspace?.id ? { workspaceId: focusedWorkspace.id } : undefined)
-          .catch(() => null)
-        for (const a of ag?.agents || []) {
-          const agentWsId = typeof (a as any).workspaceId === 'string' ? (a as any).workspaceId : undefined
-          if (focusedWorkspace?.id && agentWsId && !sameOrcaWorkspace(agentWsId, focusedWorkspace.id)) {
-            continue
-          }
-          const agentRaw =
-            typeof (a as any).agent === 'string'
-              ? (a as any).agent
-              : typeof (a as any).provider === 'string'
-                ? (a as any).provider
-                : undefined
-          rawAgents.push({
-            terminalId: a.terminalId,
-            sessionId: a.sessionId,
-            state: a.state,
-            rawAgent: agentRaw?.trim() || undefined,
-            source: normalizeAgentHint(agentRaw)
-          })
+      for (const a of ag?.agents || []) {
+        const agentWsId = typeof (a as any).workspaceId === 'string' ? (a as any).workspaceId : undefined
+        if (focusedWorkspace?.id && agentWsId && !sameOrcaWorkspace(agentWsId, focusedWorkspace.id)) {
+          continue
         }
+        const agentRaw =
+          typeof (a as any).agent === 'string'
+            ? (a as any).agent
+            : typeof (a as any).provider === 'string'
+              ? (a as any).provider
+              : undefined
+        rawAgents.push({
+          terminalId: a.terminalId,
+          sessionId: a.sessionId,
+          state: a.state,
+          rawAgent: agentRaw?.trim() || undefined,
+          source: normalizeAgentHint(agentRaw)
+        })
       }
 
-      if (orca.host.has('agent.listSessions')) {
-        const sl = await orca.host
-          .call(
-            'agent.listSessions',
-            focusedWorkspace?.id ? { workspaceId: focusedWorkspace.id, limit: 30 } : { limit: 30 }
-          )
-          .catch(() => null)
-        for (const s of sl?.sessions || []) {
-          const inFocused =
-            !focusedWorkspace?.id ||
-            !s.workspaceId ||
-            sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)
-          const inExplicitFocusedWs = Boolean(
-            focusedWorkspace?.id && s.workspaceId && sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)
-          )
-          const sessAgentRaw =
-            typeof (s as any).agent === 'string'
-              ? (s as any).agent
-              : typeof (s as any).provider === 'string'
-                ? (s as any).provider
-                : undefined
-          rawRuntimeSessions.push({
-            sessionId: s.sessionId,
-            inFocused,
-            inExplicitFocusedWs,
-            running: Boolean(s.running),
-            rawAgent: sessAgentRaw?.trim() || undefined,
-            source: normalizeAgentHint(sessAgentRaw)
-          })
-        }
+      for (const s of sl?.sessions || []) {
+        const inFocused =
+          !focusedWorkspace?.id ||
+          !s.workspaceId ||
+          sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)
+        const inExplicitFocusedWs = Boolean(
+          focusedWorkspace?.id && s.workspaceId && sameOrcaWorkspace(s.workspaceId, focusedWorkspace.id)
+        )
+        const sessAgentRaw =
+          typeof (s as any).agent === 'string'
+            ? (s as any).agent
+            : typeof (s as any).provider === 'string'
+              ? (s as any).provider
+              : undefined
+        rawRuntimeSessions.push({
+          sessionId: s.sessionId,
+          inFocused,
+          inExplicitFocusedWs,
+          running: Boolean(s.running),
+          rawAgent: sessAgentRaw?.trim() || undefined,
+          source: normalizeAgentHint(sessAgentRaw)
+        })
       }
     } catch {
       /* host queries are best-effort */
@@ -1101,9 +1154,15 @@ export default function activate(orca: OrcaWorkerApi): void {
   const openSidebarPanel = async (): Promise<void> => {
     const runOrca = (bin: string, args: string[]) =>
       new Promise<{ ok: boolean; stdout: string }>((resolve) => {
-        execFile(bin, args, { timeout: 5000 }, (err, stdout) => {
+        if (stopped) {
+          resolve({ ok: false, stdout: '' })
+          return
+        }
+        const child = execFile(bin, args, { timeout: 5000 }, (err, stdout) => {
+          activeChildProcs.delete(child)
           resolve({ ok: !err, stdout: String(stdout || '') })
         })
+        activeChildProcs.add(child)
       })
 
     if (cachedOpenTarget) {
@@ -1305,8 +1364,46 @@ export default function activate(orca: OrcaWorkerApi): void {
     statusBarTickTimer.unref?.()
   }
 
-  let broadcastState = (state: MetricsStatePayload): void => {
+  const computeBroadcastSig = (state: MetricsStatePayload): string => {
+    const lr = state.liveRuntime
+    const ch = state.cacheHealth
+    return JSON.stringify({
+      focusedWorkspace: state.focusedWorkspace,
+      config: state.config,
+      resolvedLanguage: state.resolvedLanguage,
+      selectedKey: state.selectedKey,
+      pinnedKey: state.pinnedKey,
+      followMode: state.followMode,
+      focusedAgent: state.focusedAgent,
+      active: state.active,
+      activeCost: state.activeCost,
+      liveRuntime: lr
+        ? {
+            ...lr,
+            activeTurnElapsedMs: lr.active ? null : lr.activeTurnElapsedMs,
+            sessionActiveRuntimeMs: lr.active ? null : lr.sessionActiveRuntimeMs
+          }
+        : null,
+      cacheHealth: ch
+        ? {
+            ...ch,
+            remainingMs: null,
+            idleMs: null
+          }
+        : null,
+      sessions: state.sessions,
+      collapsedSections: state.collapsedSections,
+      valueDisplayMode: state.valueDisplayMode,
+      statusBarText: state.statusBarText,
+      statusBarTone: state.statusBarTone
+    })
+  }
+
+  let broadcastState = (state: MetricsStatePayload, force = false): void => {
     if (stopped) return
+    const sig = computeBroadcastSig(state)
+    if (!force && sig === lastBroadcastSig) return
+    lastBroadcastSig = sig
     const payload = cleanJson(state)
     orca.panels.post('metrics.updated', payload as any)
   }
@@ -1368,13 +1465,38 @@ export default function activate(orca: OrcaWorkerApi): void {
     lastState = nextState
     pushStatusBar(nextState)
     syncStatusBarTickTimer()
-    broadcastState(nextState)
+    broadcastState(nextState, true)
     return nextState
   }
 
-  const refresh = async (): Promise<MetricsStatePayload> => {
+  const resolveFocusedColdStartSources = (
+    priorityLookup: PriorityLookupSpec,
+    effectiveHint: FocusedSessionHint | null,
+    activeTabProvider: string | null | undefined
+  ): AgentSource[] => {
+    const picked = new Set<AgentSource>()
+    const add = (src?: AgentSource | null) => {
+      if (src && config.enabledSources[src] !== false) picked.add(src)
+    }
+    if (pinnedKey) {
+      const idx = pinnedKey.indexOf(':')
+      if (idx > 0) add(normalizeAgentHint(pinnedKey.slice(0, idx)))
+    }
+    add(normalizeAgentHint(effectiveHint?.agent))
+    add(normalizeAgentHint(activeTabProvider))
+    for (const src of Object.keys(priorityLookup.exactOnlyBySource || {}) as AgentSource[]) {
+      if (priorityLookup.exactOnlyBySource?.[src]?.length) add(src)
+    }
+    for (const src of Object.keys(priorityLookup.bySource || {}) as AgentSource[]) {
+      if (priorityLookup.bySource?.[src]?.length) add(src)
+    }
+    return [...picked]
+  }
+
+  const refresh = async (opts?: { fullHydrate?: boolean }): Promise<MetricsStatePayload> => {
     if (refreshing) {
       pendingRefresh = true
+      if (opts?.fullHydrate) pendingFullHydrate = true
       if (lastState) return lastState
       if (inFlightRefresh) return inFlightRefresh
     }
@@ -1382,6 +1504,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const run = (async (): Promise<MetricsStatePayload> => {
       try {
         await Promise.all([initialSettingsReady, initialStorageReady])
+        if (stopped && lastState) return lastState
         const domainIndex = loadOrcaDomainIndex(homeDir)
         const {
           focusedWorkspace,
@@ -1398,6 +1521,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           workingEntries,
           isSharedPathWorkspace
         } = await resolveHostContext(domainIndex)
+        if (stopped && lastState) return lastState
 
         const domainMatch = resolveWorkspaceDomainMatch(focusedWorkspace?.id, domainIndex)
         const strictWorkspaceIsolation =
@@ -1422,50 +1546,49 @@ export default function activate(orca: OrcaWorkerApi): void {
           workingEntries
         })
 
-        const scanNowMs = Date.now()
-        const hostWorkingKeys = new Set<string>()
-        const hostExplicitDoneKeys = new Set<string>()
-        const hasAgentsHost = orca.host.has('agents.list')
-        const sessions = collectAllSessions(config, homeDir, 24, priorityLookup).map((s) => {
-          const lastAct = Math.max(
-            s.updatedAt || 0,
-            s.latestTurn?.endedAt || 0,
-            s.latestTurn?.startedAt || 0
-          )
-          const ageMs = lastAct > 0 ? Math.max(0, scanNowMs - lastAct) : Number.POSITIVE_INFINITY
-          // Host-confirmed `state === 'working'` in the scoped workspace is authoritative regardless of
-          // prior log file age (e.g., resuming a session after >120s idle before the new turn flushes).
-          const hostWorking = matchesScopedSessionIdSet(s, workingPrefixes)
-          const hostExplicitDone =
-            !hostWorking && matchesScopedSessionIdSet(s, idleAgentPrefixes)
-          // Attached tab runtime flags (`agent.listSessions` running:true) stay gated by recency and
-          // NEVER drive the live runtime stopwatch (only explicit host `working` does).
-          const hostRuntimeActive =
-            !hostExplicitDone &&
-            ageMs < HOST_RUNTIME_MAX_STALE_MS &&
-            matchesScopedSessionIdSet(s, runtimeSessionPrefixes)
-          if (hostWorking) {
-            hostWorkingKeys.add(s.key)
-          } else if (hostExplicitDone) {
-            hostExplicitDoneKeys.add(s.key)
-          }
-          return {
-            ...s,
-            running: hostExplicitDone ? false : s.running || hostWorking || hostRuntimeActive
-          }
-        })
-        lastHostWorkingKeys = hostWorkingKeys
-        lastHostExplicitDoneKeys = hostExplicitDoneKeys
-        const transientGraceMs = hasAgentsHost ? 3_500 : 0
-        runtimeTracker.pruneInactive(hostWorkingKeys, {
-          explicitDoneKeys: hostExplicitDoneKeys,
-          nowMs: scanNowMs,
-          graceMs: transientGraceMs
-        })
-        sessions.sort((a, b) => {
-          if (a.running !== b.running) return a.running ? -1 : 1
-          return b.updatedAt - a.updatedAt
-        })
+        const focusedSources =
+          !lastState && !opts?.fullHydrate
+            ? resolveFocusedColdStartSources(
+                priorityLookup,
+                effectivePriorityHint,
+                domainMatch.activeTabProvider
+              )
+            : []
+        const useStage1FastPath = focusedSources.length > 0 && focusedSources.length <= 2
+
+        const annotateSessions = (rawList: SessionMetrics[], scanNowMs: number) => {
+          const hostWorkingKeys = new Set<string>()
+          const hostExplicitDoneKeys = new Set<string>()
+          const annotated = rawList.map((s) => {
+            const lastAct = Math.max(
+              s.updatedAt || 0,
+              s.latestTurn?.endedAt || 0,
+              s.latestTurn?.startedAt || 0
+            )
+            const ageMs = lastAct > 0 ? Math.max(0, scanNowMs - lastAct) : Number.POSITIVE_INFINITY
+            const hostWorking = matchesScopedSessionIdSet(s, workingPrefixes)
+            const hostExplicitDone =
+              !hostWorking && matchesScopedSessionIdSet(s, idleAgentPrefixes)
+            const hostRuntimeActive =
+              !hostExplicitDone &&
+              ageMs < HOST_RUNTIME_MAX_STALE_MS &&
+              matchesScopedSessionIdSet(s, runtimeSessionPrefixes)
+            if (hostWorking) {
+              hostWorkingKeys.add(s.key)
+            } else if (hostExplicitDone) {
+              hostExplicitDoneKeys.add(s.key)
+            }
+            return {
+              ...s,
+              running: hostExplicitDone ? false : s.running || hostWorking || hostRuntimeActive
+            }
+          })
+          annotated.sort((a, b) => {
+            if (a.running !== b.running) return a.running ? -1 : 1
+            return b.updatedAt - a.updatedAt
+          })
+          return { annotated, hostWorkingKeys, hostExplicitDoneKeys }
+        }
 
         const focusScopeOpts = {
           focusedPath: focusedWorkspace?.path,
@@ -1476,7 +1599,7 @@ export default function activate(orca: OrcaWorkerApi): void {
           otherWorkspaceNativeIds: domainMatch.otherWorkspaceNativeIds,
           strictWorkspaceIsolation
         }
-        const { session: active, followMode, focusedAgent } = pickActiveSession(sessions, {
+        const pickOpts = {
           pinnedKey,
           ...focusScopeOpts,
           hasFocusedWorkspace: Boolean(focusedWorkspace?.id || focusedWorkspace?.path),
@@ -1491,7 +1614,85 @@ export default function activate(orca: OrcaWorkerApi): void {
           knownProviderByVariant,
           lastEventSessionId,
           lastEventSource: lastEventEntry?.source ?? null
+        }
+
+        let didStage1Only = false
+        let scanNowMs = Date.now()
+        let rawSessions = await collectAllSessionsAsync(
+          config,
+          homeDir,
+          useStage1FastPath ? 4 : 24,
+          priorityLookup,
+          30 * 86_400_000,
+          {
+            sources: useStage1FastPath ? focusedSources : undefined,
+            isCancelled: () => stopped,
+            yieldEveryMs: 12
+          }
+        )
+        if (stopped && lastState) return lastState
+
+        let { annotated: sessions, hostWorkingKeys, hostExplicitDoneKeys } = annotateSessions(
+          rawSessions,
+          scanNowMs
+        )
+        let picked = pickActiveSession(sessions, pickOpts)
+
+        if (useStage1FastPath) {
+          if (picked.session) {
+            didStage1Only = true
+          } else {
+            // Focused source had no active session yet: fall through to full scan so Recent Sessions
+            // and cross-adapter isolation states are populated immediately.
+            scanNowMs = Date.now()
+            rawSessions = await collectAllSessionsAsync(
+              config,
+              homeDir,
+              24,
+              priorityLookup,
+              30 * 86_400_000,
+              {
+                isCancelled: () => stopped,
+                yieldEveryMs: 12
+              }
+            )
+            if (stopped && lastState) return lastState
+            const fullAnnotated = annotateSessions(rawSessions, scanNowMs)
+            sessions = fullAnnotated.annotated
+            hostWorkingKeys = fullAnnotated.hostWorkingKeys
+            hostExplicitDoneKeys = fullAnnotated.hostExplicitDoneKeys
+            picked = pickActiveSession(sessions, pickOpts)
+          }
+        }
+
+        let { session: active } = picked
+        const { followMode, focusedAgent } = picked
+
+        // On-demand full-turn hydration when an old compacted cached session is focused/pinned
+        if (
+          active &&
+          persistentSessionCache.isSessionCompacted(active.key) &&
+          active.turns.length < Math.min(30, active.turnCount)
+        ) {
+          const hydrated = hydrateCompactedSession(config, homeDir, active)
+          if (hydrated) {
+            hydrated.running = active.running
+            active = hydrated
+            const idx = sessions.findIndex((s) => s.key === hydrated.key)
+            if (idx >= 0) sessions[idx] = hydrated
+          }
+        }
+
+        const hasAgentsHost = orca.host.has('agents.list')
+        lastHostWorkingKeys = hostWorkingKeys
+        lastHostExplicitDoneKeys = hostExplicitDoneKeys
+        const transientGraceMs = hasAgentsHost ? 3_500 : 0
+        runtimeTracker.pruneInactive(hostWorkingKeys, {
+          explicitDoneKeys: hostExplicitDoneKeys,
+          nowMs: scanNowMs,
+          graceMs: transientGraceMs
         })
+
         const orderedSessions = orderSessionsForDisplay(sessions, focusScopeOpts)
         let displaySessions = orderedSessions.slice(0, 24)
         if (active && !displaySessions.some((s) => s.key === active.key)) {
@@ -1554,16 +1755,26 @@ export default function activate(orca: OrcaWorkerApi): void {
         pushStatusBar(state)
         syncStatusBarTickTimer()
         broadcastState(state)
+        schedulePersistentCacheFlush(new Set(displaySessions.map((s) => s.key)))
+        if (didStage1Only && !stopped) {
+          if (stage2Timer) clearImmediate(stage2Timer)
+          stage2Timer = setImmediate(() => {
+            stage2Timer = null
+            if (!stopped) void refresh({ fullHydrate: true })
+          })
+        }
         return state
       } finally {
         refreshing = false
         inFlightRefresh = null
         if (pendingRefresh && !stopped) {
           pendingRefresh = false
+          const needFull = pendingFullHydrate
+          pendingFullHydrate = false
           if (pendingTimer) clearTimeout(pendingTimer)
           pendingTimer = setTimeout(() => {
             pendingTimer = null
-            if (!stopped) void refresh()
+            if (!stopped) void refresh(needFull ? { fullHydrate: true } : undefined)
           }, 250)
           pendingTimer.unref?.()
         } else if (!stopped) {
@@ -1603,26 +1814,28 @@ export default function activate(orca: OrcaWorkerApi): void {
     const projects: KnownProjectInfo[] = []
     const workspaces: KnownWorkspaceInfo[] = []
     try {
-      if (orca.host.has('project.list')) {
-        const res = await orca.host.call('project.list').catch(() => null)
-        for (const p of res?.projects || []) {
-          if (p?.id && p?.name) {
-            projects.push({ id: p.id, name: p.name, path: p.path || undefined })
-          }
+      const [projRes, wsRes] = await Promise.all([
+        orca.host.has('project.list')
+          ? orca.host.call('project.list').catch(() => null)
+          : Promise.resolve(null),
+        orca.host.has('workspace.list')
+          ? orca.host.call('workspace.list', { includeStatus: false }).catch(() => null)
+          : Promise.resolve(null)
+      ])
+      for (const p of projRes?.projects || []) {
+        if (p?.id && p?.name) {
+          projects.push({ id: p.id, name: p.name, path: p.path || undefined })
         }
       }
-      if (orca.host.has('workspace.list')) {
-        const res = await orca.host.call('workspace.list', { includeStatus: false }).catch(() => null)
-        for (const w of res?.workspaces || []) {
-          if (w?.id) {
-            workspaces.push({
-              id: w.id,
-              name: w.name || undefined,
-              path: w.path || undefined,
-              projectId: w.projectId ?? null,
-              projectName: w.project ?? null
-            })
-          }
+      for (const w of wsRes?.workspaces || []) {
+        if (w?.id) {
+          workspaces.push({
+            id: w.id,
+            name: w.name || undefined,
+            path: w.path || undefined,
+            projectId: w.projectId ?? null,
+            projectName: w.project ?? null
+          })
         }
       }
     } catch {
@@ -1641,18 +1854,32 @@ export default function activate(orca: OrcaWorkerApi): void {
     force = false,
     agentFilter: HistoryAgentFilter = 'all'
   ): Promise<UsageHistoryPayload> => {
-    await initialSettingsReady
+    await Promise.all([initialSettingsReady, initialStorageReady])
     await latestSettingsSync
     const now = Date.now()
     if (force || !historyCache || now - historyCache.fetchedAt > 60_000) {
-      const scanned = collectAllSessions(
+      const scanned = await collectAllSessionsAsync(
         config,
         homeDir,
         HISTORY_PER_SOURCE_SESSION_CAP,
         [],
-        (HISTORY_SCAN_WINDOW_DAYS + 1) * 86_400_000
+        (HISTORY_SCAN_WINDOW_DAYS + 1) * 86_400_000,
+        {
+          isCancelled: () => stopped,
+          yieldEveryMs: 12
+        }
       )
-      historyCache = { fetchedAt: now, sessions: scanned }
+      if (!stopped) {
+        historyCache = { fetchedAt: now, sessions: scanned }
+        schedulePersistentCacheFlush()
+      } else {
+        return buildUsageHistory([], range, now, undefined, {
+          scanWindowDays: HISTORY_SCAN_WINDOW_DAYS,
+          perSourceSessionCap: HISTORY_PER_SOURCE_SESSION_CAP,
+          agentFilter,
+          customRates: getCustomRatesFor(config.customModelRates)
+        })
+      }
     }
     const merged = lastState?.sessions?.length
       ? [...historyCache.sessions, ...lastState.sessions]
@@ -1808,6 +2035,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     const rec = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
     switch (name) {
       case 'getState': {
+        const incomingLocale = typeof rec.hostLocale === 'string' ? rec.hostLocale.trim() : ''
+        if (incomingLocale && incomingLocale !== lastHostLocale) {
+          const prevLang = getResolvedLanguage()
+          lastHostLocale = incomingLocale
+          popover.broadcast('locale.host', { locale: incomingLocale })
+          if (lastState && config.language === 'auto' && getResolvedLanguage() !== prevLang) {
+            applyConfigToLastState()
+          }
+        }
         if (!lastState) return cleanJson(await refresh())
         if (
           (lastState.active?.running || lastState.active?.latestTurn?.live) &&
@@ -1882,7 +2118,7 @@ export default function activate(orca: OrcaWorkerApi): void {
             }
             pushStatusBar(lastState)
             syncStatusBarTickTimer()
-            broadcastState(lastState)
+            broadcastState(lastState, true)
           } else {
             lastState = { ...lastState, pinnedKey }
           }
@@ -2166,8 +2402,11 @@ export default function activate(orca: OrcaWorkerApi): void {
     onFallbackToSidebar: openSidebarPanel
   })
 
-  broadcastState = (state: MetricsStatePayload): void => {
+  broadcastState = (state: MetricsStatePayload, force = false): void => {
     if (stopped) return
+    const sig = computeBroadcastSig(state)
+    if (!force && sig === lastBroadcastSig) return
+    lastBroadcastSig = sig
     const payload = cleanJson(state)
     orca.panels.post('metrics.updated', payload as any)
     popover.broadcast('metrics.updated', payload)
@@ -2348,11 +2587,24 @@ export default function activate(orca: OrcaWorkerApi): void {
     stopStatusBarTickTimer()
     if (debounceTimer) clearTimeout(debounceTimer)
     if (pendingTimer) clearTimeout(pendingTimer)
+    if (stage2Timer) clearImmediate(stage2Timer)
+    if (cacheFlushTimer) clearTimeout(cacheFlushTimer)
     pollTimer = null
     debounceTimer = null
     pendingTimer = null
+    stage2Timer = null
+    cacheFlushTimer = null
+    for (const child of activeChildProcs) {
+      try {
+        child.kill()
+      } catch {
+        /* ignore */
+      }
+    }
+    activeChildProcs.clear()
     pendingPings.clear()
     runtimeTracker.clear()
+    persistentSessionCache.clear()
     lastHostWorkingKeys = new Set<string>()
     lastHostExplicitDoneKeys = new Set<string>()
     lastKnownFocusedWorkspace = null

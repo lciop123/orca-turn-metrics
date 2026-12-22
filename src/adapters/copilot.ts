@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { toLocalDateKey, type SessionMetrics } from '../protocol.ts'
+import { persistentSessionCache } from '../session-cache.ts'
 import {
   DirectoryDiscoveryCache,
   FILE_UUID_RE,
@@ -50,10 +51,11 @@ interface CopilotCacheEntry {
   openTurnStartMs: number
   openTurnActivityMs: number
   openTurnIndex: number
+  compacted?: boolean
   session: SessionMetrics | null
 }
 
-const copilotCache = new LruCache<string, CopilotCacheEntry>(150)
+const copilotCache = new LruCache<string, CopilotCacheEntry>(512)
 const copilotDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const copilotInternalIdIndex = new InternalFileIdIndex(2048)
 
@@ -347,15 +349,20 @@ function isCopilotOpenTurnFresh(
   )
 }
 
-export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetrics | null {
+export function parseCopilotFile(
+  filePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
   const st = statSafe(filePath)
   if (!st || !st.isFile() || st.size <= 0) return null
   const wsPath = path.join(path.dirname(filePath), 'workspace.yaml')
   const wsSt = statSafe(wsPath)
-  const sig = `${st.size}:${Math.round(st.mtimeMs)}:${wsSt?.size || 0}:${Math.round(wsSt?.mtimeMs || 0)}`
+  const auxSig = `${wsSt?.size || 0}:${Math.round(wsSt?.mtimeMs || 0)}`
+  const sig = `${st.size}:${Math.round(st.mtimeMs)}:${auxSig}`
   const nowMs = Date.now()
   const hit = copilotCache.get(filePath)
-  if (hit && hit.sig === sig) {
+  if (hit && hit.sig === sig && !(opts?.requireFullTurns && hit.compacted)) {
     if (!hit.session) return null
     const logOpen = isCopilotOpenTurnFresh(hit.openTurnStartMs, hit.openTurnActivityMs, nowMs)
     const copy = cloneSessionMetrics(hit.session, nowMs - hit.session.updatedAt < 8000 || logOpen)!
@@ -368,6 +375,31 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
       delete copy.openTurnIndex
     }
     return copy
+  }
+
+  if (!hit || (opts?.requireFullTurns && hit.compacted)) {
+    const pHit = persistentSessionCache.get('copilot', filePath, st.size, st.mtimeMs, auxSig, {
+      requireFullTurns: opts?.requireFullTurns
+    })
+    if (pHit.hit) {
+      const running = pHit.session ? nowMs - pHit.session.updatedAt < 8000 : false
+      const session = pHit.session ? cloneSessionMetrics(pHit.session, running) : null
+      copilotCache.set(filePath, {
+        sig,
+        openTurnStartMs: 0,
+        openTurnActivityMs: 0,
+        openTurnIndex: 0,
+        compacted: pHit.compacted,
+        session: pHit.session ? cloneSessionMetrics(pHit.session, false) : null
+      })
+      if (session) {
+        copilotInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
+        for (const a of session.sessionIdAliases || []) {
+          copilotInternalIdIndex.set(a.toLowerCase(), filePath)
+        }
+      }
+      return session
+    }
   }
 
   let raw = ''
@@ -1048,8 +1080,13 @@ export function parseCopilotFile(filePath: string, mtimeMs: number): SessionMetr
     openTurnStartMs,
     openTurnActivityMs,
     openTurnIndex,
+    compacted: false,
     session
   })
+  const latestFileMtime = Math.max(st.mtimeMs, wsSt?.mtimeMs || 0)
+  if (nowMs - latestFileMtime >= 10_000) {
+    persistentSessionCache.set('copilot', filePath, st.size, st.mtimeMs, auxSig, session, nowMs)
+  }
   if (session) {
     copilotInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
     for (const a of session.sessionIdAliases || []) {

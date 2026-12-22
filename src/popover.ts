@@ -843,8 +843,14 @@ export function createPopoverController(options: {
       launchSeq++
       lastOpenedAt = 0
       lastClosedAt = Date.now()
-      broadcast('popover.close', { ts: Date.now() })
-      await new Promise((r) => setTimeout(r, 120))
+      const hadClients = sseClients.size > 0
+      if (hadClients) {
+        broadcast('popover.close', { ts: Date.now() })
+        await new Promise<void>((r) => {
+          const t = setTimeout(r, 120)
+          t.unref?.()
+        })
+      }
       for (const res of sseClients) {
         try {
           res.end()

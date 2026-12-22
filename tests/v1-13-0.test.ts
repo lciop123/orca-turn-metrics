@@ -1,0 +1,1215 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import { createRequire } from 'node:module'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
+import {
+  clearAntigravityCache,
+  scanAntigravitySessions
+} from '../src/adapters/antigravity.ts'
+import { clearClaudeCache, parseClaudeFile } from '../src/adapters/claude.ts'
+import { clearCodexCache, parseCodexFile } from '../src/adapters/codex.ts'
+import {
+  IncrementalJsonlCache,
+  parseItemsCooperatively
+} from '../src/adapters/common.ts'
+import { clearDshCache } from '../src/adapters/dsh.ts'
+import {
+  clearExtraAgentsCache,
+  parseKimiStateFile
+} from '../src/adapters/extra-agents.ts'
+import { collectAllSessionsAsync } from '../src/adapters/index.ts'
+import { clearOpenCodeCache, scanOpenCodeSessions } from '../src/adapters/opencode.ts'
+import { clearZcodeCache, scanZcodeSessions } from '../src/adapters/zcode.ts'
+import { createPopoverController } from '../src/popover.ts'
+import type { MetricsStatePayload, PluginConfig, SessionMetrics } from '../src/protocol.ts'
+import {
+  PERSISTENT_SESSION_CACHE_STORAGE_KEY,
+  PERSISTENT_SESSION_CACHE_VERSION,
+  PersistentSessionCache,
+  persistentSessionCache
+} from '../src/session-cache.ts'
+import activate, { deactivate } from '../src/worker.ts'
+
+const req = createRequire(import.meta.url)
+const REPO_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const CJK_RE = /[\u3400-\u9FFF\uF900-\uFAFF]/
+
+async function withTempDir(fn: (dir: string) => Promise<void> | void): Promise<void> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'orca-tm-v113-'))
+  try {
+    await fn(dir)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+function makeAllDisabledSettings(enable: string[] = []): Record<string, unknown> {
+  const map: Record<string, unknown> = {
+    enableAntigravity: false,
+    enableClaude: false,
+    enableCodex: false,
+    enableOpenCode: false,
+    enableGemini: false,
+    enablePi: false,
+    enableHermes: false,
+    enableDsh: false,
+    enableZcode: false,
+    enableCopilot: false,
+    enableOmp: false,
+    enablePrimeAgent: false,
+    enableOpenClaw: false,
+    enableQoder: false,
+    enableKimi: false,
+    enableMuse: false,
+    enableDevin: false,
+    enableJcode: false,
+    enableDroid: false,
+    enableQwenCode: false
+  }
+  for (const key of enable) map[key] = true
+  return map
+}
+
+function makeSampleConfig(enabled: Partial<PluginConfig['enabledSources']> = {}): PluginConfig {
+  return {
+    clickOpenMode: 'sidebar',
+    defaultPanelTab: 'history',
+    popoverAutoClose: true,
+    tokenScope: 'session',
+    statusBarPreset: 'full',
+    statusBarSections: ['tokens', 'cache', 'reasoning', 'turns', 'ttft', 'speed', 'duration'],
+    panelTheme: 'auto',
+    language: 'en',
+    showAgentPrefix: false,
+    pollIntervalSec: 3,
+    enableCacheExpiryWarning: true,
+    cacheTtlMinutes: 0,
+    compactRecommendK: 120,
+    opencodeDbPath: '',
+    piSessionsPath: '',
+    hermesStatePath: '',
+    dshSessionsPath: '',
+    zcodeDbPath: '',
+    customModelRates: '',
+    enabledSources: {
+      antigravity: false,
+      claude: false,
+      codex: false,
+      opencode: false,
+      gemini: false,
+      pi: false,
+      hermes: false,
+      dsh: false,
+      zcode: false,
+      copilot: false,
+      omp: false,
+      'prime-agent': false,
+      openclaw: false,
+      qoder: false,
+      kimi: false,
+      muse: false,
+      devin: false,
+      jcode: false,
+      droid: false,
+      'qwen-code': false,
+      ...enabled
+    }
+  }
+}
+
+function makeClaudeTranscriptLines(sessionId: string, turns: number, startMs: number): string {
+  const lines: string[] = []
+  for (let i = 1; i <= turns; i++) {
+    const tUser = new Date(startMs + i * 20_000).toISOString()
+    const tAsst = new Date(startMs + i * 20_000 + 3_000).toISOString()
+    lines.push(
+      JSON.stringify({
+        type: 'user',
+        sessionId,
+        cwd: '/tmp/proj-v113',
+        timestamp: tUser,
+        message: { role: 'user', content: `Turn ${i} prompt` }
+      })
+    )
+    lines.push(
+      JSON.stringify({
+        type: 'assistant',
+        sessionId,
+        cwd: '/tmp/proj-v113',
+        timestamp: tAsst,
+        requestId: `req-${i}`,
+        message: {
+          id: `msg-${i}`,
+          model: 'claude-sonnet-4-5',
+          stop_reason: 'end_turn',
+          usage: {
+            input_tokens: 1000,
+            cache_read_input_tokens: 4000,
+            cache_creation_input_tokens: 200,
+            output_tokens: 300
+          }
+        }
+      })
+    )
+  }
+  return lines.join('\n') + '\n'
+}
+
+/* ============================================================================
+ * P0 #1: Antigravity Direct 2-Level Discovery
+ * ========================================================================== */
+
+test('v1.13.0 P0 #1: Antigravity 2-level discovery finds transcripts, ignores deep steps/scratch, and detects new convs & appends', async () => {
+  await withTempDir((homeDir) => {
+    clearAntigravityCache()
+    persistentSessionCache.clear()
+
+    const brainDir = path.join(homeDir, '.gemini', 'antigravity-cli', 'brain')
+    const conv1Logs = path.join(brainDir, 'conv-1', '.system_generated', 'logs')
+    const conv2Logs = path.join(brainDir, 'conv-2', '.system_generated', 'logs')
+    const deepNoise = path.join(brainDir, 'conv-1', '.system_generated', 'steps', '999', 'nested')
+    const scratchNoise = path.join(brainDir, 'conv-1', 'scratch', 'repo', 'deep')
+    fs.mkdirSync(conv1Logs, { recursive: true })
+    fs.mkdirSync(conv2Logs, { recursive: true })
+    fs.mkdirSync(deepNoise, { recursive: true })
+    fs.mkdirSync(scratchNoise, { recursive: true })
+
+    const nowIso = new Date(Date.now() - 30_000).toISOString()
+    const line1 =
+      JSON.stringify({ type: 'USER_INPUT', created_at: nowIso, content: 'Fix startup perf' }) +
+      '\n' +
+      JSON.stringify({
+        type: 'PLANNER_RESPONSE',
+        created_at: nowIso,
+        model: 'gemini-3-pro',
+        input_tokens: 1200,
+        cache_read_tokens: 8000,
+        output_tokens: 450
+      }) +
+      '\n'
+
+    // conv-1 has BOTH transcript_full.jsonl (preferred) and transcript.jsonl
+    fs.writeFileSync(path.join(conv1Logs, 'transcript.jsonl'), line1)
+    fs.writeFileSync(path.join(conv1Logs, 'transcript_full.jsonl'), line1)
+    // conv-2 has only transcript.jsonl
+    fs.writeFileSync(path.join(conv2Logs, 'transcript.jsonl'), line1)
+    // Deep decoy transcripts inside steps/ and scratch/ must NEVER be read or walked
+    fs.writeFileSync(path.join(deepNoise, 'transcript_full.jsonl'), line1)
+    fs.writeFileSync(path.join(scratchNoise, 'transcript_full.jsonl'), line1)
+
+    const readdirPaths: string[] = []
+    const origReaddir = fs.readdirSync
+    ;(fs as any).readdirSync = function (p: fs.PathLike, ...rest: unknown[]) {
+      readdirPaths.push(String(p))
+      return (origReaddir as any).call(this, p, ...rest)
+    }
+    try {
+      const first = scanAntigravitySessions(homeDir, 24)
+      assert.equal(first.length, 2)
+      assert.deepEqual(
+        first.map((s) => s.sessionId).sort(),
+        ['conv-1', 'conv-2']
+      )
+      // Must NOT recurse into .system_generated/steps or scratch!
+      assert.equal(
+        readdirPaths.some((p) => p.includes('steps') || p.includes('scratch')),
+        false,
+        `Antigravity 2-level scanner must not walk deep subdirs, walked: ${readdirPaths.join(', ')}`
+      )
+
+      // Warm scan: zero readdir calls on brainDir when unchanged
+      readdirPaths.length = 0
+      const warm = scanAntigravitySessions(homeDir, 24)
+      assert.equal(warm.length, 2)
+      assert.equal(readdirPaths.length, 0, 'Warm 2-level scan should perform 0 readdirSync when brainDir unchanged')
+
+      // Live append to conv-1 transcript_full.jsonl must be detected immediately on warm poll
+      const extraIso = new Date(Date.now() - 5_000).toISOString()
+      fs.appendFileSync(
+        path.join(conv1Logs, 'transcript_full.jsonl'),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: extraIso,
+          model: 'gemini-3-pro',
+          input_tokens: 300,
+          cache_read_tokens: 2000,
+          output_tokens: 150
+        }) + '\n'
+      )
+      const afterAppend = scanAntigravitySessions(homeDir, 24)
+      const c1 = afterAppend.find((s) => s.sessionId === 'conv-1')
+      assert.ok(c1)
+      assert.equal(c1.totals.output, 600)
+
+      // Brand-new conv-3 created empty first, then transcript arrives later (pendingConvDirs path)
+      const conv3Dir = path.join(brainDir, 'conv-3')
+      fs.mkdirSync(conv3Dir, { recursive: true })
+      const whilePending = scanAntigravitySessions(homeDir, 24)
+      assert.equal(whilePending.length, 2)
+
+      const conv3Logs = path.join(conv3Dir, '.system_generated', 'logs')
+      fs.mkdirSync(conv3Logs, { recursive: true })
+      fs.writeFileSync(path.join(conv3Logs, 'transcript_full.jsonl'), line1)
+      const afterConv3Ready = scanAntigravitySessions(homeDir, 24)
+      assert.equal(afterConv3Ready.length, 3)
+      assert.ok(afterConv3Ready.some((s) => s.sessionId === 'conv-3'))
+    } finally {
+      ;(fs as any).readdirSync = origReaddir
+      clearAntigravityCache()
+    }
+  })
+})
+
+/* ============================================================================
+ * P0 #2 & P1 #6: 512 LRU Cap, 64 Hot-State Pool & Large-File Boundary Fingerprint
+ * ========================================================================== */
+
+test('v1.13.0 P0 #2 & P1 #6: IncrementalJsonlCache keeps 512 results, caps hot state at 64, and verifies >64KB files via O(1) boundary fingerprint', async () => {
+  await withTempDir((dir) => {
+    let readCalls = 0
+    let bytesReadTotal = 0
+    const trackedReadSync: typeof fs.readSync = ((fd: number, buf: any, off: number, len: number, pos: number | null) => {
+      readCalls++
+      const n = fs.readSync(fd, buf, off, len, pos)
+      bytesReadTotal += Math.max(0, n)
+      return n
+    }) as typeof fs.readSync
+
+    const cache = new IncrementalJsonlCache<{ lines: number }, { lines: number }>({
+      maxEntries: 512,
+      maxHotStateEntries: 64,
+      createState: () => ({ lines: 0 }),
+      cloneState: (s) => ({ lines: s.lines }),
+      feedLine: (s) => {
+        s.lines += 1
+      },
+      buildResult: (s) => ({ lines: s.lines }),
+      readSync: trackedReadSync
+    })
+
+    // Create 180 small files (> old 150 cap, > 64 hot-state cap)
+    const files: string[] = []
+    for (let i = 0; i < 180; i++) {
+      const f = path.join(dir, `f-${i}.jsonl`)
+      fs.writeFileSync(f, `{"i":${i}}\n`)
+      files.push(f)
+      const st = fs.statSync(f)
+      const res = cache.parse(f, st.mtimeMs)
+      assert.equal(res?.lines, 1)
+    }
+
+    assert.equal(cache.size, 180, 'All 180 files must remain cached under 512 cap (no thrashing)')
+    assert.equal(cache.getHotStateCount(), 64, 'Mutable parse state must be bounded to 64 hottest files')
+
+    // Re-parsing all 180 unchanged files must be 100% hit with 0 disk reads
+    readCalls = 0
+    for (const f of files) {
+      const st = fs.statSync(f)
+      const res = cache.parse(f, st.mtimeMs)
+      assert.equal(res?.lines, 1)
+      assert.equal(cache.getLastReadMode(f), 'hit')
+    }
+    assert.equal(readCalls, 0)
+
+    // Appending to a demoted cold file (f-0) falls back cleanly to full parse & re-promotes
+    fs.appendFileSync(files[0], '{"i":999}\n')
+    const st0 = fs.statSync(files[0])
+    const res0 = cache.parse(files[0], st0.mtimeMs)
+    assert.equal(res0?.lines, 2)
+    assert.equal(cache.getLastReadMode(files[0]), 'full')
+
+    // Large file (> 64 KB) uses O(1) head+tail boundary fingerprint on append
+    const bigFile = path.join(dir, 'big.jsonl')
+    const pad = 'x'.repeat(2000)
+    let bigContent = ''
+    for (let i = 0; i < 60; i++) {
+      bigContent += JSON.stringify({ i, pad }) + '\n' // ~122 KB total
+    }
+    fs.writeFileSync(bigFile, bigContent)
+    const bigSt1 = fs.statSync(bigFile)
+    assert.ok(bigSt1.size > 100_000)
+    const bigRes1 = cache.parse(bigFile, bigSt1.mtimeMs)
+    assert.equal(bigRes1?.lines, 60)
+
+    // Append 1 small line -> incremental mode must read ONLY boundary (32 KB) + delta (~2 KB), NOT 122 KB!
+    readCalls = 0
+    bytesReadTotal = 0
+    fs.appendFileSync(bigFile, JSON.stringify({ i: 60, pad: 'delta' }) + '\n')
+    const bigSt2 = fs.statSync(bigFile)
+    const bigRes2 = cache.parse(bigFile, bigSt2.mtimeMs)
+    assert.equal(bigRes2?.lines, 61)
+    assert.equal(cache.getLastReadMode(bigFile), 'incremental')
+    assert.ok(
+      bytesReadTotal < 60_000,
+      `Expected O(1) boundary read (<60KB) on 122KB append, got ${bytesReadTotal} bytes`
+    )
+
+    // Tamper with head bytes while growing file -> must detect mismatch and fall back to 'full'
+    const buf = fs.readFileSync(bigFile)
+    buf[10] = buf[10] === 0x58 ? 0x59 : 0x58
+    fs.writeFileSync(bigFile, Buffer.concat([buf, Buffer.from('{"i":61}\n')]))
+    const bigSt3 = fs.statSync(bigFile)
+    const bigRes3 = cache.parse(bigFile, bigSt3.mtimeMs)
+    assert.equal(bigRes3?.lines, 62)
+    assert.equal(cache.getLastReadMode(bigFile), 'full')
+  })
+})
+
+/* ============================================================================
+ * P0 #3: Versioned Persistent Summary Cache + On-Demand Compaction Hydration
+ * ========================================================================== */
+
+test('v1.13.0 P0 #3: PersistentSessionCache validates version/sig/corruption and hydrates compacted turns on focus/pin', async () => {
+  await withTempDir(async (dir) => {
+    clearClaudeCache()
+    persistentSessionCache.clear()
+
+    // 1. Unit-level validation: version mismatch, corrupt payload, minAgeMs guard, compaction round-trip
+    const localCache = new PersistentSessionCache({ minAgeMs: 10_000 })
+    assert.equal(localCache.loadFromStorage(null), false)
+    assert.equal(localCache.loadFromStorage({ version: 999, entries: [] }), false)
+    assert.equal(localCache.loadFromStorage('corrupt-string'), false)
+
+    const projectDir = path.join(dir, '.claude', 'projects', 'demo')
+    fs.mkdirSync(projectDir, { recursive: true })
+    const oldFile = path.join(projectDir, 'sess-old-turns.jsonl')
+    const oldTs = Date.now() - 3 * 86_400_000
+    fs.writeFileSync(oldFile, makeClaudeTranscriptLines('sess-old-turns', 6, oldTs))
+    // Backdate mtime by 1 hour so it qualifies as immutable (>=10s old)
+    const pastDate = new Date(Date.now() - 3_600_000)
+    fs.utimesSync(oldFile, pastDate, pastDate)
+
+    const st = fs.statSync(oldFile)
+    const fullParsed = parseClaudeFile(oldFile, st.mtimeMs)
+    assert.ok(fullParsed)
+    assert.equal(fullParsed.turnCount, 6)
+    assert.equal(fullParsed.turns.length, 6)
+
+    // Serialize WITHOUT sess-old-turns in keepFullTurnsKeys -> compacted to 1 turn
+    const blob = persistentSessionCache.serializeForStorage(new Set())
+    assert.equal(blob.version, PERSISTENT_SESSION_CACHE_VERSION)
+    const serializedEntry = blob.entries.find((e) => e.session?.sessionId === 'sess-old-turns')
+    assert.ok(serializedEntry)
+    assert.equal(serializedEntry.compacted, true)
+    assert.equal(serializedEntry.session?.turns.length, 1)
+    assert.equal(serializedEntry.session?.turnCount, 6)
+    assert.equal(serializedEntry.session?.totals.totalTokens, fullParsed.totals.totalTokens)
+    assert.deepEqual(serializedEntry.session?.usageBuckets, fullParsed.usageBuckets)
+
+    // Fresh worker startup with this persisted blob in orca.storage:
+    // Focusing sess-old-turns MUST automatically hydrate all 6 turns on demand!
+    clearClaudeCache()
+    persistentSessionCache.clear()
+
+    const prevHome = process.env.HOME
+    const prevUserProfile = process.env.USERPROFILE
+    process.env.HOME = dir
+    process.env.USERPROFILE = dir
+    const storageMap = new Map<string, unknown>([
+      [PERSISTENT_SESSION_CACHE_STORAGE_KEY, blob]
+    ])
+    const rpcHandlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+    try {
+      activate({
+        settings: {
+          get: async () => makeAllDisabledSettings(['enableClaude']),
+          set: async () => {},
+          onDidChange: () => ({ dispose() {} })
+        },
+        storage: {
+          get: async (k: string) => storageMap.get(k),
+          set: async (k: string, v: unknown) => {
+            storageMap.set(k, v)
+          },
+          onDidChange: () => ({ dispose() {} })
+        },
+        panels: {
+          handle: (n: string, fn: any) => {
+            rpcHandlers.set(n, fn)
+            return { dispose() {} }
+          },
+          post: () => {}
+        },
+        commands: { register: () => ({ dispose() {} }) },
+        events: { on: () => ({ dispose() {} }) },
+        host: {
+          has: (m: string) => m === 'statusBar.update',
+          call: async () => null
+        },
+        log: () => {}
+      } as any)
+
+      const state = (await rpcHandlers.get('getState')!()) as MetricsStatePayload
+      assert.ok(state.active)
+      assert.equal(state.active.sessionId, 'sess-old-turns')
+      assert.equal(
+        state.active.turns.length,
+        6,
+        'Compacted cached session MUST re-hydrate full 6 turns on demand when focused in Live Session'
+      )
+      assert.equal(state.active.totals.totalTokens, fullParsed.totals.totalTokens)
+    } finally {
+      deactivate()
+      clearClaudeCache()
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = prevUserProfile
+    }
+  })
+})
+
+/* ============================================================================
+ * P0 #4: Cooperative Yielding, Abort on Cancelled & Instant Idle Popover Close
+ * ========================================================================== */
+
+test('v1.13.0 P0 #4: Cooperative async loops yield/abort immediately and idle popover.close/dispose takes <40ms', async () => {
+  // 1. parseItemsCooperatively yields to event loop & aborts cleanly when cancelled
+  let cancelled = false
+  let processed = 0
+  let timerFiredMidLoop = false
+  setImmediate(() => {
+    timerFiredMidLoop = true
+  })
+
+  const items = Array.from({ length: 200 }, (_, i) => i)
+  const out = await parseItemsCooperatively(
+    items,
+    (n) => {
+      processed++
+      // Busy burn ~1ms per item to trigger 4ms slice yield
+      const end = Date.now() + 1
+      while (Date.now() < end) {
+        /* spin */
+      }
+      if (processed === 15) cancelled = true
+      return n
+    },
+    { isCancelled: () => cancelled, yieldEveryMs: 4 }
+  )
+  assert.equal(timerFiredMidLoop, true, 'Cooperative loop must yield to event loop')
+  assert.ok(out.length < 50, `Expected immediate abort after cancel, processed ${out.length}`)
+
+  // 2. collectAllSessionsAsync aborts immediately when isCancelled is true
+  const aborted = await collectAllSessionsAsync(makeSampleConfig({ antigravity: true }), os.tmpdir(), 24, [], 86400000, {
+    isCancelled: () => true
+  })
+  assert.deepEqual(aborted, [])
+
+  // 3. popover.close() and popover.dispose() have zero 120ms wait when idle (no SSE clients)
+  const pop = createPopoverController({
+    panelDir: path.join(REPO_DIR, 'panel'),
+    rpc: async () => ({})
+  })
+  const t0 = Date.now()
+  await pop.close()
+  await pop.dispose()
+  const elapsed = Date.now() - t0
+  assert.ok(elapsed < 50, `Idle popover close+dispose should be instant (<50ms), took ${elapsed}ms`)
+})
+
+/* ============================================================================
+ * P1 #5: Parallel Host RPCs & Two-Stage Focused Cold Start
+ * ========================================================================== */
+
+test('v1.13.0 P1 #5: resolveHostContext runs host RPCs in parallel and Stage 1 paints focused session before Stage 2', async () => {
+  await withTempDir(async (dir) => {
+    clearClaudeCache()
+    clearCodexCache()
+    persistentSessionCache.clear()
+
+    // Create 1 focused Claude session and 1 background Codex session
+    const claudeDir = path.join(dir, '.claude', 'projects', 'ws-a')
+    const codexDir = path.join(dir, '.codex', 'sessions', '2026', '12', '22')
+    fs.mkdirSync(claudeDir, { recursive: true })
+    fs.mkdirSync(codexDir, { recursive: true })
+
+    const nowMs = Date.now() - 60_000
+    fs.writeFileSync(
+      path.join(claudeDir, 'cc-focused-1.jsonl'),
+      makeClaudeTranscriptLines('cc-focused-1', 2, nowMs)
+    )
+    const cdxIso = new Date(nowMs - 30_000).toISOString()
+    fs.writeFileSync(
+      path.join(codexDir, 'rollout-2026-12-22T10-00-00-11111111-1111-4111-8111-111111111111.jsonl'),
+      [
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: cdxIso,
+          payload: { session_id: '11111111-1111-4111-8111-111111111111', cwd: '/tmp/other' }
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: cdxIso,
+          payload: { type: 'task_started' }
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: cdxIso,
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: { input_tokens: 500, cached_input_tokens: 100, output_tokens: 200 },
+              total_token_usage: { total_tokens: 700 }
+            }
+          }
+        })
+      ].join('\n') + '\n'
+    )
+
+    let concurrentInFlight = 0
+    let maxConcurrentRpc = 0
+    const statusUpdates: string[] = []
+    const broadcasts: MetricsStatePayload[] = []
+
+    const prevHome = process.env.HOME
+    const prevUserProfile = process.env.USERPROFILE
+    process.env.HOME = dir
+    process.env.USERPROFILE = dir
+    const rpcHandlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+    try {
+      activate({
+        settings: {
+          get: async () => makeAllDisabledSettings(['enableClaude', 'enableCodex']),
+          set: async () => {},
+          onDidChange: () => ({ dispose() {} })
+        },
+        storage: {
+          get: async () => undefined,
+          set: async () => {},
+          onDidChange: () => ({ dispose() {} })
+        },
+        panels: {
+          handle: (n: string, fn: any) => {
+            rpcHandlers.set(n, fn)
+            return { dispose() {} }
+          },
+          post: (ev: string, payload: any) => {
+            if (ev === 'metrics.updated') broadcasts.push(payload)
+          }
+        },
+        commands: { register: () => ({ dispose() {} }) },
+        events: { on: () => ({ dispose() {} }) },
+        host: {
+          has: (m: string) =>
+            ['workspace.readContext', 'workspace.list', 'agents.list', 'agent.listSessions', 'statusBar.update'].includes(
+              m
+            ),
+          call: async (m: string, arg: any) => {
+            if (m === 'statusBar.update') {
+              statusUpdates.push(String(arg?.text || ''))
+              return null
+            }
+            if (m === 'workspace.readContext') {
+              return {
+                workspaceId: 'ws-a',
+                displayName: 'ws-a',
+                activeAgent: 'claude',
+                activeSessionId: 'cc-focused-1'
+              }
+            }
+            if (m === 'workspace.list' || m === 'agents.list' || m === 'agent.listSessions') {
+              concurrentInFlight++
+              if (concurrentInFlight > maxConcurrentRpc) maxConcurrentRpc = concurrentInFlight
+              await new Promise((r) => setTimeout(r, 25))
+              concurrentInFlight--
+              if (m === 'workspace.list') {
+                return { workspaces: [{ id: 'ws-a', name: 'ws-a', path: '/tmp/proj-v113' }] }
+              }
+              return m === 'agents.list' ? { agents: [] } : { sessions: [] }
+            }
+            return null
+          }
+        },
+        log: () => {}
+      } as any)
+
+      // Stage 1 resolves immediately with focused Claude session
+      const stage1 = (await rpcHandlers.get('getState')!()) as MetricsStatePayload
+      assert.ok(maxConcurrentRpc >= 2, `Host RPCs must run in parallel, saw maxConcurrent=${maxConcurrentRpc}`)
+      assert.equal(stage1.active?.source, 'claude')
+      assert.equal(stage1.active?.sessionId, 'cc-focused-1')
+      assert.ok(statusUpdates.length >= 1, 'Stage 1 must push statusBar.update immediately')
+
+      // Wait briefly for Stage 2 hydration to include background Codex session
+      await new Promise((r) => setTimeout(r, 120))
+      const afterStage2 = (await rpcHandlers.get('getState')!()) as MetricsStatePayload
+      assert.equal(afterStage2.active?.sessionId, 'cc-focused-1')
+      assert.ok(
+        afterStage2.sessions.some((s) => s.source === 'codex'),
+        'Stage 2 must asynchronously hydrate background adapters into sessions list'
+      )
+    } finally {
+      deactivate()
+      clearClaudeCache()
+      clearCodexCache()
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = prevUserProfile
+    }
+  })
+})
+
+/* ============================================================================
+ * P1 #6: Codex Head Pre-Filter Exact Equivalence
+ * ========================================================================== */
+
+test('v1.13.0 P1 #6: Codex O(1) head pre-filter preserves exact timestamps, tokens, TTFT, tok/s & wallMs', async () => {
+  await withTempDir((dir) => {
+    clearCodexCache()
+    persistentSessionCache.clear()
+    const file = path.join(dir, 'rollout-2026-12-22T10-00-00-22222222-2222-4222-8222-222222222222.jsonl')
+    const base = Date.parse('2026-12-22T02:00:00.000Z')
+    const iso = (deltaMs: number) => new Date(base + deltaMs).toISOString()
+    const hugeOutput = 'A'.repeat(20_000)
+
+    const lines = [
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: iso(0),
+        payload: { session_id: '22222222-2222-4222-8222-222222222222', cwd: '/tmp/cdx' }
+      }),
+      JSON.stringify({
+        type: 'turn_context',
+        timestamp: iso(100),
+        payload: { model: 'gpt-5.3-codex', cwd: '/tmp/cdx' }
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: iso(200),
+        payload: { type: 'task_started' }
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: iso(300),
+        payload: { type: 'user_message', message: 'Optimize parser' }
+      }),
+      // Giant ignored item_completed line
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: iso(800),
+        payload: { type: 'item_completed', blob: hugeOutput }
+      }),
+      // Giant tool_call_output line whose timestamp MUST still advance lastCallStartTs!
+      JSON.stringify({
+        type: 'response_item',
+        timestamp: iso(1_000),
+        payload: { type: 'custom_tool_call_output', output: hugeOutput }
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: iso(1_500),
+        payload: { type: 'agent_message', message: 'Done!' }
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: iso(3_000),
+        payload: {
+          type: 'token_count',
+          info: {
+            last_token_usage: {
+              input_tokens: 10_000,
+              cached_input_tokens: 8_000,
+              output_tokens: 400,
+              reasoning_output_tokens: 100
+            },
+            total_token_usage: { total_tokens: 10_400 },
+            model_context_window: 272_000
+          }
+        }
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: iso(3_100),
+        payload: { type: 'task_complete' }
+      })
+    ]
+    fs.writeFileSync(file, lines.join('\n') + '\n')
+    const st = fs.statSync(file)
+    const parsed = parseCodexFile(file, st.mtimeMs)
+    assert.ok(parsed)
+    assert.equal(parsed.turnCount, 1)
+    assert.equal(parsed.totals.input, 2000)
+    assert.equal(parsed.totals.cached, 8000)
+    assert.equal(parsed.totals.output, 400)
+    assert.equal(parsed.totals.reasoning, 100)
+    assert.equal(parsed.contextWindowTokens, 272_000)
+    // TTFT = 1500 - 1000 = 500ms (proving custom_tool_call_output updated lastCallStartTs to 1000!)
+    assert.equal(parsed.latestTurn?.ttftMs, 500)
+    // Wall = task_complete(3100) - task_started(200) = 2900ms
+    assert.equal(parsed.latestTurn?.wallMs, 2900)
+    clearCodexCache()
+  })
+})
+
+/* ============================================================================
+ * P1 #7: OpenCode/ZCode Per-Session SQLite Cache & Kimi Stat-Before-Read Cache
+ * ========================================================================== */
+
+test('v1.13.0 P1 #7: OpenCode & ZCode reuse unchanged per-session cache entries and Kimi does 0 readFileSync on warm hit', async () => {
+  const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o?: object) => any }
+  await withTempDir((dir) => {
+    clearOpenCodeCache()
+    clearZcodeCache()
+    clearExtraAgentsCache()
+    persistentSessionCache.clear()
+
+    // 1. OpenCode per-session cache survives DB WAL update & priorityIds changes
+    const ocDbPath = path.join(dir, 'opencode.db')
+    const ocDb = new DatabaseSync(ocDbPath)
+    ocDb.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, model TEXT, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    `)
+    const oldMs = Date.now() - 600_000
+    ocDb
+      .prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('ses-1', '/tmp/oc1', 'First', 'gpt-5', oldMs, null, oldMs)
+    ocDb
+      .prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('ses-2', '/tmp/oc2', 'Second', 'gpt-5', oldMs + 1000, null, oldMs + 1000)
+    const msgJson = JSON.stringify({
+      role: 'assistant',
+      modelID: 'gpt-5',
+      tokens: { input: 1000, output: 200, cache: { read: 500, write: 0 }, reasoning: 0 },
+      time: { created: oldMs, completed: oldMs + 2000 }
+    })
+    ocDb.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)').run('m1', 'ses-1', 'assistant', oldMs, oldMs + 2000, msgJson)
+    ocDb.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)').run('m2', 'ses-2', 'assistant', oldMs + 1000, oldMs + 3000, msgJson)
+
+    const firstOc = scanOpenCodeSessions(dir, ocDbPath, 24, 30 * 86_400_000)
+    assert.equal(firstOc.length, 2)
+
+    // Update ONLY ses-2 -> ses-1 should remain cached and accurate, ses-2 updates cleanly
+    const msgJson2 = JSON.stringify({
+      role: 'assistant',
+      modelID: 'gpt-5',
+      tokens: { input: 2000, output: 500, cache: { read: 1000, write: 0 }, reasoning: 0 },
+      time: { created: oldMs + 4000, completed: oldMs + 6000 }
+    })
+    ocDb.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)').run('m3', 'ses-2', 'assistant', oldMs + 4000, oldMs + 6000, msgJson2)
+    ocDb.prepare('UPDATE session SET time_updated = ?, time_idle = ? WHERE id = ?').run(oldMs + 6000, oldMs + 6000, 'ses-2')
+    ocDb.close()
+
+    const secondOc = scanOpenCodeSessions(dir, ocDbPath, 24, 30 * 86_400_000, ['ses-1'])
+    assert.equal(secondOc.length, 2)
+    assert.equal(secondOc.find((s) => s.sessionId === 'ses-1')?.totals.output, 200)
+    assert.equal(secondOc.find((s) => s.sessionId === 'ses-2')?.totals.output, 700)
+
+    // 2. ZCode per-session cache handles unchanged + updated sessions cleanly
+    const zcDbPath = path.join(dir, 'zcode.sqlite')
+    const zcDb = new DatabaseSync(zcDbPath)
+    zcDb.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, parent_id TEXT, time_deleted INTEGER);
+      CREATE TABLE model_usage (
+        session_id TEXT, turn_id TEXT, provider_id TEXT, model_id TEXT, status TEXT,
+        started_at INTEGER, first_token_at INTEGER, completed_at INTEGER,
+        duration_ms INTEGER, time_to_first_token_ms INTEGER,
+        input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER,
+        cache_creation_input_tokens INTEGER, cache_read_input_tokens INTEGER, computed_total_tokens INTEGER
+      );
+    `)
+    zcDb.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, NULL, NULL)').run('zc-1', '/tmp/z1', 'Z1', oldMs, oldMs)
+    zcDb
+      .prepare('INSERT INTO model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('zc-1', 't1', 'openai', 'gpt-5', 'completed', oldMs, oldMs + 300, oldMs + 2000, 2000, 300, 1500, 300, 0, 0, 500, 1800)
+    zcDb.close()
+
+    const zc1 = scanZcodeSessions(dir, zcDbPath, 16, 30 * 86_400_000)
+    const zc2 = scanZcodeSessions(dir, zcDbPath, 16, 30 * 86_400_000, ['zc-1'])
+    assert.equal(zc1.length, 1)
+    assert.equal(zc2.length, 1)
+    assert.equal(zc2[0].totals.output, 300)
+
+    // 3. Kimi stat-before-read cache: warm hit performs 0 readFileSync calls
+    const kimiSessDir = path.join(dir, '.kimi-code', 'sessions', 'hash1', 'session_k1')
+    const kimiWireDir = path.join(kimiSessDir, 'agents', 'main')
+    fs.mkdirSync(kimiWireDir, { recursive: true })
+    const statePath = path.join(kimiSessDir, 'state.json')
+    const wirePath = path.join(kimiWireDir, 'wire.jsonl')
+    fs.writeFileSync(
+      statePath,
+      JSON.stringify({
+        workDir: '/tmp/kimi',
+        title: 'Kimi perf check',
+        model: 'kimi-k2',
+        createdAt: oldMs,
+        updatedAt: oldMs + 2000,
+        agents: { main: { type: 'main', parentAgentId: null } }
+      })
+    )
+    fs.writeFileSync(
+      wirePath,
+      JSON.stringify({
+        type: 'usage.record',
+        timestamp: oldMs + 2000,
+        model: 'kimi-k2',
+        usage: { inputOther: 500, inputCacheRead: 1000, output: 200 }
+      }) + '\n'
+    )
+
+    const kSt = fs.statSync(statePath)
+    const k1 = parseKimiStateFile(statePath, kSt.mtimeMs)
+    assert.ok(k1)
+    assert.equal(k1.totals.output, 200)
+
+    let readFileCalls = 0
+    const origReadFile = fs.readFileSync
+    ;(fs as any).readFileSync = function (...args: unknown[]) {
+      readFileCalls++
+      return (origReadFile as any).apply(this, args)
+    }
+    try {
+      const k2 = parseKimiStateFile(statePath, kSt.mtimeMs)
+      assert.ok(k2)
+      assert.equal(k2.totals.output, 200)
+      assert.equal(readFileCalls, 0, 'Warm Kimi cache hit must perform 0 fs.readFileSync calls')
+    } finally {
+      ;(fs as any).readFileSync = origReadFile
+    }
+    clearOpenCodeCache()
+    clearZcodeCache()
+    clearExtraAgentsCache()
+  })
+})
+
+/* ============================================================================
+ * P1 #8: Hidden-Pane Render Gating + Flush on Tab Switch + Worker Broadcast Dedup
+ * ========================================================================== */
+
+test('v1.13.0 P1 #8: Panel gates hidden liveView renders on History tab, flushes on tab switch, and worker deduplicates unchanged broadcasts', async () => {
+  // Part A: Panel hidden-pane render gating via real metrics.updated bridge push
+  const i18nCode = fs.readFileSync(path.join(REPO_DIR, 'panel', 'i18n.js'), 'utf8')
+  const appCode = fs.readFileSync(path.join(REPO_DIR, 'panel', 'app.js'), 'utf8')
+  const elements = new Map<string, any>()
+  let liveTitleWrites = 0
+
+  const makeEl = (id = '', tag = 'div'): any => {
+    let textContentVal = ''
+    const classSet = new Set<string>()
+    const attrs = new Map<string, string>()
+    const listeners = new Map<string, Array<(ev: any) => void>>()
+    const node: any = {
+      id,
+      tagName: tag.toUpperCase(),
+      style: { setProperty() {} },
+      dataset: {},
+      children: [] as any[],
+      title: '',
+      value: '',
+      checked: false,
+      disabled: false,
+      className: '',
+      classList: {
+        add: (...cs: string[]) => cs.forEach((c) => classSet.add(c)),
+        remove: (...cs: string[]) => cs.forEach((c) => classSet.delete(c)),
+        toggle: (c: string, force?: boolean) => {
+          if (force === undefined) {
+            if (classSet.has(c)) {
+              classSet.delete(c)
+              return false
+            }
+            classSet.add(c)
+            return true
+          }
+          if (force) classSet.add(c)
+          else classSet.delete(c)
+          return Boolean(force)
+        },
+        contains: (c: string) => classSet.has(c)
+      },
+      get textContent() {
+        return textContentVal
+      },
+      set textContent(v: string) {
+        textContentVal = String(v ?? '')
+        if (id === 'sessionTitle') liveTitleWrites++
+      },
+      setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => attrs.delete(k),
+      appendChild: (ch: any) => {
+        ch.parentNode = node
+        node.children.push(ch)
+        return ch
+      },
+      insertBefore: (ch: any, ref: any) => {
+        const curIdx = node.children.indexOf(ch)
+        if (curIdx >= 0) node.children.splice(curIdx, 1)
+        const refIdx = ref ? node.children.indexOf(ref) : -1
+        ch.parentNode = node
+        if (refIdx >= 0) node.children.splice(refIdx, 0, ch)
+        else node.children.push(ch)
+        return ch
+      },
+      remove: () => {
+        if (node.parentNode) {
+          const i = node.parentNode.children.indexOf(node)
+          if (i >= 0) node.parentNode.children.splice(i, 1)
+          node.parentNode = null
+        }
+      },
+      addEventListener: (ev: string, fn: (e: any) => void) => {
+        const list = listeners.get(ev) || []
+        list.push(fn)
+        listeners.set(ev, list)
+      },
+      removeEventListener: () => {},
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      closest: () => null,
+      contains: () => false
+    }
+    return node
+  }
+  const getEl = (id: string) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id))
+    return elements.get(id)
+  }
+
+  let metricsHandler: ((payload: any) => void) | null = null
+  const makeState = (seq: number, title: string, totalTokens: number): MetricsStatePayload => ({
+    updatedAt: Date.now(),
+    workerGeneration: 'gen-1',
+    stateSeq: seq,
+    focusedWorkspace: null,
+    config: makeSampleConfig({ claude: true }),
+    resolvedLanguage: 'en',
+    selectedKey: 'claude:s1',
+    pinnedKey: null,
+    followMode: 'workspace-recent',
+    active: {
+      key: 'claude:s1',
+      source: 'claude',
+      sessionId: 's1',
+      title,
+      model: 'claude-sonnet-4-5',
+      updatedAt: Date.now() - 30_000,
+      running: false,
+      turnCount: 2,
+      totals: {
+        input: 1000,
+        cached: totalTokens - 1500,
+        cacheWrite: 0,
+        output: 500,
+        reasoning: 0,
+        totalTokens,
+        cachePct: 80
+      },
+      latestTurn: null,
+      latestContext: null,
+      avgTps: 100,
+      avgTtftMs: 500,
+      turns: [],
+      usageBuckets: []
+    },
+    activeCost: null,
+    liveRuntime: null,
+    cacheHealth: null,
+    sessions: [],
+    statusBarText: '',
+    statusBarTone: 'neutral'
+  })
+
+  const docEl = makeEl('html', 'html')
+  const sandbox: any = {
+    console,
+    setTimeout,
+    clearTimeout,
+    URLSearchParams,
+    Date,
+    Math,
+    Intl,
+    navigator: { language: 'en-US' },
+    localStorage: { getItem: () => null, setItem: () => {} },
+    getComputedStyle: () => ({ getPropertyValue: () => '', visibility: 'visible' }),
+    document: {
+      documentElement: docEl,
+      body: makeEl('body', 'body'),
+      hidden: false,
+      visibilityState: 'visible',
+      title: '',
+      getElementById: getEl,
+      createElement: (tag: string) => makeEl('', tag),
+      createDocumentFragment: () => makeEl('', 'frag'),
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    },
+    orca: {
+      locale: 'en-US',
+      plugin: {
+        on: (ev: string, fn: any) => {
+          if (ev === 'metrics.updated') metricsHandler = fn
+          return { dispose() {} }
+        },
+        request: async (name: string) => {
+          if (name === 'getState') return makeState(1, 'Hidden Title 1', 10_000)
+          if (name === 'getHistory') {
+            return {
+              range: '365d',
+              agentFilter: 'all',
+              sessionCount: 0,
+              turnCount: 0,
+              inputTokens: 0,
+              cachedTokens: 0,
+              cacheWriteTokens: 0,
+              outputTokens: 0,
+              reasoningTokens: 0,
+              totalTokens: 0,
+              cachePct: 0,
+              cacheSavedTokens: 0,
+              activeDays: 0,
+              currentStreakDays: 0,
+              longestStreakDays: 0,
+              estimatedCostUsd: null,
+              heatmapDays: [],
+              projects: [],
+              models: [],
+              agents: [],
+              availableAgents: []
+            }
+          }
+          return { ok: true }
+        }
+      }
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    location: { search: '' },
+    innerWidth: 400,
+    innerHeight: 600
+  }
+  sandbox.window = sandbox
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(i18nCode, sandbox, { filename: 'panel/i18n.js' })
+  vm.runInNewContext(appCode, sandbox, { filename: 'panel/app.js' })
+  await new Promise((r) => setTimeout(r, 30))
+
+  // Panel opened on defaultPanelTab='history' -> heroBar updated, liveView gated (livePaneDirty = true)
+  assert.equal(sandbox.TurnMetricsUI.isLivePaneDirty(), true)
+  assert.equal(getEl('mTokens').textContent, '10.0k tokens')
+  const writesWhileHidden = liveTitleWrites
+
+  // Background metrics.updated push while on History tab updates heroBar ONLY, skips hidden #sessionTitle!
+  assert.ok(metricsHandler)
+  metricsHandler!(makeState(2, 'Updated Hidden Title 2', 25_000))
+  assert.equal(getEl('mTokens').textContent, '25.0k tokens')
+  assert.equal(liveTitleWrites, writesWhileHidden, 'Hidden #sessionTitle must not churn while on History tab')
+  assert.equal(sandbox.TurnMetricsUI.isLivePaneDirty(), true)
+
+  // Switching to Live tab flushes the deferred render immediately!
+  sandbox.TurnMetricsUI.setMainTab('live')
+  assert.equal(sandbox.TurnMetricsUI.isLivePaneDirty(), false)
+  assert.equal(getEl('sessionTitle').textContent, 'Updated Hidden Title 2')
+  sandbox.TurnMetricsUI.disposePanel()
+
+  // Part B: Worker broadcast deduplication on unchanged refresh
+  await withTempDir(async (dir) => {
+    clearClaudeCache()
+    persistentSessionCache.clear()
+    const cDir = path.join(dir, '.claude', 'projects', 'dedup')
+    fs.mkdirSync(cDir, { recursive: true })
+    const oldMs = Date.now() - 120_000
+    fs.writeFileSync(path.join(cDir, 'dedup-1.jsonl'), makeClaudeTranscriptLines('dedup-1', 1, oldMs))
+
+    const prevHome = process.env.HOME
+    const prevUserProfile = process.env.USERPROFILE
+    process.env.HOME = dir
+    process.env.USERPROFILE = dir
+    const rpcHandlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+    let broadcastCount = 0
+    try {
+      activate({
+        settings: {
+          get: async () => makeAllDisabledSettings(['enableClaude']),
+          set: async () => {},
+          onDidChange: () => ({ dispose() {} })
+        },
+        storage: {
+          get: async () => undefined,
+          set: async () => {},
+          onDidChange: () => ({ dispose() {} })
+        },
+        panels: {
+          handle: (n: string, fn: any) => {
+            rpcHandlers.set(n, fn)
+            return { dispose() {} }
+          },
+          post: (ev: string) => {
+            if (ev === 'metrics.updated') broadcastCount++
+          }
+        },
+        commands: { register: () => ({ dispose() {} }) },
+        events: { on: () => ({ dispose() {} }) },
+        host: {
+          has: (m: string) => m === 'statusBar.update',
+          call: async () => null
+        },
+        log: () => {}
+      } as any)
+
+      await rpcHandlers.get('getState')!()
+      const afterFirst = broadcastCount
+      assert.equal(afterFirst, 1)
+
+      // Unchanged refresh must NOT emit a redundant metrics.updated broadcast
+      await rpcHandlers.get('refresh')!()
+      assert.equal(broadcastCount, afterFirst, 'Unchanged refresh must skip duplicate metrics.updated broadcast')
+
+      // Modifying file content MUST trigger a new broadcast
+      fs.appendFileSync(
+        path.join(cDir, 'dedup-1.jsonl'),
+        makeClaudeTranscriptLines('dedup-1', 1, oldMs + 40_000)
+      )
+      await rpcHandlers.get('refresh')!()
+      assert.equal(broadcastCount, afterFirst + 1, 'Changed session data must emit a fresh metrics.updated broadcast')
+    } finally {
+      deactivate()
+      clearClaudeCache()
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = prevUserProfile
+    }
+  })
+})
+
+/* ============================================================================
+ * Manifest v1.13.0, Capabilities Byte-Identical Gate & EN README Hygiene
+ * ========================================================================== */
+
+test('v1.13.0 Manifest hygiene: version 1.13.0, capabilities byte-identical to origin/main, zero CJK in EN README', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'package.json'), 'utf8'))
+  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'orca-plugin.json'), 'utf8'))
+  assert.equal(pkg.version, '1.13.0')
+  assert.equal(manifest.version, '1.13.0')
+
+  const mainManifestRaw = execFileSync('git', ['show', 'origin/main:orca-plugin.json'], {
+    cwd: REPO_DIR,
+    encoding: 'utf8'
+  })
+  const mainManifest = JSON.parse(mainManifestRaw)
+  assert.equal(
+    JSON.stringify(manifest.capabilities),
+    JSON.stringify(mainManifest.capabilities),
+    'orca-plugin.json capabilities MUST remain byte-identical to origin/main'
+  )
+
+  const readmeEn = fs.readFileSync(path.join(REPO_DIR, 'README.md'), 'utf8')
+  const readmeEnWithoutLangNames = readmeEn
+    .replace('[简体中文](./README.zh-CN.md)', '')
+    .replace(/中文/g, '')
+  assert.doesNotMatch(
+    readmeEnWithoutLangNames,
+    CJK_RE,
+    'English README.md must contain zero stray CJK characters'
+  )
+})

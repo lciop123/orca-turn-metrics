@@ -4386,7 +4386,7 @@ test('v1.11.0 Runtime Edge #2: read-only getState during a 1-poll transient host
 test('v1.11.0 Manifest hygiene: version 1.11.0, customModelRates setting, and capabilities byte-identical to origin/main', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'package.json'), 'utf8'))
   const manifest = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'orca-plugin.json'), 'utf8'))
-  assert.match(manifest.version, /^1\.(?:11|12)\.\d+$/)
+  assert.match(manifest.version, /^1\.(?:11|12|13)\.\d+$/)
   assert.equal(pkg.version, manifest.version)
 
   const customRateSetting = manifest.contributes.settings.find((s: any) => s.key === 'customModelRates')

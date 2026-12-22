@@ -1881,8 +1881,8 @@ test('v1.12.0 Astra Review Fix #6: worker 1s status-bar ticker skips redundant I
 test('v1.12.0 Manifest hygiene: version 1.12.0 and capabilities byte-identical to origin/main', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'package.json'), 'utf8'))
   const manifest = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'orca-plugin.json'), 'utf8'))
-  assert.equal(pkg.version, '1.12.0')
-  assert.equal(manifest.version, '1.12.0')
+  assert.match(manifest.version, /^1\.(?:12|13)\.\d+$/)
+  assert.equal(pkg.version, manifest.version)
 
   const mainManifestRaw = execFileSync('git', ['show', 'origin/main:orca-plugin.json'], {
     cwd: REPO_DIR,

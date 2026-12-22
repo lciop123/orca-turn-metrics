@@ -736,6 +736,7 @@ let customRatesSaving = false
 let customRatesEntries = []
 let exportMenuOpen = false
 let panelDisposed = false
+let livePaneDirty = false
 let collapsedSections = new Set()
 let collapseMutationSeq = 0
 const pendingSectionCollapse = new Map()
@@ -981,7 +982,11 @@ function applyStaticTranslations() {
     setTitleIfChanged(sAvgEl, lastState?.active ? `${d.ttftTooltip}\n${d.tpsTooltip}` : '')
   }
   if (lastState) {
-    renderLiveCostStrip(lastState.active, lastState.activeCost, { immediate: true })
+    if (activeMainTab === 'live') {
+      renderLiveCostStrip(lastState.active, lastState.activeCost, { immediate: true })
+    } else {
+      livePaneDirty = true
+    }
   }
 
   const noticeEl = el('settingsNotice')
@@ -1345,9 +1350,14 @@ function setMainTab(tab, opts = {}) {
     void loadHistory(false)
   } else {
     setExportMenuOpen(false)
-    renderCacheHealth(cacheHealthBase)
+    if (livePaneDirty && lastState) {
+      livePaneDirty = false
+      renderLivePane(lastState, { immediate: true })
+    } else {
+      renderCacheHealth(cacheHealthBase)
+      renderLiveRuntimeUi(undefined, { force: true })
+    }
     syncCacheHealthTimer()
-    renderLiveRuntimeUi(undefined, { force: true })
     syncLiveRuntimeTimer()
   }
 }
@@ -2639,7 +2649,9 @@ function renderHistory(data, opts = {}) {
   renderHeatmap(data.heatmapDays || [], { animateReveal })
   renderProjects(data.projects || [], { animateReveal, immediate })
   renderModels(data.models || [], data.agents || [], { animateReveal, immediate })
-  renderCustomRatesUnpricedPills()
+  if (customRatesDrawerOpen) {
+    renderCustomRatesUnpricedPills()
+  }
 }
 
 /* ========== Value Display Mode & Reconciled CSV Export ========== */
@@ -2679,11 +2691,15 @@ function applyValueDisplayModeUi() {
   if (lastHistory) {
     renderHistory(lastHistory, { immediate: true, displayOnly: true })
   }
-  if (cacheHealthBase) {
-    renderCacheHealth(cacheHealthBase)
-  }
-  if (lastState) {
-    renderLiveCostStrip(lastState.active, lastState.activeCost, { immediate: true })
+  if (activeMainTab === 'live') {
+    if (cacheHealthBase) {
+      renderCacheHealth(cacheHealthBase)
+    }
+    if (lastState) {
+      renderLiveCostStrip(lastState.active, lastState.activeCost, { immediate: true })
+    }
+  } else {
+    livePaneDirty = true
   }
 }
 
@@ -3308,7 +3324,7 @@ function computeClientCacheHealth(base, nowMs) {
   }
 }
 
-function renderCacheHealth(baseHealth, nowMsOverride) {
+function renderCacheHealth(baseHealth, nowMsOverride, opts = {}) {
   const card = el('cacheHealthCard')
   const heroBar = el('heroBar')
   const live = computeClientCacheHealth(baseHealth, nowMsOverride)
@@ -3331,7 +3347,7 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
     }
   }
 
-  if (!card) return live
+  if (opts.heroOnly || !card) return live
 
   if (!live.enabled || live.status === 'disabled' || live.coldResendTokens <= 0) {
     setStylePropIfChanged(card, 'display', 'none')
@@ -3771,6 +3787,10 @@ function renderLiveRuntimeUi(nowMsOverride, opts = {}) {
       setStylePropIfChanged(mDurSep, 'display', 'none')
       setStylePropIfChanged(mDurEl, 'display', 'none')
     }
+  }
+
+  if (activeMainTab !== 'live' && !opts.force) {
+    return live
   }
 
   const updatedAtEl = el('updatedAt')
@@ -4768,7 +4788,8 @@ function render(state, opts = {}) {
     lastCacheHealthSyncAt = state.updatedAt
     cacheHealthClockOffset = Date.now() - state.updatedAt
   }
-  const liveHealth = renderCacheHealth(cacheHealthBase)
+  const liveVisible = activeMainTab === 'live' || Boolean(opts.forceLivePane)
+  const liveHealth = renderCacheHealth(cacheHealthBase, undefined, { heroOnly: !liveVisible })
 
   if (liveHealth.status !== 'cold') {
     tweener.setNumber(
@@ -4806,8 +4827,32 @@ function render(state, opts = {}) {
     { duration: heroDuration, immediate, snapOnFirst: true, fallback: '-- tok/s' }
   )
 
+  if (!liveVisible) {
+    renderLiveRuntimeUi()
+    syncLiveRuntimeTimer()
+    livePaneDirty = true
+    if (customRatesDrawerOpen) renderCustomRatesUnpricedPills()
+    return
+  }
+
+  livePaneDirty = false
+  renderLivePane(state, { immediate })
+  if (customRatesDrawerOpen) renderCustomRatesUnpricedPills()
+}
+
+function renderLivePane(state, opts = {}) {
+  if (!state || panelDisposed) return
+  const immediate = Boolean(opts.immediate)
+  const lang = activeLang
+  const d = I18N.dict(lang)
+  const s = state.active
+  const isUnsupportedAgent = !s && state.followMode === 'unsupported-agent'
+  const isEmptyChat =
+    !s && (state.followMode === 'empty-chat' || state.followMode === 'workspace-empty')
+
+  renderCacheHealth(cacheHealthBase)
   const pill = el('agentPill')
-  const liveRuntimeNow = renderLiveRuntimeUi()
+  const liveRuntimeNow = renderLiveRuntimeUi(undefined, { force: true })
   syncLiveRuntimeTimer()
   if (s) {
     const meta = getSourceMeta(s.source)
@@ -4936,7 +4981,6 @@ function render(state, opts = {}) {
   }
 
   renderSessions(state.sessions || [], state.selectedKey, d)
-  renderCustomRatesUnpricedPills()
 }
 
 /* ========== Visual Custom Model Pricing Editor ========== */
@@ -5847,9 +5891,11 @@ window.TurnMetricsUI = {
   saveCustomRateFromForm,
   deleteCustomRateByKey,
   getCustomRatesState,
-  render,
+  render: (state, opts = {}) =>
+    render(state, opts.forceLivePane !== undefined ? opts : { ...opts, forceLivePane: true }),
   renderHistory,
   renderLiveCostStrip,
+  isLivePaneDirty: () => livePaneDirty,
   buildDayModelShareEntries,
   renderHeatmapDayModels,
   showHeatmapTip,
@@ -6504,8 +6550,12 @@ async function init() {
   if (bridge.canRequest()) {
     setLiveSkeletonState(true)
     try {
-      await hostLocaleReady
-      render(await bridge.request('getState'))
+      // Fire reportHostLocale in parallel without blocking initial getState paint;
+      // pass hostLocale inline so worker resolves auto-language on the very first state response.
+      void hostLocaleReady
+      const initialLocale = detectHostLocale()
+      const stateInput = initialLocale ? { hostLocale: initialLocale } : undefined
+      render(await bridge.request('getState', stateInput))
     } catch (err) {
       setLiveSkeletonState(false)
       console.error('Failed to load initial state:', err)

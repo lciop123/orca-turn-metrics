@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
+import { persistentSessionCache } from '../session-cache.ts'
 import {
   DirectoryDiscoveryCache,
   FILE_UUID_RE,
@@ -15,6 +16,7 @@ import {
   normalizeModelName,
   parseAdapterPriorityQuery,
   parseIsoMs,
+  parseItemsCooperatively,
   parsePositiveContextWindow,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
@@ -22,6 +24,7 @@ import {
   selectPriorityFiles,
   statSafe,
   type AdapterPriorityInput,
+  type DiscoveredFileItem,
   type RawStep,
   type TurnWallBound
 } from './common.ts'
@@ -152,9 +155,10 @@ const dshCache = new LruCache<
     openTurnStartMs: number
     openTurnActivityMs: number
     openTurnIndex: number
+    compacted?: boolean
     session: SessionMetrics | null
   }
->(150)
+>(512)
 const dshDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const dshInternalIdIndex = new InternalFileIdIndex(2048)
 
@@ -184,12 +188,16 @@ function isDshRunning(
   return updatedAt > 0 && nowMs - updatedAt < 8000
 }
 
-export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics | null {
+export function parseDshFile(
+  filePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
   const st = statSafe(filePath)
   if (!st || !st.isFile() || st.size <= 0) return null
   const sig = `${st.size}:${Math.round(st.mtimeMs)}`
   const hit = dshCache.get(filePath)
-  if (hit && hit.sig === sig) {
+  if (hit && hit.sig === sig && !(opts?.requireFullTurns && hit.compacted)) {
     const nowMs = Date.now()
     const logOpen = isDshOpenTurnActive(hit.openTurnStartMs, hit.openTurnActivityMs, nowMs)
     const copy = cloneSessionMetrics(
@@ -209,6 +217,32 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
       }
     }
     return copy
+  }
+
+  if (!hit || (opts?.requireFullTurns && hit.compacted)) {
+    const pHit = persistentSessionCache.get('dsh', filePath, st.size, st.mtimeMs, '', {
+      requireFullTurns: opts?.requireFullTurns
+    })
+    if (pHit.hit) {
+      const nowMs = Date.now()
+      const running = pHit.session ? nowMs - pHit.session.updatedAt < 8000 : false
+      const session = pHit.session ? cloneSessionMetrics(pHit.session, running) : null
+      dshCache.set(filePath, {
+        sig,
+        openTurnStartMs: 0,
+        openTurnActivityMs: 0,
+        openTurnIndex: 0,
+        compacted: pHit.compacted,
+        session: pHit.session ? cloneSessionMetrics(pHit.session, false) : null
+      })
+      if (session) {
+        dshInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
+        for (const a of session.sessionIdAliases || []) {
+          dshInternalIdIndex.set(a.toLowerCase(), filePath)
+        }
+      }
+      return session
+    }
   }
 
   const text = readDshText(filePath)
@@ -494,8 +528,10 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
       openTurnStartMs: 0,
       openTurnActivityMs: 0,
       openTurnIndex: 0,
+      compacted: false,
       session: null
     })
+    persistentSessionCache.set('dsh', filePath, st.size, st.mtimeMs, '', null)
     return null
   }
 
@@ -549,7 +585,15 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
     hasLogRunningSignal: logOpen
   })
 
-  dshCache.set(filePath, { sig, openTurnStartMs, openTurnActivityMs, openTurnIndex, session })
+  dshCache.set(filePath, {
+    sig,
+    openTurnStartMs,
+    openTurnActivityMs,
+    openTurnIndex,
+    compacted: false,
+    session
+  })
+  persistentSessionCache.set('dsh', filePath, st.size, st.mtimeMs, '', session, nowMs)
   if (session) {
     dshInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
     for (const a of session.sessionIdAliases || []) {
@@ -559,13 +603,13 @@ export function parseDshFile(filePath: string, mtimeMs: number): SessionMetrics 
   return cloneSessionMetrics(session)
 }
 
-export function scanDshSessions(
-  homeDir = defaultHomeDir(),
-  rootOverride?: string,
-  limit = 24,
-  maxAgeMs = 30 * 86_400_000,
-  priorityIds: AdapterPriorityInput = []
-): SessionMetrics[] {
+function collectDshTargets(
+  homeDir: string,
+  rootOverride: string | undefined,
+  limit: number,
+  maxAgeMs: number,
+  priorityIds: AdapterPriorityInput
+): DiscoveredFileItem[] {
   const roots = defaultDshSessionsRoots(homeDir, rootOverride).filter((r) => fs.existsSync(r))
   if (!roots.length) return []
   const cacheKey = rootsCacheKey('dsh', roots)
@@ -593,11 +637,34 @@ export function scanDshSessions(
     })
     recent.push(...extra)
   }
+  return recent
+}
 
+export function scanDshSessions(
+  homeDir = defaultHomeDir(),
+  rootOverride?: string,
+  limit = 24,
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = []
+): SessionMetrics[] {
+  const recent = collectDshTargets(homeDir, rootOverride, limit, maxAgeMs, priorityIds)
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parseDshFile(item.file, item.mtimeMs)
     if (s) out.push(s)
   }
   return out
+}
+
+export async function scanDshSessionsAsync(
+  homeDir = defaultHomeDir(),
+  rootOverride?: string,
+  limit = 24,
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = [],
+  opts?: { isCancelled?: () => boolean; yieldEveryMs?: number }
+): Promise<SessionMetrics[]> {
+  if (opts?.isCancelled?.()) return []
+  const recent = collectDshTargets(homeDir, rootOverride, limit, maxAgeMs, priorityIds)
+  return parseItemsCooperatively(recent, (item) => parseDshFile(item.file, item.mtimeMs), opts)
 }

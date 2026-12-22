@@ -784,7 +784,7 @@ test('v1.10.0 manifest, 47-agent registry, panel SOURCE_LABELS parity, EN/ZH zer
   const manifest = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'orca-plugin.json'), 'utf8'))
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO_DIR, 'package.json'), 'utf8'))
 
-  assert.match(manifest.version, /^1\.(?:10|11|12)\.\d+$/)
+  assert.match(manifest.version, /^1\.(?:10|11|12|13)\.\d+$/)
   assert.equal(pkg.version, manifest.version)
   assert.deepEqual(
     (manifest.capabilities || []).map((c: { kind: string }) => c.kind),

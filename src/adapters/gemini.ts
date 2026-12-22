@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { AgentSource, SessionMetrics } from '../protocol.ts'
+import { persistentSessionCache } from '../session-cache.ts'
 import {
   DirectoryDiscoveryCache,
   InternalFileIdIndex,
@@ -22,11 +23,11 @@ import {
   type TurnWallBound
 } from './common.ts'
 
-const geminiCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
+const geminiCache = new LruCache<string, { sig: string; compacted?: boolean; session: SessionMetrics | null }>(512)
 const geminiDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const geminiInternalIdIndex = new InternalFileIdIndex(2048)
 
-const qwenCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
+const qwenCache = new LruCache<string, { sig: string; compacted?: boolean; session: SessionMetrics | null }>(512)
 const qwenDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const qwenInternalIdIndex = new InternalFileIdIndex(2048)
 
@@ -44,18 +45,36 @@ function parseGeminiFamilyFile(
   mtimeMs: number,
   source: AgentSource,
   fallbackLabel: string,
-  cache: LruCache<string, { sig: string; session: SessionMetrics | null }>,
-  idIndex: InternalFileIdIndex
+  cache: LruCache<string, { sig: string; compacted?: boolean; session: SessionMetrics | null }>,
+  idIndex: InternalFileIdIndex,
+  opts?: { requireFullTurns?: boolean }
 ): SessionMetrics | null {
   const st = statSafe(filePath)
   if (!st) return null
   const sig = `${st.size}:${Math.round(st.mtimeMs)}`
   const hit = cache.get(filePath)
-  if (hit && hit.sig === sig) {
+  if (hit && hit.sig === sig && !(opts?.requireFullTurns && hit.compacted)) {
     return cloneSessionMetrics(
       hit.session,
       hit.session ? Date.now() - hit.session.updatedAt < 8000 : undefined
     )
+  }
+
+  if (!hit || (opts?.requireFullTurns && hit.compacted)) {
+    const pHit = persistentSessionCache.get(source, filePath, st.size, st.mtimeMs, '', {
+      requireFullTurns: opts?.requireFullTurns
+    })
+    if (pHit.hit) {
+      const running = pHit.session ? Date.now() - pHit.session.updatedAt < 8000 : false
+      const session = pHit.session ? cloneSessionMetrics(pHit.session, running) : null
+      cache.set(filePath, {
+        sig,
+        compacted: pHit.compacted,
+        session: pHit.session ? cloneSessionMetrics(pHit.session, false) : null
+      })
+      if (session?.sessionId) idIndex.set(session.sessionId.toLowerCase(), filePath)
+      return session
+    }
   }
 
   let rawText = ''
@@ -203,19 +222,28 @@ function parseGeminiFamilyFile(
     turnWallBounds
   })
 
-  cache.set(filePath, { sig, session })
+  cache.set(filePath, { sig, compacted: false, session })
+  persistentSessionCache.set(source, filePath, st.size, st.mtimeMs, '', session)
   if (session?.sessionId) {
     idIndex.set(session.sessionId.toLowerCase(), filePath)
   }
   return cloneSessionMetrics(session)
 }
 
-export function parseGeminiFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  return parseGeminiFamilyFile(filePath, mtimeMs, 'gemini', 'Gemini', geminiCache, geminiInternalIdIndex)
+export function parseGeminiFile(
+  filePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
+  return parseGeminiFamilyFile(filePath, mtimeMs, 'gemini', 'Gemini', geminiCache, geminiInternalIdIndex, opts)
 }
 
-export function parseQwenCodeFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  return parseGeminiFamilyFile(filePath, mtimeMs, 'qwen-code', 'Qwen Code', qwenCache, qwenInternalIdIndex)
+export function parseQwenCodeFile(
+  filePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
+  return parseGeminiFamilyFile(filePath, mtimeMs, 'qwen-code', 'Qwen Code', qwenCache, qwenInternalIdIndex, opts)
 }
 
 export function scanGeminiSessions(
