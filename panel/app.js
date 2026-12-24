@@ -1349,6 +1349,7 @@ function setMainTab(tab, opts = {}) {
     syncLiveRuntimeTimer()
     void loadHistory(false)
   } else {
+    hideHeatmapFloatTip()
     setExportMenuOpen(false)
     if (livePaneDirty && lastState) {
       livePaneDirty = false
@@ -1375,6 +1376,7 @@ function setHistorySub(sub) {
   setStylePropIfChanged(models, 'display', activeHistSub === 'models' ? 'flex' : 'none')
 
   if (changed) {
+    if (activeHistSub !== 'overview') hideHeatmapFloatTip()
     const activePane =
       activeHistSub === 'projects' ? projects : activeHistSub === 'models' ? models : overview
     triggerPaneEnter(activePane)
@@ -1668,6 +1670,69 @@ function renderHeatmapDayModels(day, immediate = false) {
   patchDistContainer(container, entries, immediate)
 }
 
+function hideHeatmapFloatTip() {
+  const tip = el('heatmapFloatTip')
+  if (!tip) return
+  if (!tip.hidden) tip.hidden = true
+}
+
+function showHeatmapFloatTip(day, cellEl) {
+  const tip = el('heatmapFloatTip')
+  if (!tip || !day || !cellEl || typeof cellEl.getBoundingClientRect !== 'function') {
+    hideHeatmapFloatTip()
+    return
+  }
+  const showValue = valueDisplayMode !== 'tokens-only'
+  const summary = I18N.formatHeatmapDayTip(day, fmtTokens(day.totalTokens), activeLang, {
+    showValue,
+    fmtCost
+  })
+  const models = Array.isArray(day.models) && day.models.length
+    ? day.models
+        .slice(0, 2)
+        .map((m) => I18N.translateModelName(m, activeLang))
+        .join(' · ') + (day.models.length > 2 ? ` +${day.models.length - 2}` : '')
+    : ''
+
+  if (!tip._mainLine) {
+    const mainLine = document.createElement('div')
+    const modelLine = document.createElement('div')
+    modelLine.className = 'heatmap-float-tip-models'
+    tip.textContent = ''
+    tip.appendChild(mainLine)
+    tip.appendChild(modelLine)
+    tip._mainLine = mainLine
+    tip._modelLine = modelLine
+  }
+  setTextIfChanged(tip._mainLine, summary)
+  if (models) {
+    setTextIfChanged(tip._modelLine, models)
+    setStylePropIfChanged(tip._modelLine, 'display', 'block')
+  } else {
+    setStylePropIfChanged(tip._modelLine, 'display', 'none')
+  }
+
+  tip.hidden = false
+  const cellRect = cellEl.getBoundingClientRect()
+  const tipRect = tip.getBoundingClientRect()
+  const vw = window.innerWidth || document.documentElement?.clientWidth || 320
+  const vh = window.innerHeight || document.documentElement?.clientHeight || 600
+  const margin = 8
+  const gap = 8
+
+  let left = cellRect.left + cellRect.width / 2 - tipRect.width / 2
+  left = Math.max(margin, Math.min(left, vw - tipRect.width - margin))
+
+  let top = cellRect.top - tipRect.height - gap
+  if (top < margin) {
+    top = cellRect.bottom + gap
+  }
+  top = Math.max(margin, Math.min(top, vh - tipRect.height - margin))
+
+  setStylePropIfChanged(tip, 'left', `${Math.round(left)}px`)
+  setStylePropIfChanged(tip, 'top', `${Math.round(top)}px`)
+}
+
 function showHeatmapTip(day, cellEl, opts = {}) {
   const tipEl = el('heatmapTip')
   if (selectedHeatmapCell && selectedHeatmapCell !== cellEl) {
@@ -1739,19 +1804,30 @@ function setupHeatmapInteractions() {
       return cell && cell._dayData ? cell : null
     }
     grid.addEventListener('mouseover', (ev) => {
-      if (heatmapDidDrag) return
+      if (heatmapDidDrag) {
+        hideHeatmapFloatTip()
+        return
+      }
       const cell = resolveCell(ev.target)
-      if (cell) showHeatmapTip(cell._dayData, cell)
+      if (cell) showHeatmapFloatTip(cell._dayData, cell)
+      else hideHeatmapFloatTip()
+    })
+    grid.addEventListener('mouseleave', () => {
+      hideHeatmapFloatTip()
     })
     grid.addEventListener('click', (ev) => {
       if (heatmapDidDrag) return
       const cell = resolveCell(ev.target)
-      if (cell) showHeatmapTip(cell._dayData, cell)
+      if (cell) {
+        hideHeatmapFloatTip()
+        showHeatmapTip(cell._dayData, cell)
+      }
     })
   }
 
   if (sc) {
     sc.addEventListener('scroll', () => {
+      hideHeatmapFloatTip()
       updateHeatmapScrollFades()
     })
 
@@ -1832,6 +1908,7 @@ function setupHeatmapInteractions() {
       const dx = ev.clientX - startX
       if (!heatmapDidDrag && Math.abs(dx) >= 4) {
         heatmapDidDrag = true
+        hideHeatmapFloatTip()
         sc.classList.add('is-dragging')
         if (typeof sc.setPointerCapture === 'function' && activePointerId != null) {
           try {
@@ -1848,7 +1925,11 @@ function setupHeatmapInteractions() {
     })
 
     const onWinPointerUp = (ev) => endDrag(ev)
-    const onWinBlur = () => endDrag()
+    const onWinBlur = () => {
+      hideHeatmapFloatTip()
+      endDrag()
+    }
+    const onWinScroll = () => hideHeatmapFloatTip()
 
     sc.addEventListener('pointerup', endDrag)
     sc.addEventListener('pointercancel', endDrag)
@@ -1858,9 +1939,11 @@ function setupHeatmapInteractions() {
     })
     window.addEventListener('pointerup', onWinPointerUp)
     window.addEventListener('blur', onWinBlur)
+    window.addEventListener('scroll', onWinScroll, { passive: true })
     cleanupCallbacks.push(() => {
       window.removeEventListener?.('pointerup', onWinPointerUp)
       window.removeEventListener?.('blur', onWinBlur)
+      window.removeEventListener?.('scroll', onWinScroll)
     })
   }
 }
@@ -1892,6 +1975,7 @@ function renderHeatmap(days, opts = {}) {
   const d = I18N.dict(activeLang)
 
   if (!days || !days.length) {
+    hideHeatmapFloatTip()
     lastHeatmapLayoutKey = ''
     heatmapCellMap.clear()
     heatmapMonthSpans = []
@@ -1935,8 +2019,9 @@ function renderHeatmap(days, opts = {}) {
       const isSel = cell === selectedHeatmapCell || (prevSelectedDate && day.date === prevSelectedDate)
       const nextCls = `hm-cell lv-${day.level || 0}${isSel ? ' sel' : ''}`
       setClassIfChanged(cell, nextCls)
-      setTitleIfChanged(
+      setAttrIfChanged(
         cell,
+        'aria-label',
         I18N.formatHeatmapDayTitle(day, fmtTokens(day.totalTokens), activeLang, dayTipOpts)
       )
       cell._dayData = day
@@ -2009,7 +2094,10 @@ function renderHeatmap(days, opts = {}) {
     }
     if (cell.dataset) cell.dataset.date = day.date
     cell._dayData = day
-    cell.title = I18N.formatHeatmapDayTitle(day, fmtTokens(day.totalTokens), activeLang, dayTipOpts)
+    cell.setAttribute?.(
+      'aria-label',
+      I18N.formatHeatmapDayTitle(day, fmtTokens(day.totalTokens), activeLang, dayTipOpts)
+    )
     heatmapCellMap.set(day.date, cell)
     if (day.totalTokens > 0) {
       latestActive = { day, cell }

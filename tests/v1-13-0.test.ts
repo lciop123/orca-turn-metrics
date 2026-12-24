@@ -934,6 +934,7 @@ test('v1.13.0 P1 #8: Panel gates hidden liveView renders on History tab, flushes
       setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
       getAttribute: (k: string) => attrs.get(k) ?? null,
       removeAttribute: (k: string) => attrs.delete(k),
+      removeAttribute: (k: string) => attrs.delete(k),
       appendChild: (ch: any) => {
         ch.parentNode = node
         node.children.push(ch)
@@ -1020,6 +1021,11 @@ test('v1.13.0 P1 #8: Panel gates hidden liveView renders on History tab, flushes
   const docEl = makeEl('html', 'html')
   const sandbox: any = {
     console,
+    URLSearchParams,
+    performance,
+    MutationObserver: class { observe() {} disconnect() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '', color: '' }),
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
     setTimeout,
     clearTimeout,
     URLSearchParams,
@@ -1232,6 +1238,20 @@ test('v1.13.0 Heatmap CSS: zero scale/transform/mask blur on hover, focus, and s
   assert.match(hoverBody, /outline-offset\s*:\s*1px\b/i, 'Hovered/selected heatmap cells must use crisp 1px integer outline-offset')
   assert.doesNotMatch(hoverBody, /z-index\s*:/i, 'Hovered/selected heatmap cells should not promote a z-index layer on hover')
 
+  const selRule = css.match(/\.heatmap-grid\s+\.hm-cell\.sel\s*\{([^}]*)\}/)
+  assert.ok(selRule, 'Expected .heatmap-grid .hm-cell.sel rule in panel/style.css')
+  assert.doesNotMatch(selRule![1], /transform\s*:\s*scale\s*\(/i)
+  assert.match(selRule![1], /transform\s*:\s*none\b/i)
+
+  const floatTipRule = css.match(/\.heatmap-float-tip\s*\{([^}]*)\}/)
+  assert.ok(floatTipRule, 'Expected .heatmap-float-tip rule in panel/style.css')
+  assert.match(floatTipRule![1], /position\s*:\s*fixed\b/i, 'Hover tooltip must use position: fixed to guarantee 0px layout shift')
+  assert.match(floatTipRule![1], /pointer-events\s*:\s*none\b/i, 'Hover tooltip must use pointer-events: none')
+
+  const wrapRule = css.match(/\.heatmap-wrap\s*\{([^}]*)\}/)
+  assert.ok(wrapRule, 'Expected .heatmap-wrap rule in panel/style.css')
+  assert.match(wrapRule![1], /overflow-anchor\s*:\s*none\b/i, '.heatmap-wrap should disable scroll anchoring')
+
   const baseCellRule = css.match(/(?:^|\n)\.hm-cell\s*\{([^}]*)\}/)
   assert.ok(baseCellRule, 'Expected base .hm-cell rule in panel/style.css')
   assert.doesNotMatch(
@@ -1254,4 +1274,255 @@ test('v1.13.0 Heatmap CSS: zero scale/transform/mask blur on hover, focus, and s
     /\.heatmap-scroll[^\{]*\{[^}]*mask-image/i,
     '.heatmap-scroll must not use mask-image (offscreen mask surface causes Chromium DPI blur on hover/scroll)'
   )
+})
+
+test('v1.13.0 Heatmap Hover Isolation: mouseover uses floating fixed tooltip without mutating inline day models; click pins selected day', async () => {
+  const i18nCode = fs.readFileSync(path.join(REPO_DIR, 'panel', 'i18n.js'), 'utf8')
+  const appCode = fs.readFileSync(path.join(REPO_DIR, 'panel', 'app.js'), 'utf8')
+  const elements = new Map<string, any>()
+  const makeNode = (id = '', tag = 'div'): any => {
+    const attrs = new Map<string, string>()
+    const listeners = new Map<string, Array<(ev: any) => void>>()
+    const classes = new Set<string>()
+    const node: any = {
+      id,
+      tagName: tag.toUpperCase(),
+      style: { setProperty: () => {} },
+      dataset: {},
+      children: [] as any[],
+      hidden: id === 'heatmapFloatTip',
+      _text: '',
+      get textContent() { return this._text },
+      set textContent(v: string) { this._text = String(v) },
+      innerHTML: '',
+      classList: {
+        add: (...c: string[]) => c.forEach((x) => classes.add(x)),
+        remove: (...c: string[]) => c.forEach((x) => classes.delete(x)),
+        toggle: (x: string, f?: boolean) => (f === undefined ? (classes.has(x) ? (classes.delete(x), false) : (classes.add(x), true)) : (f ? classes.add(x) : classes.delete(x), f)),
+        contains: (x: string) => classes.has(x)
+      },
+      get className() { return [...classes].join(' ') },
+      set className(v: string) { classes.clear(); String(v).split(/\s+/).filter(Boolean).forEach((x) => classes.add(x)) },
+      setAttribute: (k: string, v: string) => attrs.set(k, String(v)),
+      getAttribute: (k: string) => attrs.get(k) ?? null,
+      removeAttribute: (k: string) => attrs.delete(k),
+      addEventListener: (t: string, fn: (ev: any) => void) => {
+        const arr = listeners.get(t) || []
+        arr.push(fn)
+        listeners.set(t, arr)
+      },
+      removeEventListener: () => {},
+      dispatch: (t: string, ev: any = {}) => {
+        for (const fn of listeners.get(t) || []) fn(ev)
+      },
+      closest: (sel: string) => (sel === '.hm-cell[data-date]' && node.dataset?.date ? node : null),
+      getBoundingClientRect: () =>
+        id === 'heatmapFloatTip'
+          ? { left: 0, top: 0, width: 180, height: 34, right: 180, bottom: 34 }
+          : { left: 100.4, top: 220.6, width: 11, height: 11, right: 111.4, bottom: 231.6 },
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      appendChild: (c: any) => {
+        if (c?._isFrag) {
+          for (const ch of c.children) node.children.push(ch)
+          c.children.length = 0
+          return c
+        }
+        node.children.push(c)
+        return c
+      },
+      removeChild: (c: any) => { const idx = node.children.indexOf(c); if (idx >= 0) node.children.splice(idx, 1); return c },
+      focus: () => {}
+    }
+    return node
+  }
+  const getEl = (id: string) => {
+    if (!elements.has(id)) elements.set(id, makeNode(id))
+    return elements.get(id)
+  }
+
+  const days = [
+    {
+      date: '2026-12-20',
+      totalTokens: 0,
+      sessions: 0,
+      turns: 0,
+      cachePct: 0,
+      level: 0,
+      models: [],
+      modelBreakdown: []
+    },
+    {
+      date: '2026-12-21',
+      totalTokens: 1_200_000,
+      sessions: 3,
+      turns: 12,
+      cachePct: 80,
+      level: 4,
+      models: ['claude-opus-4-6', 'gemini-3.1-pro', 'gpt-5.3-codex'],
+      modelBreakdown: [
+        { model: 'claude-opus-4-6', totalTokens: 600_000, estimatedCostUsd: 1.2, hasOfficialRate: true },
+        { model: 'gemini-3.1-pro', totalTokens: 400_000, estimatedCostUsd: 0.6, hasOfficialRate: true },
+        { model: 'gpt-5.3-codex', totalTokens: 200_000, estimatedCostUsd: 0.3, hasOfficialRate: true }
+      ],
+      estimatedCostUsd: 2.1,
+      pricingCoverage: { coveragePct: 100, pricedTokens: 1_200_000, unpricedTokens: 0, unpricedModelCount: 0 }
+    },
+    {
+      date: '2026-12-22',
+      totalTokens: 500_000,
+      sessions: 2,
+      turns: 6,
+      cachePct: 75,
+      level: 2,
+      models: ['claude-sonnet-4-5'],
+      modelBreakdown: [
+        { model: 'claude-sonnet-4-5', totalTokens: 500_000, estimatedCostUsd: 0.8, hasOfficialRate: true }
+      ],
+      estimatedCostUsd: 0.8,
+      pricingCoverage: { coveragePct: 100, pricedTokens: 500_000, unpricedTokens: 0, unpricedModelCount: 0 }
+    }
+  ]
+
+  const sandbox: any = {
+    console,
+    URLSearchParams,
+    performance,
+    MutationObserver: class { observe() {} disconnect() {} },
+    getComputedStyle: () => ({ getPropertyValue: () => '', backgroundColor: '', color: '' }),
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    requestAnimationFrame: (fn: any) => fn(Date.now()),
+    cancelAnimationFrame: () => {},
+    Date,
+    Math,
+    Intl,
+    navigator: { language: 'en-US' },
+    document: {
+      documentElement: makeNode('html'),
+      body: makeNode('body'),
+      hidden: false,
+      visibilityState: 'visible',
+      getElementById: getEl,
+      querySelectorAll: () => [],
+      querySelector: () => null,
+      createElement: (tag: string) => makeNode('', tag),
+      createDocumentFragment: () => {
+        const frag: any = { _isFrag: true, children: [] as any[], appendChild: (c: any) => { frag.children.push(c); return c } }
+        return frag
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {}
+    },
+    orca: {
+      panels: {
+        on: () => ({ dispose() {} }),
+        request: async (name: string) => {
+          if (name === 'getHistory') {
+            return {
+              range: '365d',
+              agentFilter: 'all',
+              sessionCount: 5,
+              turnCount: 18,
+              totalTokens: 1_700_000,
+              activeDays: 2,
+              currentStreakDays: 2,
+              longestStreakDays: 2,
+              heatmapDays: days,
+              projects: [],
+              models: [],
+              agents: [],
+              availableAgents: ['antigravity']
+            }
+          }
+          return {
+            updatedAt: Date.now(),
+            workerGeneration: 'hm-hover-1',
+            stateSeq: 1,
+            config: { defaultPanelTab: 'history', language: 'en', panelTheme: 'dark' },
+            resolvedLanguage: 'en',
+            active: null,
+            sessions: []
+          }
+        }
+      }
+    },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    location: { search: '' },
+    innerWidth: 320,
+    innerHeight: 520
+  }
+  sandbox.window = sandbox
+  sandbox.globalThis = sandbox
+
+  vm.runInNewContext(i18nCode, sandbox, { filename: 'panel/i18n.js' })
+  vm.runInNewContext(appCode, sandbox, { filename: 'panel/app.js' })
+  await new Promise((r) => setTimeout(r, 30))
+
+  sandbox.TurnMetricsUI.renderHistory(
+    {
+      range: '365d',
+      agentFilter: 'all',
+      sessionCount: 5,
+      turnCount: 18,
+      totalTokens: 1_700_000,
+      activeDays: 2,
+      currentStreakDays: 2,
+      longestStreakDays: 2,
+      heatmapDays: days,
+      projects: [],
+      models: [],
+      agents: [],
+      availableAgents: ['antigravity']
+    },
+    { immediate: true }
+  )
+
+  const grid = getEl('heatmapGrid')
+  const cells = grid.children.filter((c: any) => c.dataset?.date)
+  assert.equal(cells.length, 3)
+
+  const emptyCell = cells[0]
+  const multiModelCell = cells[1]
+  const latestCell = cells[2]
+
+  // Initial pinned day is latestActive (2026-12-22)
+  const initialInlineTip = getEl('heatmapTip').textContent
+  const initialDayModelsDisplay = getEl('heatmapDayModels').style.display
+  assert.match(initialInlineTip, /2026-12-22/)
+  assert.equal(initialDayModelsDisplay, 'flex')
+  assert.equal(latestCell.classList.contains('sel'), true)
+
+  // Hovering empty cell MUST NOT mutate inline #heatmapTip or #heatmapDayModels (0px layout shift!)
+  grid.dispatch('mouseover', { target: emptyCell })
+  assert.equal(getEl('heatmapTip').textContent, initialInlineTip, 'Hovering empty cell must not mutate inline #heatmapTip')
+  assert.equal(getEl('heatmapDayModels').style.display, 'flex', 'Hovering empty cell must not hide inline #heatmapDayModels')
+  assert.equal(getEl('heatmapFloatTip').hidden, false, 'Hovering cell must show fixed floating tooltip')
+  assert.match(getEl('heatmapFloatTip')._mainLine.textContent, /2026-12-20/)
+  assert.match(getEl('heatmapFloatTip').style.left, /^\d+px$/, 'Floating tooltip left must be integer px')
+  assert.match(getEl('heatmapFloatTip').style.top, /^\d+px$/, 'Floating tooltip top must be integer px')
+
+  // Hovering 3-model cell updates floating tooltip with model summary, still without touching inline detail
+  grid.dispatch('mouseover', { target: multiModelCell })
+  assert.equal(getEl('heatmapTip').textContent, initialInlineTip)
+  assert.match(getEl('heatmapFloatTip')._mainLine.textContent, /2026-12-21/)
+  assert.match(getEl('heatmapFloatTip')._modelLine.textContent, /\+1/)
+
+  // Leaving heatmap hides floating tooltip
+  grid.dispatch('mouseleave', {})
+  assert.equal(getEl('heatmapFloatTip').hidden, true)
+
+  // Clicking 3-model cell pins it cleanly and renders full 3-model breakdown below
+  grid.dispatch('click', { target: multiModelCell })
+  assert.equal(multiModelCell.classList.contains('sel'), true)
+  assert.equal(latestCell.classList.contains('sel'), false)
+  assert.match(getEl('heatmapTip').textContent, /2026-12-21/)
+  assert.equal(getEl('heatmapDayModels').style.display, 'flex')
+  assert.equal(getEl('heatmapDayModels')._barEl.children.length, 3)
+
+  sandbox.TurnMetricsUI.disposePanel()
 })
