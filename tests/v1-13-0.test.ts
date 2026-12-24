@@ -1213,3 +1213,45 @@ test('v1.13.0 Manifest hygiene: version 1.13.0, capabilities byte-identical to o
     'English README.md must contain zero stray CJK characters'
   )
 })
+
+test('v1.13.0 Heatmap CSS: zero scale/transform/mask blur on hover, focus, and selection', () => {
+  const css = fs.readFileSync(path.join(REPO_DIR, 'panel', 'style.css'), 'utf8')
+
+  const hoverRule = css.match(
+    /\.heatmap-grid\s+\.hm-cell:hover[\s\S]*?\{([^}]*)\}/
+  )
+  assert.ok(hoverRule, 'Expected .heatmap-grid .hm-cell:hover rule in panel/style.css')
+  const hoverBody = hoverRule![1]
+  assert.doesNotMatch(
+    hoverBody,
+    /transform\s*:\s*scale\s*\(/i,
+    'Hovered/selected heatmap cells must never apply transform: scale(...) (causes Chromium DPI blur and neighbor overlap)'
+  )
+  assert.match(hoverBody, /transform\s*:\s*none\b/i, 'Hovered/selected heatmap cells must explicitly set transform: none')
+  assert.match(hoverBody, /outline\s*:\s*1px\s+solid\s+var\(--hm-outline\)/i, 'Hovered/selected heatmap cells must use crisp 1px integer outline')
+  assert.match(hoverBody, /outline-offset\s*:\s*1px\b/i, 'Hovered/selected heatmap cells must use crisp 1px integer outline-offset')
+  assert.doesNotMatch(hoverBody, /z-index\s*:/i, 'Hovered/selected heatmap cells should not promote a z-index layer on hover')
+
+  const baseCellRule = css.match(/(?:^|\n)\.hm-cell\s*\{([^}]*)\}/)
+  assert.ok(baseCellRule, 'Expected base .hm-cell rule in panel/style.css')
+  assert.doesNotMatch(
+    baseCellRule![1],
+    /transition\s*:[^;]*\btransform\b/i,
+    '.hm-cell must not animate transform on hover'
+  )
+  assert.match(baseCellRule![1], /border-radius\s*:\s*2px\b/i, '.hm-cell should use integer 2px border-radius')
+
+  const revealRule = css.match(/@keyframes\s+hmColReveal\s*\{([\s\S]*?)\n\}/)
+  assert.ok(revealRule, 'Expected @keyframes hmColReveal in panel/style.css')
+  assert.doesNotMatch(
+    revealRule![1],
+    /scale\s*\(/i,
+    '@keyframes hmColReveal must not scale heatmap cells'
+  )
+
+  assert.doesNotMatch(
+    css,
+    /\.heatmap-scroll[^\{]*\{[^}]*mask-image/i,
+    '.heatmap-scroll must not use mask-image (offscreen mask surface causes Chromium DPI blur on hover/scroll)'
+  )
+})
