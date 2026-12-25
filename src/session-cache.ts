@@ -122,6 +122,19 @@ function compactSessionForStorage(session: SessionMetrics): {
   return { session: copy, compacted: false }
 }
 
+function parseStoredJsonPayload(raw: unknown): unknown {
+  if (typeof raw !== 'string') return raw
+  try {
+    return JSON.parse(raw)
+  } catch {
+    return null
+  }
+}
+
+function sanitizeJsonValue<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T
+}
+
 function isValidPersistedMeta(raw: unknown): raw is PersistedSessionCacheMeta {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
   const rec = raw as Record<string, unknown>
@@ -272,8 +285,9 @@ export class PersistentSessionCache {
     this.persistedChunkCount = 0
     this.hadLegacyBlob = false
     this.storageStateKnown = false
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
-    const blob = raw as Record<string, unknown>
+    const parsed = parseStoredJsonPayload(raw)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false
+    const blob = parsed as Record<string, unknown>
     if (blob.version !== PERSISTENT_SESSION_CACHE_VERSION) return false
     if (!Array.isArray(blob.entries)) return false
     this.hydrateEntryList(blob.entries)
@@ -282,6 +296,7 @@ export class PersistentSessionCache {
 
   /**
    * Loads sharded cache from `cache.sessionSummaries.v1.meta` + `p0..p{N-1}` in parallel.
+   * Supports both plain JSON objects and JSON-encoded string payloads.
    * Falls back cleanly to legacy single-key `cache.sessionSummaries.v1` when `.meta` is absent.
    * Never throws on corrupt or partial data.
    */
@@ -296,11 +311,12 @@ export class PersistentSessionCache {
     if (this.clearEpoch !== startEpoch) return false
 
     if (rawMeta != null) {
-      if (!isValidPersistedMeta(rawMeta)) {
+      const parsedMeta = parseStoredJsonPayload(rawMeta)
+      if (!isValidPersistedMeta(parsedMeta)) {
         this.clear()
         return false
       }
-      const chunkCount = rawMeta.chunkCount
+      const chunkCount = parsedMeta.chunkCount
       if (chunkCount === 0) {
         this.clear()
         this.persistedChunkCount = 0
@@ -324,12 +340,13 @@ export class PersistentSessionCache {
       this.storageStateKnown = true
 
       let validChunks = 0
-      const expectedSnapshotId = rawMeta.snapshotId
+      const expectedSnapshotId = parsedMeta.snapshotId
       for (const rawChunk of rawChunks) {
-        if (!isValidPersistedChunk(rawChunk)) continue
-        if (rawChunk.snapshotId !== expectedSnapshotId) continue
+        const parsedChunk = parseStoredJsonPayload(rawChunk)
+        if (!isValidPersistedChunk(parsedChunk)) continue
+        if (parsedChunk.snapshotId !== expectedSnapshotId) continue
         validChunks++
-        this.hydrateEntryList(rawChunk.entries)
+        this.hydrateEntryList(parsedChunk.entries)
         if (this.entries.size >= this.maxEntries) break
       }
       return validChunks > 0
@@ -551,16 +568,18 @@ export class PersistentSessionCache {
       out.push(prepared)
     }
 
-    return {
+    return sanitizeJsonValue({
       version: PERSISTENT_SESSION_CACHE_VERSION,
       savedAt: Date.now(),
       entries: out
-    }
+    })
   }
 
   /**
-   * Serializes cache entries into strictly bounded chunks (`<= maxChunkBytes` each,
+   * Serializes cache entries into strictly bounded, pure-JSON chunks (`<= maxChunkBytes` each,
    * total `<= maxBytes` across manifest + all chunks, at most `maxChunks` chunks).
+   * Strips all `undefined` own properties and non-finite numbers so payloads strictly satisfy
+   * Orca's Zod `z.json()` `storage.set` validation.
    * Stamps a shared `snapshotId` into `.meta` and every chunk so partial overwrites
    * can never produce mixed-generation reads.
    * Compacts or drops any individual entry that exceeds `maxChunkBytes`.
@@ -570,49 +589,54 @@ export class PersistentSessionCache {
   ): SerializedShardedSessionCache {
     const savedAt = Date.now()
     const snapshotId = createSnapshotId(savedAt)
-    const chunkWrapperBytes = Buffer.byteLength(
-      JSON.stringify({
-        version: PERSISTENT_SESSION_CACHE_VERSION,
-        snapshotId,
-        entries: []
-      }),
-      'utf8'
-    )
+    const snapshotIdJson = JSON.stringify(snapshotId)
+    const chunkPrefix = `{"version":${PERSISTENT_SESSION_CACHE_VERSION},"snapshotId":${snapshotIdJson},"entries":[`
+    const chunkSuffix = ']}'
+    const chunkWrapperBytes = Buffer.byteLength(`${chunkPrefix}${chunkSuffix}`, 'utf8')
     const sorted = this.getSortedEntries()
     const chunks: PersistedSessionCacheChunk[] = []
-    let currentEntries: PersistedSessionEntry[] = []
+    let currentEntryJsons: string[] = []
     let currentChunkBytes = 0
     let entryCount = 0
     let reservedTotalBytes = META_RESERVE_BYTES
     let chunkBytesTotal = 0
 
+    const flushCurrentChunk = () => {
+      if (currentEntryJsons.length === 0) return
+      const chunkJson = `${chunkPrefix}${currentEntryJsons.join(',')}${chunkSuffix}`
+      chunks.push(JSON.parse(chunkJson) as PersistedSessionCacheChunk)
+      currentEntryJsons = []
+    }
+
     for (const entry of sorted) {
       if (entryCount >= this.maxEntries) break
       let prepared = this.prepareEntryForStorage(entry, keepFullTurnsKeys, false)
-      let itemBytes = Buffer.byteLength(JSON.stringify(prepared), 'utf8')
+      let itemJson = JSON.stringify(prepared)
+      let itemBytes = Buffer.byteLength(itemJson, 'utf8')
 
       // Guard against any single oversized entry: compact first, then drop if still too big
       if (chunkWrapperBytes + itemBytes > this.maxChunkBytes) {
         if (entry.session && !prepared.compacted) {
           prepared = this.prepareEntryForStorage(entry, keepFullTurnsKeys, true)
-          itemBytes = Buffer.byteLength(JSON.stringify(prepared), 'utf8')
+          itemJson = JSON.stringify(prepared)
+          itemBytes = Buffer.byteLength(itemJson, 'utf8')
         }
         if (chunkWrapperBytes + itemBytes > this.maxChunkBytes) {
           continue
         }
       }
 
-      if (currentEntries.length === 0) {
+      if (currentEntryJsons.length === 0) {
         const needed = chunkWrapperBytes + itemBytes
         if (reservedTotalBytes + needed > this.maxBytes) break
-        currentEntries.push(prepared)
+        currentEntryJsons.push(itemJson)
         currentChunkBytes = needed
         reservedTotalBytes += needed
         chunkBytesTotal += needed
         entryCount++
       } else if (currentChunkBytes + 1 + itemBytes <= this.maxChunkBytes) {
         if (reservedTotalBytes + 1 + itemBytes > this.maxBytes) break
-        currentEntries.push(prepared)
+        currentEntryJsons.push(itemJson)
         currentChunkBytes += 1 + itemBytes
         reservedTotalBytes += 1 + itemBytes
         chunkBytesTotal += 1 + itemBytes
@@ -621,12 +645,8 @@ export class PersistentSessionCache {
         if (chunks.length + 1 >= this.maxChunks) break
         const needed = chunkWrapperBytes + itemBytes
         if (reservedTotalBytes + needed > this.maxBytes) break
-        chunks.push({
-          version: PERSISTENT_SESSION_CACHE_VERSION,
-          snapshotId,
-          entries: currentEntries
-        })
-        currentEntries = [prepared]
+        flushCurrentChunk()
+        currentEntryJsons = [itemJson]
         currentChunkBytes = needed
         reservedTotalBytes += needed
         chunkBytesTotal += needed
@@ -634,21 +654,15 @@ export class PersistentSessionCache {
       }
     }
 
-    if (currentEntries.length > 0) {
-      chunks.push({
-        version: PERSISTENT_SESSION_CACHE_VERSION,
-        snapshotId,
-        entries: currentEntries
-      })
-    }
+    flushCurrentChunk()
 
-    const meta: PersistedSessionCacheMeta = {
+    const meta: PersistedSessionCacheMeta = sanitizeJsonValue({
       version: PERSISTENT_SESSION_CACHE_VERSION,
       snapshotId,
       savedAt,
       chunkCount: chunks.length,
       entryCount
-    }
+    })
     const metaBytes = Buffer.byteLength(JSON.stringify(meta), 'utf8')
     return {
       meta,
@@ -700,7 +714,9 @@ export class PersistentSessionCache {
 
     if (!stateKnown && typeof storage.get === 'function') {
       try {
-        const existingMeta = await storage.get(PERSISTENT_SESSION_CACHE_META_KEY)
+        const existingMeta = parseStoredJsonPayload(
+          await storage.get(PERSISTENT_SESSION_CACHE_META_KEY)
+        )
         if (isValidPersistedMeta(existingMeta)) {
           prevCount = Math.max(prevCount, existingMeta.chunkCount)
         }
@@ -709,17 +725,17 @@ export class PersistentSessionCache {
       }
     }
 
-    // 1. Write all new chunk keys FIRST
+    // 1. Write all new chunk keys FIRST (defensively sanitized as pure JsonValue)
     if (chunks.length > 0) {
       await Promise.all(
         chunks.map((chunk, idx) =>
-          storage.set(getPersistentSessionCacheChunkKey(idx), chunk)
+          storage.set(getPersistentSessionCacheChunkKey(idx), sanitizeJsonValue(chunk))
         )
       )
     }
 
     // 2. Write manifest ONLY after all chunks succeeded
-    await storage.set(PERSISTENT_SESSION_CACHE_META_KEY, meta)
+    await storage.set(PERSISTENT_SESSION_CACHE_META_KEY, sanitizeJsonValue(meta))
 
     // 3. Mark clean ONLY after all writes succeeded and only if no newer mutation occurred
     if (this.clearEpoch === resetEpoch) {
