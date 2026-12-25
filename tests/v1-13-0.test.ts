@@ -28,9 +28,14 @@ import { clearZcodeCache, scanZcodeSessions } from '../src/adapters/zcode.ts'
 import { createPopoverController } from '../src/popover.ts'
 import type { MetricsStatePayload, PluginConfig, SessionMetrics } from '../src/protocol.ts'
 import {
+  MAX_CACHE_CHUNKS,
+  MAX_STORAGE_CHUNK_BYTES,
+  MAX_STORAGE_TOTAL_BYTES,
+  PERSISTENT_SESSION_CACHE_META_KEY,
   PERSISTENT_SESSION_CACHE_STORAGE_KEY,
   PERSISTENT_SESSION_CACHE_VERSION,
   PersistentSessionCache,
+  getPersistentSessionCacheChunkKey,
   persistentSessionCache
 } from '../src/session-cache.ts'
 import activate, { deactivate } from '../src/worker.ts'
@@ -1897,5 +1902,509 @@ test('v1.13.0 Review #3: Child-only message/usage inserts on idle OpenCode & ZCo
     clearOpenCodeCache()
     clearZcodeCache()
     persistentSessionCache.clear()
+  })
+})
+
+/* ============================================================================
+ * v1.13.0 Storage Sharding Fix (Orca 256 KiB single-key / 5 MiB total limits)
+ * ========================================================================== */
+
+const ORCA_MAX_SINGLE_VALUE_BYTES = 262_144
+const ORCA_MAX_TOTAL_STORAGE_BYTES = 5_242_880
+
+function createStrictOrcaStorageMock(opts?: {
+  initial?: Iterable<[string, unknown]>
+  failOnSet?: (key: string, value: unknown, callIndex: number) => Error | null
+  setDelayMs?: number
+  omitDelete?: boolean
+  omitKeys?: boolean
+}) {
+  const store = new Map<string, unknown>(opts?.initial)
+  let setCalls = 0
+  const setOrder: string[] = []
+  const deletedKeys: string[] = []
+
+  const totalBytes = (): number => {
+    let sum = 0
+    for (const val of store.values()) {
+      sum += Buffer.byteLength(JSON.stringify(val), 'utf8')
+    }
+    return sum
+  }
+
+  const storage: any = {
+    get: async (key: string) => (store.has(key) ? JSON.parse(JSON.stringify(store.get(key))) : null),
+    set: async (key: string, value: unknown) => {
+      const idx = ++setCalls
+      if (opts?.setDelayMs) {
+        await new Promise((r) => setTimeout(r, opts.setDelayMs))
+      }
+      const err = opts?.failOnSet?.(key, value, idx)
+      if (err) throw err
+      const encoded = JSON.stringify(value)
+      const valBytes = Buffer.byteLength(encoded, 'utf8')
+      if (valBytes > ORCA_MAX_SINGLE_VALUE_BYTES) {
+        const e = new Error(
+          `storage.set(${key}) value too large: ${valBytes} > ${ORCA_MAX_SINGLE_VALUE_BYTES}`
+        ) as Error & { code?: string }
+        e.code = 'too_large'
+        throw e
+      }
+      const prevBytes = store.has(key)
+        ? Buffer.byteLength(JSON.stringify(store.get(key)), 'utf8')
+        : 0
+      const nextTotal = totalBytes() - prevBytes + valBytes
+      if (nextTotal > ORCA_MAX_TOTAL_STORAGE_BYTES) {
+        const e = new Error(
+          `storage total exceeded: ${nextTotal} > ${ORCA_MAX_TOTAL_STORAGE_BYTES}`
+        ) as Error & { code?: string }
+        e.code = 'too_large'
+        throw e
+      }
+      store.set(key, JSON.parse(encoded))
+      setOrder.push(key)
+    },
+    onDidChange: () => ({ dispose() {} })
+  }
+
+  if (!opts?.omitDelete) {
+    storage.delete = async (key: string) => {
+      deletedKeys.push(key)
+      store.delete(key)
+    }
+  }
+  if (!opts?.omitKeys) {
+    storage.keys = async () => [...store.keys()]
+  }
+
+  return { store, storage, setOrder, deletedKeys, totalBytes }
+}
+
+function makeSyntheticSession(index: number, nowMs: number, payloadPad = ''): SessionMetrics {
+  const updatedAt = nowMs - (index + 1) * 60_000
+  const id = `sess-shard-${String(index).padStart(4, '0')}`
+  const padText = payloadPad || `Synthetic session ${index} ${'x'.repeat(650)}`
+  return {
+    key: `claude:${id}`,
+    source: 'claude',
+    sessionId: id,
+    title: `Session #${index} — ${padText.slice(0, 64)}`,
+    model: 'claude-sonnet-4-5',
+    cwd: `/tmp/workspace/project-${index % 12}`,
+    updatedAt,
+    running: false,
+    hasLogRunningSignal: false,
+    turnCount: 4,
+    totals: {
+      input: 4000 + index,
+      cached: 12000 + index,
+      cacheWrite: 500,
+      output: 1200 + index,
+      reasoning: 200,
+      totalTokens: 17700 + index * 3,
+      cacheHitRate: 0.75
+    },
+    usageBuckets: [
+      {
+        day: '2026-12-20',
+        model: 'claude-sonnet-4-5',
+        turns: 4,
+        input: 4000 + index,
+        cached: 12000 + index,
+        cacheWrite: 500,
+        output: 1200 + index,
+        reasoning: 200,
+        totalTokens: 17700 + index * 3
+      }
+    ],
+    latestTurn: {
+      index: 4,
+      startedAt: updatedAt - 5000,
+      completedAt: updatedAt,
+      model: 'claude-sonnet-4-5',
+      prompt: padText,
+      input: 1000,
+      cached: 3000,
+      cacheWrite: 100,
+      output: 300,
+      reasoning: 50,
+      totalTokens: 4400,
+      cacheHitRate: 0.75,
+      ttftMs: 420,
+      durationMs: 2500,
+      wallMs: 5000,
+      tps: 120,
+      live: false
+    },
+    turns: [
+      {
+        index: 4,
+        startedAt: updatedAt - 5000,
+        completedAt: updatedAt,
+        model: 'claude-sonnet-4-5',
+        prompt: padText,
+        input: 1000,
+        cached: 3000,
+        cacheWrite: 100,
+        output: 300,
+        reasoning: 50,
+        totalTokens: 4400,
+        cacheHitRate: 0.75,
+        ttftMs: 420,
+        durationMs: 2500,
+        wallMs: 5000,
+        tps: 120,
+        live: false
+      }
+    ]
+  }
+}
+
+test('v1.13.0 Storage Sharding #1: Persists >1.4 MB / 750-entry cache under strict Orca 256 KiB / 5 MiB limits and restores 100% on reload', async () => {
+  const { store, storage, totalBytes } = createStrictOrcaStorageMock()
+  const writer = new PersistentSessionCache({ minAgeMs: 0 })
+  const nowMs = Date.now()
+  const entryCount = 750
+
+  for (let i = 0; i < entryCount; i++) {
+    const sess = makeSyntheticSession(i, nowMs)
+    const ok = writer.set(
+      'claude',
+      `/tmp/claude/proj/${sess.sessionId}.jsonl`,
+      10_000 + i,
+      sess.updatedAt,
+      `sig-${i}`,
+      sess,
+      nowMs
+    )
+    assert.equal(ok, true)
+  }
+  assert.equal(writer.size, entryCount)
+  assert.equal(writer.isDirty(), true)
+
+  // Confirm single-blob would have exceeded 1.4 MB (> Orca's 256 KiB single-key limit!)
+  const unshardedBytes = Buffer.byteLength(JSON.stringify(writer.serializeForStorage()), 'utf8')
+  assert.ok(
+    unshardedBytes > 1_400_000,
+    `Expected unsharded 750-entry payload > 1.4 MB, got ${unshardedBytes} bytes`
+  )
+
+  const saved = await writer.saveShardedToStorage(storage)
+  assert.equal(writer.isDirty(), false, 'Cache must be marked clean after sharded save succeeds')
+  assert.equal(saved.meta.version, PERSISTENT_SESSION_CACHE_VERSION)
+  assert.equal(saved.meta.entryCount, entryCount)
+  assert.ok(saved.meta.chunkCount >= 8 && saved.meta.chunkCount <= MAX_CACHE_CHUNKS)
+  assert.equal(store.has(PERSISTENT_SESSION_CACHE_META_KEY), true)
+
+  // Verify every single written key is strictly <= MAX_STORAGE_CHUNK_BYTES (196,608 B) and total < 2.5 MB
+  for (const [k, v] of store.entries()) {
+    const bytes = Buffer.byteLength(JSON.stringify(v), 'utf8')
+    assert.ok(
+      bytes <= MAX_STORAGE_CHUNK_BYTES,
+      `Key ${k} exceeded MAX_STORAGE_CHUNK_BYTES: ${bytes} > ${MAX_STORAGE_CHUNK_BYTES}`
+    )
+  }
+  const storedTotal = totalBytes()
+  assert.ok(
+    storedTotal < 2_500_000 && storedTotal <= MAX_STORAGE_TOTAL_BYTES,
+    `Total stored bytes must stay under 2.4 MB / 2.5 MB, got ${storedTotal}`
+  )
+
+  // Reload into a brand-new PersistentSessionCache and verify 100% of 750 entries restore cleanly
+  const reader = new PersistentSessionCache({ minAgeMs: 0 })
+  const loaded = await reader.loadShardedFromStorage(storage)
+  assert.equal(loaded, true)
+  assert.equal(reader.size, entryCount)
+  assert.equal(reader.isDirty(), false)
+
+  for (let i = 0; i < entryCount; i++) {
+    const sess = makeSyntheticSession(i, nowMs)
+    const hit = reader.get(
+      'claude',
+      `/tmp/claude/proj/${sess.sessionId}.jsonl`,
+      10_000 + i,
+      sess.updatedAt,
+      `sig-${i}`
+    )
+    assert.equal(hit.hit, true, `Expected cache hit for entry ${i}`)
+    if (hit.hit) {
+      assert.equal(hit.session?.sessionId, sess.sessionId)
+      assert.equal(hit.session?.totals.totalTokens, sess.totals.totalTokens)
+    }
+  }
+})
+
+test('v1.13.0 Storage Sharding #2: Shrinking cache from 8+ chunks to 2 chunks deletes obsolete chunks and legacy key', async () => {
+  const { store, storage } = createStrictOrcaStorageMock({
+    initial: [
+      [
+        PERSISTENT_SESSION_CACHE_STORAGE_KEY,
+        { version: PERSISTENT_SESSION_CACHE_VERSION, savedAt: Date.now(), entries: [] }
+      ]
+    ]
+  })
+  const cache = new PersistentSessionCache({ minAgeMs: 0 })
+  const nowMs = Date.now()
+
+  // Populate 750 entries (~8+ chunks)
+  for (let i = 0; i < 750; i++) {
+    const sess = makeSyntheticSession(i, nowMs)
+    cache.set('claude', `/tmp/shrink/${sess.sessionId}.jsonl`, 5000 + i, sess.updatedAt, '', sess, nowMs)
+  }
+  const first = await cache.saveShardedToStorage(storage)
+  assert.ok(first.meta.chunkCount >= 8, `Expected >=8 chunks initially, got ${first.meta.chunkCount}`)
+  assert.equal(store.has(PERSISTENT_SESSION_CACHE_STORAGE_KEY), false, 'Legacy single key must be cleaned up')
+
+  // Shrink cache to ~120 entries (~2 chunks) by invalidating the rest
+  for (let i = 120; i < 750; i++) {
+    const id = `sess-shard-${String(i).padStart(4, '0')}`
+    cache.invalidate('claude', `/tmp/shrink/${id}.jsonl`)
+  }
+  assert.equal(cache.size, 120)
+  assert.equal(cache.isDirty(), true)
+
+  const second = await cache.saveShardedToStorage(storage)
+  assert.equal(second.meta.chunkCount, 2, `Expected 2 chunks after shrink, got ${second.meta.chunkCount}`)
+  assert.equal(store.has(getPersistentSessionCacheChunkKey(0)), true)
+  assert.equal(store.has(getPersistentSessionCacheChunkKey(1)), true)
+  for (let i = 2; i < first.meta.chunkCount; i++) {
+    assert.equal(
+      store.has(getPersistentSessionCacheChunkKey(i)),
+      false,
+      `Obsolete chunk p${i} must be deleted after shrinking to 2 chunks`
+    )
+  }
+
+  // Also test fallback cleanup when storage.delete & storage.keys are unavailable (sets null)
+  const fallbackMock = createStrictOrcaStorageMock({ omitDelete: true, omitKeys: true })
+  const fbCache = new PersistentSessionCache({ minAgeMs: 0 })
+  for (let i = 0; i < 400; i++) {
+    const sess = makeSyntheticSession(i, nowMs)
+    fbCache.set('claude', `/tmp/fb/${sess.sessionId}.jsonl`, 5000 + i, sess.updatedAt, '', sess, nowMs)
+  }
+  const fb1 = await fbCache.saveShardedToStorage(fallbackMock.storage)
+  assert.ok(fb1.meta.chunkCount >= 4)
+  for (let i = 60; i < 400; i++) {
+    fbCache.invalidate('claude', `/tmp/fb/sess-shard-${String(i).padStart(4, '0')}.jsonl`)
+  }
+  const fb2 = await fbCache.saveShardedToStorage(fallbackMock.storage)
+  assert.ok(fb2.meta.chunkCount < fb1.meta.chunkCount)
+  for (let i = fb2.meta.chunkCount; i < fb1.meta.chunkCount; i++) {
+    assert.equal(
+      fallbackMock.store.get(getPersistentSessionCacheChunkKey(i)),
+      null,
+      `Fallback without storage.delete must clear stale chunk p${i} to null`
+    )
+  }
+})
+
+test('v1.13.0 Storage Sharding #3: Mid-flush chunk write error keeps isDirty=true, preserves manifest, and mid-flush mutation keeps isDirty=true', async () => {
+  const nowMs = Date.now()
+  let failChunk1 = true
+  const { store, storage, setOrder } = createStrictOrcaStorageMock({
+    failOnSet: (key) => {
+      if (failChunk1 && key === getPersistentSessionCacheChunkKey(1)) {
+        return new Error('simulated mid-flush IPC failure on p1')
+      }
+      return null
+    }
+  })
+
+  // Seed an initial valid 1-chunk manifest in storage
+  const seed = new PersistentSessionCache({ minAgeMs: 0 })
+  for (let i = 0; i < 10; i++) {
+    const s = makeSyntheticSession(i, nowMs)
+    seed.set('claude', `/tmp/err/${s.sessionId}.jsonl`, 1000 + i, s.updatedAt, '', s, nowMs)
+  }
+  await seed.saveShardedToStorage(storage)
+  const originalMeta = JSON.parse(JSON.stringify(store.get(PERSISTENT_SESSION_CACHE_META_KEY)))
+  assert.equal(originalMeta.chunkCount, 1)
+  assert.equal(originalMeta.entryCount, 10)
+
+  // Add enough entries to require >=3 chunks and trigger failure on chunk p1
+  for (let i = 10; i < 250; i++) {
+    const s = makeSyntheticSession(i, nowMs)
+    seed.set('claude', `/tmp/err/${s.sessionId}.jsonl`, 1000 + i, s.updatedAt, '', s, nowMs)
+  }
+  assert.equal(seed.isDirty(), true)
+
+  setOrder.length = 0
+  await assert.rejects(() => seed.saveShardedToStorage(storage), /simulated mid-flush IPC failure/)
+  assert.equal(seed.isDirty(), true, 'isDirty() MUST stay true when a chunk write fails')
+  assert.equal(
+    setOrder.includes(PERSISTENT_SESSION_CACHE_META_KEY),
+    false,
+    'Manifest .meta MUST NOT be written when any chunk write fails'
+  )
+  assert.deepEqual(
+    store.get(PERSISTENT_SESSION_CACHE_META_KEY),
+    originalMeta,
+    'Previous valid manifest must remain completely untouched after mid-flush failure'
+  )
+
+  // Retry succeeds once error clears
+  failChunk1 = false
+  await seed.saveShardedToStorage(storage)
+  assert.equal(seed.isDirty(), false)
+  assert.equal((store.get(PERSISTENT_SESSION_CACHE_META_KEY) as any).entryCount, 250)
+
+  // Mid-flush mutation guard: mutating cache while async save is in flight must keep isDirty=true
+  const slowMock = createStrictOrcaStorageMock({ setDelayMs: 15 })
+  const sNew = makeSyntheticSession(900, nowMs)
+  seed.set('claude', `/tmp/err/${sNew.sessionId}.jsonl`, 2000, sNew.updatedAt, '', sNew, nowMs)
+  const inFlight = seed.saveShardedToStorage(slowMock.storage)
+  // Mutate mid-flush before writes complete
+  const sMid = makeSyntheticSession(901, nowMs)
+  seed.set('claude', `/tmp/err/${sMid.sessionId}.jsonl`, 2001, sMid.updatedAt, '', sMid, nowMs)
+  await inFlight
+  assert.equal(seed.isDirty(), true, 'Mid-flush mutation must prevent markClean() from clearing dirty flag')
+})
+
+test('v1.13.0 Storage Sharding #4: Oversized single entry is compacted/dropped safely and corrupt/partial chunks degrade cleanly', async () => {
+  const { store, storage } = createStrictOrcaStorageMock()
+  const cache = new PersistentSessionCache({ minAgeMs: 0 })
+  const nowMs = Date.now()
+
+  // Normal entries + one gigantic entry whose single JSON exceeds MAX_STORAGE_CHUNK_BYTES (210 KB)
+  const normal1 = makeSyntheticSession(1, nowMs, 'small-1')
+  const normal2 = makeSyntheticSession(2, nowMs, 'small-2')
+  const huge = makeSyntheticSession(3, nowMs, 'Z'.repeat(210_000))
+  cache.set('claude', '/tmp/ov/1.jsonl', 100, normal1.updatedAt, '', normal1, nowMs)
+  cache.set('claude', '/tmp/ov/2.jsonl', 100, normal2.updatedAt, '', normal2, nowMs)
+  cache.set('claude', '/tmp/ov/huge.jsonl', 999_999, huge.updatedAt, '', huge, nowMs)
+
+  const saved = await cache.saveShardedToStorage(storage)
+  assert.equal(saved.meta.entryCount, 2, 'Oversized single entry must be dropped rather than breaking flush')
+  assert.equal(saved.meta.chunkCount, 1)
+
+  // Corrupt chunk p1 in a 3-chunk store -> loadShardedFromStorage skips p1 and restores p0 & p2 without throwing
+  const partialMock = createStrictOrcaStorageMock()
+  const multi = new PersistentSessionCache({ minAgeMs: 0 })
+  for (let i = 0; i < 250; i++) {
+    const s = makeSyntheticSession(i, nowMs)
+    multi.set('claude', `/tmp/partial/${s.sessionId}.jsonl`, 1000 + i, s.updatedAt, '', s, nowMs)
+  }
+  const multiSaved = await multi.saveShardedToStorage(partialMock.storage)
+  assert.ok(multiSaved.meta.chunkCount >= 3)
+  partialMock.store.set(getPersistentSessionCacheChunkKey(1), { version: 999, entries: 'corrupt' })
+
+  const partialReader = new PersistentSessionCache({ minAgeMs: 0 })
+  const ok = await partialReader.loadShardedFromStorage(partialMock.storage)
+  assert.equal(ok, true)
+  assert.ok(partialReader.size > 0 && partialReader.size < 250, 'Valid chunks must still load when one chunk is corrupt')
+})
+
+test('v1.13.0 Storage Sharding #5: Worker deactivate() flushes dirty cache cleanly within <150ms under strict Orca storage limits', async () => {
+  await withTempDir(async (dir) => {
+    clearClaudeCache()
+    persistentSessionCache.clear()
+
+    // Create 12 immutable Claude sessions (mtime 1 hour ago so they qualify for persistent cache)
+    const projectDir = path.join(dir, '.claude', 'projects', 'shutdown-test')
+    fs.mkdirSync(projectDir, { recursive: true })
+    const oldMs = Date.now() - 3_600_000
+    const pastDate = new Date(oldMs)
+    for (let i = 0; i < 12; i++) {
+      const f = path.join(projectDir, `shut-sess-${i}.jsonl`)
+      fs.writeFileSync(f, makeClaudeTranscriptLines(`shut-sess-${i}`, 3, oldMs - i * 60_000))
+      fs.utimesSync(f, pastDate, pastDate)
+    }
+
+    const { store, storage } = createStrictOrcaStorageMock()
+    const prevHome = process.env.HOME
+    const prevUserProfile = process.env.USERPROFILE
+    process.env.HOME = dir
+    process.env.USERPROFILE = dir
+    const rpcHandlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+
+    try {
+      activate({
+        settings: {
+          get: async () => makeAllDisabledSettings(['enableClaude']),
+          set: async () => {},
+          onDidChange: () => ({ dispose() {} })
+        },
+        storage,
+        panels: {
+          handle: (n: string, fn: any) => {
+            rpcHandlers.set(n, fn)
+            return { dispose() {} }
+          },
+          post: () => {}
+        },
+        commands: { register: () => ({ dispose() {} }) },
+        events: { on: () => ({ dispose() {} }) },
+        host: {
+          has: (m: string) => m === 'statusBar.update',
+          call: async () => null
+        },
+        log: () => {}
+      } as any)
+
+      // Run getHistory(365d) to populate dirty cache; debounce timer has NOT fired yet
+      await rpcHandlers.get('getHistory')!({ range: '365d', force: true })
+      assert.equal(persistentSessionCache.isDirty(), true, 'Cache should be dirty right after History scan before debounce fires')
+      assert.equal(store.has(PERSISTENT_SESSION_CACHE_META_KEY), false, 'Debounce should not have written yet')
+
+      // Deactivate immediately -> must flush dirty cache cleanly within <150ms!
+      const t0 = Date.now()
+      await deactivate()
+      const elapsedMs = Date.now() - t0
+      assert.ok(elapsedMs < 150, `deactivate() flush must complete within <150ms, took ${elapsedMs}ms`)
+
+      assert.equal(store.has(PERSISTENT_SESSION_CACHE_META_KEY), true, 'deactivate() must flush .meta to storage')
+      const meta = store.get(PERSISTENT_SESSION_CACHE_META_KEY) as any
+      assert.equal(meta.version, PERSISTENT_SESSION_CACHE_VERSION)
+      assert.ok(meta.chunkCount >= 1)
+      assert.equal(meta.entryCount, 12)
+
+      // Fresh PersistentSessionCache reloads all 12 sessions cleanly from storage
+      const reloaded = new PersistentSessionCache()
+      assert.equal(await reloaded.loadShardedFromStorage(storage), true)
+      assert.equal(reloaded.size, 12)
+
+      // Also verify bounded timeout: even if storage.set hangs (500ms), deactivate() returns in <=180ms without hanging!
+      const slowMock = createStrictOrcaStorageMock({ setDelayMs: 500 })
+      clearClaudeCache()
+      persistentSessionCache.clear()
+      activate({
+        settings: {
+          get: async () => makeAllDisabledSettings(['enableClaude']),
+          set: async () => {},
+          onDidChange: () => ({ dispose() {} })
+        },
+        storage: slowMock.storage,
+        panels: {
+          handle: (n: string, fn: any) => {
+            rpcHandlers.set(n, fn)
+            return { dispose() {} }
+          },
+          post: () => {}
+        },
+        commands: { register: () => ({ dispose() {} }) },
+        events: { on: () => ({ dispose() {} }) },
+        host: {
+          has: (m: string) => m === 'statusBar.update',
+          call: async () => null
+        },
+        log: () => {}
+      } as any)
+      await rpcHandlers.get('getHistory')!({ range: '365d', force: true })
+      const tSlow0 = Date.now()
+      await deactivate()
+      const slowElapsedMs = Date.now() - tSlow0
+      assert.ok(
+        slowElapsedMs < 250,
+        `deactivate() must enforce bounded shutdown budget even when storage.set hangs, took ${slowElapsedMs}ms`
+      )
+    } finally {
+      await deactivate()
+      clearClaudeCache()
+      persistentSessionCache.clear()
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = prevUserProfile
+    }
   })
 })

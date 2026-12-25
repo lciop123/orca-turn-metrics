@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url'
 import type { Disposable, OrcaWorkerApi } from 'orca/worker'
 import { collectAllSessionsAsync, hydrateCompactedSession } from './adapters/index.ts'
 import {
-  PERSISTENT_SESSION_CACHE_STORAGE_KEY,
   persistentSessionCache
 } from './session-cache.ts'
 import {
@@ -320,7 +319,7 @@ function orcaCliCandidates(): string[] {
   return [...new Set(out)]
 }
 
-let activeDispose: (() => void) | null = null
+let activeDispose: (() => Promise<void> | void) | null = null
 
 export default function activate(orca: OrcaWorkerApi): void {
   if (activeDispose) activeDispose()
@@ -391,6 +390,11 @@ export default function activate(orca: OrcaWorkerApi): void {
   let pendingTimer: ReturnType<typeof setTimeout> | null = null
   let stage2Timer: ReturnType<typeof setImmediate> | null = null
   let cacheFlushTimer: ReturnType<typeof setTimeout> | null = null
+  let cacheFlushTimerDueAt = 0
+  let cacheFlushInFlight: Promise<boolean> | null = null
+  let cacheFlushRetryCount = 0
+  let cacheFlushNextAllowedAt = 0
+  let lastFailedCacheFlushGen = -1
   let lastKeepFullTurnKeys = new Set<string>()
 
   const subs: Disposable[] = []
@@ -494,38 +498,109 @@ export default function activate(orca: OrcaWorkerApi): void {
       return false
     }
   }
+  const MAX_CACHE_FLUSH_RETRIES = 4
+  const CACHE_FLUSH_RETRY_BASE_MS = 5_000
+  const SHUTDOWN_CACHE_FLUSH_BUDGET_MS = 150
+
   const syncPersistentSessionCache = async (): Promise<boolean> => {
     if (stopped) return false
     if (!orca.storage || typeof orca.storage.get !== 'function') return false
     try {
-      const stored = await orca.storage.get(PERSISTENT_SESSION_CACHE_STORAGE_KEY)
+      const ok = await persistentSessionCache.loadShardedFromStorage(orca.storage)
       if (stopped) return false
-      return persistentSessionCache.loadFromStorage(stored)
+      return ok
     } catch {
       return false
     }
   }
 
-  const schedulePersistentCacheFlush = (keepFullKeys?: ReadonlySet<string>): void => {
+  const flushPersistentSessionCache = (allowWhileStopping = false): Promise<boolean> => {
+    if (!allowWhileStopping && stopped) return Promise.resolve(false)
+    if (!persistentSessionCache.isDirty()) return Promise.resolve(true)
+    if (!orca.storage || typeof orca.storage.set !== 'function') return Promise.resolve(false)
+    if (cacheFlushInFlight) return cacheFlushInFlight
+
+    const attemptGen = persistentSessionCache.getDirtyGeneration()
+    const storage = orca.storage
+    const keepKeys = new Set(lastKeepFullTurnKeys)
+
+    // Invoke saveShardedToStorage synchronously so it snapshots entries before any shutdown clear().
+    const savePromise = persistentSessionCache.saveShardedToStorage(storage, keepKeys)
+    const run = savePromise.then(
+      () => {
+        cacheFlushRetryCount = 0
+        cacheFlushNextAllowedAt = 0
+        lastFailedCacheFlushGen = -1
+        if (!stopped && persistentSessionCache.isDirty()) {
+          schedulePersistentCacheFlush(undefined, 1_500)
+        }
+        return true
+      },
+      (err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err)
+        console.warn(`[turn-metrics] persistent session cache flush failed: ${msg}`)
+        if (attemptGen !== lastFailedCacheFlushGen) {
+          lastFailedCacheFlushGen = attemptGen
+          cacheFlushRetryCount = 1
+        } else {
+          cacheFlushRetryCount++
+        }
+        if (!stopped && cacheFlushRetryCount <= MAX_CACHE_FLUSH_RETRIES) {
+          const backoffMs = CACHE_FLUSH_RETRY_BASE_MS * Math.pow(2, cacheFlushRetryCount - 1)
+          cacheFlushNextAllowedAt = Date.now() + backoffMs
+          schedulePersistentCacheFlush(undefined, backoffMs, true)
+        } else {
+          cacheFlushNextAllowedAt = Number.POSITIVE_INFINITY
+        }
+        return false
+      }
+    )
+
+    cacheFlushInFlight = run.finally(() => {
+      if (cacheFlushInFlight === run) cacheFlushInFlight = null
+    })
+    return cacheFlushInFlight
+  }
+
+  const schedulePersistentCacheFlush = (
+    keepFullKeys?: ReadonlySet<string>,
+    delayMs = 3_000,
+    isRetry = false
+  ): void => {
     if (keepFullKeys && keepFullKeys.size > 0) {
       lastKeepFullTurnKeys = new Set(keepFullKeys)
     }
     if (stopped || !persistentSessionCache.isDirty()) return
     if (!orca.storage || typeof orca.storage.set !== 'function') return
-    if (cacheFlushTimer) return
+
+    if (!isRetry) {
+      const currentGen = persistentSessionCache.getDirtyGeneration()
+      if (lastFailedCacheFlushGen !== -1 && currentGen !== lastFailedCacheFlushGen) {
+        cacheFlushRetryCount = 0
+        cacheFlushNextAllowedAt = 0
+        lastFailedCacheFlushGen = -1
+      } else if (cacheFlushRetryCount > MAX_CACHE_FLUSH_RETRIES) {
+        return
+      } else if (cacheFlushNextAllowedAt > Date.now()) {
+        delayMs = Math.max(delayMs, cacheFlushNextAllowedAt - Date.now())
+      }
+    }
+
+    const effectiveDelay = Math.max(0, delayMs)
+    const dueAt = Date.now() + effectiveDelay
+    if (cacheFlushTimer) {
+      if (dueAt >= cacheFlushTimerDueAt - 50) return
+      clearTimeout(cacheFlushTimer)
+      cacheFlushTimer = null
+      cacheFlushTimerDueAt = 0
+    }
+    cacheFlushTimerDueAt = dueAt
     cacheFlushTimer = setTimeout(() => {
       cacheFlushTimer = null
+      cacheFlushTimerDueAt = 0
       if (stopped || !persistentSessionCache.isDirty()) return
-      try {
-        const blob = persistentSessionCache.serializeForStorage(lastKeepFullTurnKeys)
-        persistentSessionCache.markClean()
-        void orca.storage.set(PERSISTENT_SESSION_CACHE_STORAGE_KEY, blob).catch(() => {
-          /* best-effort cache persistence */
-        })
-      } catch {
-        /* ignore serialization errors */
-      }
-    }, 3_000)
+      void flushPersistentSessionCache(false)
+    }, effectiveDelay)
     cacheFlushTimer.unref?.()
   }
 
@@ -1871,7 +1946,7 @@ export default function activate(orca: OrcaWorkerApi): void {
       )
       if (!stopped) {
         historyCache = { fetchedAt: now, sessions: scanned }
-        schedulePersistentCacheFlush()
+        schedulePersistentCacheFlush(undefined, 500)
       } else {
         return buildUsageHistory([], range, now, undefined, {
           scanWindowDays: HISTORY_SCAN_WINDOW_DAYS,
@@ -1886,6 +1961,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       : historyCache.sessions
     if (force || !catalogCache || now - catalogCache.fetchedAt > 15_000) {
       catalogCache = { fetchedAt: now, catalog: await loadProjectCatalog() }
+    }
+    if (!stopped && persistentSessionCache.isDirty()) {
+      schedulePersistentCacheFlush(undefined, 500)
     }
     const customRates = getCustomRatesFor(config.customModelRates)
     return buildUsageHistory(merged, range, now, catalogCache.catalog, {
@@ -2581,7 +2659,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     void refresh()
   })
 
-  activeDispose = () => {
+  activeDispose = (): Promise<void> | void => {
     stopped = true
     if (pollTimer) clearTimeout(pollTimer)
     stopStatusBarTickTimer()
@@ -2594,6 +2672,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     pendingTimer = null
     stage2Timer = null
     cacheFlushTimer = null
+    cacheFlushTimerDueAt = 0
     for (const child of activeChildProcs) {
       try {
         child.kill()
@@ -2604,6 +2683,15 @@ export default function activate(orca: OrcaWorkerApi): void {
     activeChildProcs.clear()
     pendingPings.clear()
     runtimeTracker.clear()
+
+    const flushPromise =
+      cacheFlushInFlight ??
+      (persistentSessionCache.isDirty() &&
+      orca.storage &&
+      typeof orca.storage.set === 'function'
+        ? flushPersistentSessionCache(true)
+        : null)
+
     persistentSessionCache.clear()
     lastHostWorkingKeys = new Set<string>()
     lastHostExplicitDoneKeys = new Set<string>()
@@ -2616,12 +2704,30 @@ export default function activate(orca: OrcaWorkerApi): void {
         /* ignore */
       }
     }
+
+    if (flushPromise) {
+      let timeoutId: ReturnType<typeof setTimeout> | null = null
+      const bounded = new Promise<void>((resolve) => {
+        timeoutId = setTimeout(resolve, SHUTDOWN_CACHE_FLUSH_BUDGET_MS)
+        timeoutId.unref?.()
+      })
+      return Promise.race([
+        flushPromise.then(
+          () => undefined,
+          () => undefined
+        ),
+        bounded
+      ]).finally(() => {
+        if (timeoutId) clearTimeout(timeoutId)
+      })
+    }
   }
 }
 
-export function deactivate(): void {
+export function deactivate(): Promise<void> | void {
   if (activeDispose) {
-    activeDispose()
+    const dispose = activeDispose
     activeDispose = null
+    return dispose()
   }
 }
