@@ -228,6 +228,7 @@ interface BrainDirCacheEntry {
   pendingConvDirs: Array<{ convDir: string; hasShort: boolean }>
 }
 
+const AGY_FULL_RESTAT_MS = 10_000
 const brainRootsCache = new LruCache<
   string,
   { agySessionsSig: string; cliBrainExists: boolean; brainDirs: string[]; pendingBrainDirs: string[] }
@@ -235,7 +236,7 @@ const brainRootsCache = new LruCache<
 const brainDirEntries = new LruCache<string, BrainDirCacheEntry>(256)
 const agySortedSnapshotCache = new LruCache<
   string,
-  { dirSig: string; allFiles: string[]; sortedItems: DiscoveredFileItem[] }
+  { dirSig: string; lastFullRestatAt: number; allFiles: string[]; sortedItems: DiscoveredFileItem[] }
 >(16)
 
 function probeConvTranscript(convDir: string): { item: DiscoveredFileItem | null; isFull: boolean } {
@@ -757,20 +758,46 @@ function collectAntigravityTargets(
   let recent: DiscoveredFileItem[]
 
   if (snap && snap.dirSig === dirSig) {
-    // Re-stat ONLY the bounded hot slice (top max(limit, 24)) on warm ticks
-    const hotCap = Math.min(snap.sortedItems.length, Math.max(limit, 24))
-    recent = []
-    for (let i = 0; i < hotCap; i++) {
-      if (recent.length >= limit) break
-      const item = snap.sortedItems[i]
-      const st = statSafe(item.file)
-      if (!st || !st.isFile() || st.size <= 0) continue
-      item.mtimeMs = st.mtimeMs
-      item.size = st.size
-      if (st.mtimeMs < cutoff) continue
-      recent.push({ file: item.file, mtimeMs: st.mtimeMs, size: st.size })
+    const needFullRestat = nowMs - snap.lastFullRestatAt >= AGY_FULL_RESTAT_MS || limit > 24
+    if (needFullRestat) {
+      // Flat-stat all known transcript paths (no recursive dir walk) and re-sort in place so
+      // resumed rank-25+ conversations surface promptly in both Live and History.
+      const refreshed: DiscoveredFileItem[] = []
+      for (const item of snap.sortedItems) {
+        let filePath = item.file
+        let st = statSafe(filePath)
+        if (path.basename(filePath) === 'transcript.jsonl') {
+          const fullSibling = path.join(path.dirname(filePath), 'transcript_full.jsonl')
+          const fullSt = statSafe(fullSibling)
+          if (fullSt && fullSt.isFile() && fullSt.size > 0) {
+            filePath = fullSibling
+            st = fullSt
+          }
+        }
+        if (!st || !st.isFile() || st.size <= 0) continue
+        refreshed.push({ file: filePath, mtimeMs: st.mtimeMs, size: st.size })
+      }
+      refreshed.sort((a, b) => b.mtimeMs - a.mtimeMs)
+      snap.sortedItems = refreshed
+      snap.allFiles = refreshed.map((x) => x.file)
+      snap.lastFullRestatAt = nowMs
+      recent = refreshed.filter((item) => item.mtimeMs >= cutoff).slice(0, limit)
+    } else {
+      // Re-stat ONLY the bounded hot slice (top max(limit, 24)) on warm <10s ticks
+      const hotCap = Math.min(snap.sortedItems.length, Math.max(limit, 24))
+      recent = []
+      for (let i = 0; i < hotCap; i++) {
+        if (recent.length >= limit) break
+        const item = snap.sortedItems[i]
+        const st = statSafe(item.file)
+        if (!st || !st.isFile() || st.size <= 0) continue
+        item.mtimeMs = st.mtimeMs
+        item.size = st.size
+        if (st.mtimeMs < cutoff) continue
+        recent.push({ file: item.file, mtimeMs: st.mtimeMs, size: st.size })
+      }
+      recent.sort((a, b) => b.mtimeMs - a.mtimeMs)
     }
-    recent.sort((a, b) => b.mtimeMs - a.mtimeMs)
   } else {
     const sortedItems: DiscoveredFileItem[] = []
     for (const entry of dirEntries) {
@@ -780,7 +807,7 @@ function collectAntigravityTargets(
     }
     sortedItems.sort((a, b) => b.mtimeMs - a.mtimeMs)
     const allFiles = sortedItems.map((x) => x.file)
-    snap = { dirSig, allFiles, sortedItems }
+    snap = { dirSig, lastFullRestatAt: nowMs, allFiles, sortedItems }
     agySortedSnapshotCache.set(cacheKey, snap)
     recent = sortedItems.filter((item) => item.mtimeMs >= cutoff).slice(0, limit)
   }

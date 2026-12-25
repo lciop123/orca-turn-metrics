@@ -1526,3 +1526,376 @@ test('v1.13.0 Heatmap Hover Isolation: mouseover uses floating fixed tooltip wit
 
   sandbox.TurnMetricsUI.disposePanel()
 })
+
+/* ============================================================================
+ * GPT-6.3 Astra Review Regressions (#1 Hydration, #2 Agy Rank-25+, #3 Child-Only Inserts)
+ * ========================================================================== */
+
+test('v1.13.0 Review #1: Pinning compacted OpenCode (12 turns) and ZCode (6 turns) sessions preserves full turns across subsequent refreshes', async () => {
+  const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o?: object) => any }
+  await withTempDir(async (dir) => {
+    clearOpenCodeCache()
+    clearZcodeCache()
+    persistentSessionCache.clear()
+
+    const nowMs = Date.now()
+    const oldBase = nowMs - 86_400_000 * 3
+
+    // Build OpenCode DB with 26 sessions; oldest 'oc-target' has 12 turns
+    const ocDbPath = path.join(dir, 'opencode.db')
+    const ocDb = new DatabaseSync(ocDbPath)
+    ocDb.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, model TEXT, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    `)
+    const insOcSess = ocDb.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?)')
+    const insOcMsg = ocDb.prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)')
+    for (let i = 0; i < 25; i++) {
+      const id = `oc-recent-${i}`
+      const t = nowMs - (i + 1) * 60_000
+      insOcSess.run(id, '/tmp/oc', `Recent ${i}`, 'gpt-5', t, null, t)
+      insOcMsg.run(`m-u-${i}`, id, 'user', t - 2000, t - 2000, JSON.stringify({ role: 'user', text: `hi ${i}` }))
+      insOcMsg.run(
+        `m-a-${i}`,
+        id,
+        'assistant',
+        t - 1000,
+        t,
+        JSON.stringify({
+          role: 'assistant',
+          modelID: 'gpt-5',
+          tokens: { input: 500, output: 100, cache: { read: 200, write: 0 }, reasoning: 0 },
+          time: { created: t - 1000, completed: t }
+        })
+      )
+    }
+    insOcSess.run('oc-target', '/tmp/oc-old', 'Older 12-turn OC', 'gpt-5', oldBase, null, oldBase)
+    for (let k = 0; k < 12; k++) {
+      const mt = oldBase - (12 - k) * 5000
+      insOcMsg.run(`oc-t-u-${k}`, 'oc-target', 'user', mt, mt, JSON.stringify({ role: 'user', text: `turn ${k}` }))
+      insOcMsg.run(
+        `oc-t-a-${k}`,
+        'oc-target',
+        'assistant',
+        mt + 500,
+        mt + 1500,
+        JSON.stringify({
+          role: 'assistant',
+          modelID: 'gpt-5',
+          tokens: { input: 300, output: 80, cache: { read: 100, write: 0 }, reasoning: 0 },
+          time: { created: mt + 500, completed: mt + 1500 }
+        })
+      )
+    }
+    ocDb.close()
+
+    // Build ZCode DB with 26 sessions; oldest 'zc-target' has 6 turns
+    const zcDbPath = path.join(dir, 'zcode.sqlite')
+    const zcDb = new DatabaseSync(zcDbPath)
+    zcDb.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, parent_id TEXT, time_deleted INTEGER);
+      CREATE TABLE model_usage (
+        session_id TEXT, turn_id TEXT, provider_id TEXT, model_id TEXT, status TEXT,
+        started_at INTEGER, first_token_at INTEGER, completed_at INTEGER,
+        duration_ms INTEGER, time_to_first_token_ms INTEGER,
+        input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER,
+        cache_creation_input_tokens INTEGER, cache_read_input_tokens INTEGER, computed_total_tokens INTEGER
+      );
+    `)
+    const insZcSess = zcDb.prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, NULL, NULL)')
+    const insZcUsage = zcDb.prepare('INSERT INTO model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    for (let i = 0; i < 25; i++) {
+      const id = `zc-recent-${i}`
+      const t = nowMs - (i + 1) * 60_000
+      insZcSess.run(id, '/tmp/zc', `ZRecent ${i}`, t - 2000, t)
+      insZcUsage.run(id, `zt-${i}`, 'openai', 'gpt-5', 'completed', t - 2000, t - 1500, t, 2000, 500, 600, 120, 0, 0, 200, 720)
+    }
+    insZcSess.run('zc-target', '/tmp/zc-old', 'Older 6-turn ZC', oldBase - 60_000, oldBase)
+    for (let k = 0; k < 6; k++) {
+      const mt = oldBase - (6 - k) * 5000
+      insZcUsage.run('zc-target', `zct-${k}`, 'openai', 'gpt-5', 'completed', mt, mt + 300, mt + 1500, 1500, 300, 500, 90, 0, 0, 100, 590)
+    }
+    zcDb.close()
+
+    // Warm persistent cache via full scan, then serialize with top24 excluding oc-target & zc-target so both compact to 1 turn
+    const ocAll = scanOpenCodeSessions(dir, ocDbPath, 50, 365 * 86_400_000)
+    const zcAll = scanZcodeSessions(dir, zcDbPath, 50, 365 * 86_400_000)
+    assert.equal(ocAll.find((s) => s.sessionId === 'oc-target')?.turns.length, 12)
+    assert.equal(zcAll.find((s) => s.sessionId === 'zc-target')?.turns.length, 6)
+
+    const liveKeepKeys = new Set<string>([
+      ...ocAll.filter((s) => s.sessionId !== 'oc-target').slice(0, 24).map((s) => s.key),
+      ...zcAll.filter((s) => s.sessionId !== 'zc-target').slice(0, 24).map((s) => s.key)
+    ])
+    const serialized = persistentSessionCache.serializeForStorage(liveKeepKeys)
+
+    // Simulate fresh worker boot with persisted compacted cache
+    clearOpenCodeCache()
+    clearZcodeCache()
+    persistentSessionCache.clear()
+
+    const prevHome = process.env.HOME
+    const prevUserProfile = process.env.USERPROFILE
+    process.env.HOME = dir
+    process.env.USERPROFILE = dir
+    const storageMap = new Map<string, unknown>([[PERSISTENT_SESSION_CACHE_STORAGE_KEY, serialized]])
+    const rpcHandlers = new Map<string, (input?: unknown) => Promise<unknown>>()
+    try {
+      activate({
+        settings: {
+          get: async () => ({
+            ...makeAllDisabledSettings(['enableOpenCode', 'enableZcode']),
+            opencodeDbPath: ocDbPath,
+            zcodeDbPath: zcDbPath
+          }),
+          set: async () => {},
+          onDidChange: () => ({ dispose() {} })
+        },
+        storage: {
+          get: async (k: string) => storageMap.get(k),
+          set: async (k: string, v: unknown) => { storageMap.set(k, v) },
+          onDidChange: () => ({ dispose() {} })
+        },
+        panels: {
+          handle: (n: string, fn: any) => {
+            rpcHandlers.set(n, fn)
+            return { dispose() {} }
+          },
+          post: () => {}
+        },
+        commands: { register: () => ({ dispose() {} }) },
+        events: { on: () => ({ dispose() {} }) },
+        host: {
+          has: (m: string) => m === 'statusBar.update',
+          call: async () => null
+        },
+        log: () => {}
+      } as any)
+
+      await rpcHandlers.get('getState')!()
+      assert.equal(persistentSessionCache.isSessionCompacted('opencode:oc-target'), true)
+      assert.equal(persistentSessionCache.isSessionCompacted('zcode:zc-target'), true)
+
+      // Pin compacted OpenCode session (12 turns) -> MUST hydrate to 12 turns AND stay 12 turns across refreshes!
+      const ocPinned = (await rpcHandlers.get('pinSession')!({ key: 'opencode:oc-target' })) as MetricsStatePayload
+      assert.equal(ocPinned.active?.key, 'opencode:oc-target')
+      assert.equal(ocPinned.active?.turns.length, 12, 'Initial OpenCode pin must hydrate all 12 turns')
+
+      const ocRef1 = (await rpcHandlers.get('refresh')!()) as MetricsStatePayload
+      assert.equal(ocRef1.active?.turns.length, 12, '1st refresh after OpenCode pin must preserve all 12 turns (not collapse to 1)')
+      const ocRef2 = (await rpcHandlers.get('refresh')!()) as MetricsStatePayload
+      assert.equal(ocRef2.active?.turns.length, 12, '2nd refresh after OpenCode pin must preserve all 12 turns')
+
+      // Pin compacted ZCode session (6 turns) -> MUST hydrate to 6 turns AND stay 6 turns across refreshes!
+      const zcPinned = (await rpcHandlers.get('pinSession')!({ key: 'zcode:zc-target' })) as MetricsStatePayload
+      assert.equal(zcPinned.active?.key, 'zcode:zc-target')
+      assert.equal(zcPinned.active?.turns.length, 6, 'Initial ZCode pin must hydrate all 6 turns')
+
+      const zcRef1 = (await rpcHandlers.get('refresh')!()) as MetricsStatePayload
+      assert.equal(zcRef1.active?.turns.length, 6, '1st refresh after ZCode pin must preserve all 6 turns (not collapse to 1)')
+      const zcRef2 = (await rpcHandlers.get('refresh')!()) as MetricsStatePayload
+      assert.equal(zcRef2.active?.turns.length, 6, '2nd refresh after ZCode pin must preserve all 6 turns')
+    } finally {
+      deactivate()
+      clearOpenCodeCache()
+      clearZcodeCache()
+      persistentSessionCache.clear()
+      if (prevHome === undefined) delete process.env.HOME
+      else process.env.HOME = prevHome
+      if (prevUserProfile === undefined) delete process.env.USERPROFILE
+      else process.env.USERPROFILE = prevUserProfile
+    }
+  })
+})
+
+test('v1.13.0 Review #2: Resumed rank-25+ Antigravity transcript surfaces in unprioritized Live after History and after 10s periodic re-stat', async () => {
+  await withTempDir((dir) => {
+    clearAntigravityCache()
+    persistentSessionCache.clear()
+
+    const brainDir = path.join(dir, '.gemini', 'antigravity-cli', 'brain')
+    const baseMs = Date.now() - 3_600_000
+    const files: string[] = []
+
+    const makeAgyLines = (outTok: number, tsMs: number) =>
+      [
+        JSON.stringify({
+          type: 'USER_INPUT',
+          created_at: new Date(tsMs).toISOString(),
+          content: 'Work item'
+        }),
+        JSON.stringify({
+          type: 'PLANNER_RESPONSE',
+          created_at: new Date(tsMs + 1000).toISOString(),
+          model: 'gemini-3-pro',
+          input_tokens: 1000,
+          cache_read_tokens: 500,
+          output_tokens: outTok
+        })
+      ].join('\n') + '\n'
+
+    // Create 30 Antigravity conversations ordered newest (0) to oldest (29)
+    for (let i = 0; i < 30; i++) {
+      const convId = `conv-rank-${String(i).padStart(2, '0')}`
+      const logsDir = path.join(brainDir, convId, '.system_generated', 'logs')
+      fs.mkdirSync(logsDir, { recursive: true })
+      const f = path.join(logsDir, 'transcript_full.jsonl')
+      const t = baseMs + (30 - i) * 60_000
+      fs.writeFileSync(f, makeAgyLines(100, t))
+      fs.utimesSync(f, new Date(t), new Date(t))
+      files.push(f)
+    }
+
+    // Prime 2-level cache via unprioritized Live scan (limit=24) -> indices 24..29 are outside top 24
+    const initialLive = scanAntigravitySessions(dir, 24)
+    assert.equal(initialLive.length, 24)
+    assert.equal(initialLive.some((s) => s.sessionId === 'conv-rank-27'), false)
+    assert.equal(initialLive.some((s) => s.sessionId === 'conv-rank-28'), false)
+
+    // Case A: Append to rank-28 (index 27) WITHOUT changing brainDir mtime, then run History (limit=400) -> Live (limit=24)
+    const now1 = Date.now()
+    fs.appendFileSync(files[27], makeAgyLines(800, now1 - 2000))
+    const histRes = scanAntigravitySessions(dir, 400, [], 365 * 86_400_000)
+    const histHit = histRes.find((s) => s.sessionId === 'conv-rank-27')
+    assert.ok(histHit, 'History scan must detect resumed rank-28 transcript')
+    assert.equal(histHit!.totals.output, 900)
+
+    const liveAfterHist = scanAntigravitySessions(dir, 24)
+    const liveHitA = liveAfterHist.find((s) => s.sessionId === 'conv-rank-27')
+    assert.ok(liveHitA, 'Unprioritized Live after History must include promoted rank-28 transcript')
+    assert.equal(liveHitA!.totals.output, 900)
+
+    // Case B: Append to rank-29 (index 28) WITHOUT changing brainDir mtime and WITHOUT History,
+    // advance clock by 11s -> periodic 10s flat re-stat in unprioritized Live MUST surface it!
+    const realDateNow = Date.now
+    try {
+      const futureMs = realDateNow() + 11_000
+      fs.appendFileSync(files[28], makeAgyLines(800, futureMs - 2000))
+      fs.utimesSync(files[28], new Date(futureMs), new Date(futureMs))
+      Date.now = () => futureMs
+
+      const liveAfterPeriodic = scanAntigravitySessions(dir, 24)
+      const liveHitB = liveAfterPeriodic.find((s) => s.sessionId === 'conv-rank-28')
+      assert.ok(liveHitB, 'Unprioritized Live after 10s periodic re-stat must surface resumed rank-29 transcript')
+      assert.equal(liveHitB!.totals.output, 900)
+    } finally {
+      Date.now = realDateNow
+      clearAntigravityCache()
+    }
+  })
+})
+
+test('v1.13.0 Review #3: Child-only message/usage inserts on idle OpenCode & ZCode sessions invalidate cache and update output 200 -> 700', async () => {
+  const { DatabaseSync } = req('node:sqlite') as { DatabaseSync: new (p: string, o?: object) => any }
+  await withTempDir((dir) => {
+    clearOpenCodeCache()
+    clearZcodeCache()
+    persistentSessionCache.clear()
+
+    const oldMs = Date.now() - 600_000
+
+    // 1. OpenCode: insert child message row WITHOUT bumping session.time_updated
+    const ocDbPath = path.join(dir, 'opencode-child.db')
+    const ocDb = new DatabaseSync(ocDbPath)
+    ocDb.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, model TEXT, time_updated INTEGER, time_busy INTEGER, time_idle INTEGER);
+      CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, time_updated INTEGER, data TEXT);
+    `)
+    ocDb
+      .prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run('oc-idle', '/tmp/oc-idle', 'Idle OC', 'gpt-5', oldMs, null, oldMs)
+    ocDb
+      .prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)')
+      .run(
+        'm1',
+        'oc-idle',
+        'assistant',
+        oldMs - 2000,
+        oldMs,
+        JSON.stringify({
+          role: 'assistant',
+          modelID: 'gpt-5',
+          tokens: { input: 1000, output: 200, cache: { read: 400, write: 0 }, reasoning: 0 },
+          time: { created: oldMs - 2000, completed: oldMs }
+        })
+      )
+
+    const ocFirst = scanOpenCodeSessions(dir, ocDbPath, 24, 30 * 86_400_000)
+    assert.equal(ocFirst.find((s) => s.sessionId === 'oc-idle')?.totals.output, 200)
+
+    // Child-only insert (+500 output) WITHOUT touching session.time_updated!
+    ocDb
+      .prepare('INSERT INTO message VALUES (?, ?, ?, ?, ?, ?)')
+      .run(
+        'm2',
+        'oc-idle',
+        'assistant',
+        oldMs + 1000,
+        oldMs + 3000,
+        JSON.stringify({
+          role: 'assistant',
+          modelID: 'gpt-5',
+          tokens: { input: 1500, output: 500, cache: { read: 600, write: 0 }, reasoning: 0 },
+          time: { created: oldMs + 1000, completed: oldMs + 3000 }
+        })
+      )
+    ocDb.close()
+
+    const ocAfterChild = scanOpenCodeSessions(dir, ocDbPath, 24, 30 * 86_400_000)
+    assert.equal(
+      ocAfterChild.find((s) => s.sessionId === 'oc-idle')?.totals.output,
+      700,
+      'OpenCode child-only insert without parent session.time_updated bump must refresh output 200 -> 700'
+    )
+
+    // Also confirm persistentSessionCache does not serve stale 200 after memory cache clear
+    clearOpenCodeCache()
+    const ocAfterRestart = scanOpenCodeSessions(dir, ocDbPath, 24, 30 * 86_400_000)
+    assert.equal(ocAfterRestart.find((s) => s.sessionId === 'oc-idle')?.totals.output, 700)
+
+    // 2. ZCode: insert child model_usage row WITHOUT bumping session.time_updated
+    const zcDbPath = path.join(dir, 'zcode-child.sqlite')
+    const zcDb = new DatabaseSync(zcDbPath)
+    zcDb.exec(`
+      CREATE TABLE session (id TEXT PRIMARY KEY, directory TEXT, title TEXT, time_created INTEGER, time_updated INTEGER, parent_id TEXT, time_deleted INTEGER);
+      CREATE TABLE model_usage (
+        session_id TEXT, turn_id TEXT, provider_id TEXT, model_id TEXT, status TEXT,
+        started_at INTEGER, first_token_at INTEGER, completed_at INTEGER,
+        duration_ms INTEGER, time_to_first_token_ms INTEGER,
+        input_tokens INTEGER, output_tokens INTEGER, reasoning_tokens INTEGER,
+        cache_creation_input_tokens INTEGER, cache_read_input_tokens INTEGER, computed_total_tokens INTEGER
+      );
+    `)
+    zcDb
+      .prepare('INSERT INTO session VALUES (?, ?, ?, ?, ?, NULL, NULL)')
+      .run('zc-idle', '/tmp/zc-idle', 'Idle ZC', oldMs - 5000, oldMs)
+    zcDb
+      .prepare('INSERT INTO model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('zc-idle', 't1', 'openai', 'gpt-5', 'completed', oldMs - 3000, oldMs - 2500, oldMs, 3000, 500, 1000, 200, 0, 0, 400, 1200)
+
+    const zcFirst = scanZcodeSessions(dir, zcDbPath, 16, 30 * 86_400_000)
+    assert.equal(zcFirst.find((s) => s.sessionId === 'zc-idle')?.totals.output, 200)
+
+    // Child-only insert (+500 output) WITHOUT touching session.time_updated!
+    zcDb
+      .prepare('INSERT INTO model_usage VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      .run('zc-idle', 't2', 'openai', 'gpt-5', 'completed', oldMs + 1000, oldMs + 1500, oldMs + 3000, 2000, 500, 1500, 500, 0, 0, 600, 2000)
+    zcDb.close()
+
+    const zcAfterChild = scanZcodeSessions(dir, zcDbPath, 16, 30 * 86_400_000)
+    assert.equal(
+      zcAfterChild.find((s) => s.sessionId === 'zc-idle')?.totals.output,
+      700,
+      'ZCode child-only insert without parent session.time_updated bump must refresh output 200 -> 700'
+    )
+
+    // Also confirm persistentSessionCache does not serve stale 200 after memory cache clear
+    clearZcodeCache()
+    const zcAfterRestart = scanZcodeSessions(dir, zcDbPath, 16, 30 * 86_400_000)
+    assert.equal(zcAfterRestart.find((s) => s.sessionId === 'zc-idle')?.totals.output, 700)
+
+    clearOpenCodeCache()
+    clearZcodeCache()
+    persistentSessionCache.clear()
+  })
+})

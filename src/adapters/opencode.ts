@@ -275,11 +275,42 @@ function scanSingleOpenCodeDb(
        ORDER BY time_created ASC`
     )
 
+    // Detect child-only inserts/updates/deletes even when session.time_updated stays unchanged
+    const childSigBySession = new Map<string, string>()
+    if (sessions.length > 0) {
+      const ids = sessions.map((s) => s.id)
+      for (let i = 0; i < ids.length; i += 400) {
+        const chunk = ids.slice(i, i + 400)
+        const ph = chunk.map(() => '?').join(', ')
+        const aggRows = db
+          .prepare(
+            `SELECT session_id, COUNT(*) AS cnt, MAX(id) AS max_id, MAX(time_updated) AS max_upd, SUM(LENGTH(data)) AS total_len
+             FROM ${msgTable}
+             WHERE session_id IN (${ph})
+             GROUP BY session_id`
+          )
+          .all(...chunk) as Array<{
+          session_id: string
+          cnt: number
+          max_id: string | number | null
+          max_upd: number | null
+          total_len: number | null
+        }>
+        for (const row of aggRows) {
+          childSigBySession.set(
+            row.session_id,
+            `${row.cnt || 0}:${row.max_id ?? ''}:${row.max_upd || 0}:${row.total_len || 0}`
+          )
+        }
+      }
+    }
+
     const out: SessionMetrics[] = []
     const scanNowMs = Date.now()
     for (const sess of sessions) {
       const sessCacheKey = `${dbKey}\0${sess.id}`
-      const sessAuxSig = `${sess.time_busy || 0}:${sess.time_idle || 0}:${sess.title || ''}:${sess.model || ''}:${sess.directory || ''}`
+      const childSig = childSigBySession.get(sess.id) || '0::0:0'
+      const sessAuxSig = `${sess.time_busy || 0}:${sess.time_idle || 0}:${sess.title || ''}:${sess.model || ''}:${sess.directory || ''}|m:${childSig}`
       const sessSig = `${sess.time_updated || 0}:${sessAuxSig}`
       const sessBusyUnclosed = Boolean(
         sess.time_busy && (!sess.time_idle || sess.time_busy > sess.time_idle)
@@ -496,12 +527,17 @@ function scanSingleOpenCodeDb(
       }
       if (built) out.push(built)
     }
-    opencodeDbCache.set(cacheKey, {
-      sig,
-      cachedAt: Date.now(),
-      hasRunning: out.some((s) => s.running),
-      sessions: out
-    })
+    if (opts?.requireFullTurns) {
+      // Evict stale whole-query snapshots that may still hold compacted 1-turn copies
+      opencodeDbCache.clear()
+    } else {
+      opencodeDbCache.set(cacheKey, {
+        sig,
+        cachedAt: Date.now(),
+        hasRunning: out.some((s) => s.running),
+        sessions: out
+      })
+    }
     return out.map((s) => cloneSessionMetrics(s)!)
   } catch {
     return []

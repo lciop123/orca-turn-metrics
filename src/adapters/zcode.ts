@@ -213,14 +213,52 @@ export function scanZcodeSessions(
        ORDER BY started_at ASC, rowid ASC`
     )
 
+    // Detect child-only inserts/updates in model_usage even when session.time_updated stays unchanged
+    const childSigBySession = new Map<string, { sig: string; hasRunning: boolean }>()
+    if (sessions.length > 0) {
+      const ids = sessions.map((s) => s.id)
+      for (let i = 0; i < ids.length; i += 400) {
+        const chunk = ids.slice(i, i + 400)
+        const ph = chunk.map(() => '?').join(', ')
+        const aggRows = db
+          .prepare(
+            `SELECT session_id,
+                    COUNT(*) AS cnt,
+                    MAX(rowid) AS max_rowid,
+                    MAX(COALESCE(completed_at, first_token_at, started_at, 0)) AS max_ts,
+                    SUM(COALESCE(output_tokens, 0) + COALESCE(input_tokens, 0) + COALESCE(cache_read_input_tokens, 0) + COALESCE(cache_creation_input_tokens, 0) + COALESCE(reasoning_tokens, 0)) AS tok_sum,
+                    SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END) AS running_cnt
+             FROM model_usage
+             WHERE session_id IN (${ph})
+             GROUP BY session_id`
+          )
+          .all(...chunk) as Array<{
+          session_id: string
+          cnt: number
+          max_rowid: number | null
+          max_ts: number | null
+          tok_sum: number | null
+          running_cnt: number | null
+        }>
+        for (const row of aggRows) {
+          childSigBySession.set(row.session_id, {
+            sig: `${row.cnt || 0}:${row.max_rowid || 0}:${row.max_ts || 0}:${row.tok_sum || 0}:${row.running_cnt || 0}`,
+            hasRunning: Boolean(row.running_cnt && row.running_cnt > 0)
+          })
+        }
+      }
+    }
+
     const nowMs = Date.now()
     const out: SessionMetrics[] = []
     for (const sess of sessions) {
       const sessCacheKey = `${dbKey}\0${sess.id}`
+      const childMeta = childSigBySession.get(sess.id)
+      const childSig = childMeta?.sig || '0:0:0:0:0'
       const sessUpdated = Number(sess.time_updated || 0)
-      const sessAuxSig = `${sess.title || ''}:${sess.directory || ''}`
+      const sessAuxSig = `${sess.title || ''}:${sess.directory || ''}|u:${childSig}`
       const sessSig = `${sessUpdated}:${sessAuxSig}`
-      const isFresh = sessUpdated > 0 && nowMs - sessUpdated < 120_000
+      const isFresh = Boolean(childMeta?.hasRunning) || (sessUpdated > 0 && nowMs - sessUpdated < 120_000)
       const sHit = zcodeSessionCache.get(sessCacheKey)
       if (
         sHit &&
@@ -437,12 +475,17 @@ export function scanZcodeSessions(
       if (built) out.push(built)
     }
 
-    zcodeDbCache.set(cacheKey, {
-      sig,
-      cachedAt: Date.now(),
-      hasRunning: out.some((s) => s.running),
-      sessions: out
-    })
+    if (opts?.requireFullTurns) {
+      // Evict stale whole-query snapshots that may still hold compacted 1-turn copies
+      zcodeDbCache.clear()
+    } else {
+      zcodeDbCache.set(cacheKey, {
+        sig,
+        cachedAt: Date.now(),
+        hasRunning: out.some((s) => s.running),
+        sessions: out
+      })
+    }
     return out.map((s) => cloneSessionMetrics(s)!)
   } catch {
     return []
