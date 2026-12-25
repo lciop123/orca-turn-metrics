@@ -392,6 +392,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   let cacheFlushTimer: ReturnType<typeof setTimeout> | null = null
   let cacheFlushTimerDueAt = 0
   let cacheFlushInFlight: Promise<boolean> | null = null
+  let cacheFlushInFlightGen = -1
   let cacheFlushRetryCount = 0
   let cacheFlushNextAllowedAt = 0
   let lastFailedCacheFlushGen = -1
@@ -499,7 +500,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   }
   const MAX_CACHE_FLUSH_RETRIES = 4
-  const CACHE_FLUSH_RETRY_BASE_MS = 5_000
+  const CACHE_FLUSH_RETRY_BASE_MS = 1_500
   const SHUTDOWN_CACHE_FLUSH_BUDGET_MS = 150
 
   const syncPersistentSessionCache = async (): Promise<boolean> => {
@@ -525,14 +526,19 @@ export default function activate(orca: OrcaWorkerApi): void {
     const keepKeys = new Set(lastKeepFullTurnKeys)
 
     // Invoke saveShardedToStorage synchronously so it snapshots entries before any shutdown clear().
-    const savePromise = persistentSessionCache.saveShardedToStorage(storage, keepKeys)
+    let savePromise: Promise<unknown>
+    try {
+      savePromise = persistentSessionCache.saveShardedToStorage(storage, keepKeys)
+    } catch (syncErr) {
+      savePromise = Promise.reject(syncErr)
+    }
     const run = savePromise.then(
       () => {
         cacheFlushRetryCount = 0
         cacheFlushNextAllowedAt = 0
         lastFailedCacheFlushGen = -1
         if (!stopped && persistentSessionCache.isDirty()) {
-          schedulePersistentCacheFlush(undefined, 1_500)
+          schedulePersistentCacheFlush(undefined, 500)
         }
         return true
       },
@@ -556,10 +562,16 @@ export default function activate(orca: OrcaWorkerApi): void {
       }
     )
 
-    cacheFlushInFlight = run.finally(() => {
-      if (cacheFlushInFlight === run) cacheFlushInFlight = null
+    let tracked: Promise<boolean>
+    tracked = run.finally(() => {
+      if (cacheFlushInFlight === tracked) {
+        cacheFlushInFlight = null
+        cacheFlushInFlightGen = -1
+      }
     })
-    return cacheFlushInFlight
+    cacheFlushInFlight = tracked
+    cacheFlushInFlightGen = attemptGen
+    return tracked
   }
 
   const schedulePersistentCacheFlush = (
@@ -2660,6 +2672,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   activeDispose = (): Promise<void> | void => {
+    const shutdownDeadlineMs = Date.now() + SHUTDOWN_CACHE_FLUSH_BUDGET_MS
     stopped = true
     if (pollTimer) clearTimeout(pollTimer)
     stopStatusBarTickTimer()
@@ -2684,13 +2697,54 @@ export default function activate(orca: OrcaWorkerApi): void {
     pendingPings.clear()
     runtimeTracker.clear()
 
-    const flushPromise =
-      cacheFlushInFlight ??
-      (persistentSessionCache.isDirty() &&
-      orca.storage &&
-      typeof orca.storage.set === 'function'
-        ? flushPersistentSessionCache(true)
-        : null)
+    const canWriteStorage = Boolean(orca.storage && typeof orca.storage.set === 'function')
+    const inFlight = cacheFlushInFlight
+    const isDirty = persistentSessionCache.isDirty()
+    let flushPromise: Promise<void> | null = null
+
+    if (inFlight) {
+      const needsFollowUp =
+        canWriteStorage &&
+        isDirty &&
+        persistentSessionCache.getDirtyGeneration() !== cacheFlushInFlightGen
+      let followUpCaptured: ReturnType<typeof persistentSessionCache.captureShardedSnapshot> | null =
+        null
+      if (needsFollowUp && Date.now() < shutdownDeadlineMs) {
+        try {
+          followUpCaptured = persistentSessionCache.captureShardedSnapshot(
+            new Set(lastKeepFullTurnKeys)
+          )
+          // Re-check persisted meta after in-flight flush settles so stale chunk cleanup stays exact
+          followUpCaptured.stateKnown = false
+        } catch {
+          followUpCaptured = null
+        }
+      }
+      const storage = orca.storage
+      flushPromise = (async () => {
+        try {
+          await inFlight
+        } catch {
+          /* ignore */
+        }
+        if (followUpCaptured && Date.now() < shutdownDeadlineMs) {
+          try {
+            await persistentSessionCache.commitCapturedShardedSnapshot(storage, followUpCaptured)
+          } catch {
+            /* best-effort bounded shutdown follow-up */
+          }
+        }
+      })()
+    } else if (isDirty && canWriteStorage && Date.now() < shutdownDeadlineMs) {
+      try {
+        flushPromise = flushPersistentSessionCache(true).then(
+          () => undefined,
+          () => undefined
+        )
+      } catch {
+        flushPromise = null
+      }
+    }
 
     persistentSessionCache.clear()
     lastHostWorkingKeys = new Set<string>()
@@ -2706,18 +2760,14 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
 
     if (flushPromise) {
+      const remainingMs = Math.max(0, shutdownDeadlineMs - Date.now())
+      if (remainingMs === 0) return Promise.resolve()
       let timeoutId: ReturnType<typeof setTimeout> | null = null
       const bounded = new Promise<void>((resolve) => {
-        timeoutId = setTimeout(resolve, SHUTDOWN_CACHE_FLUSH_BUDGET_MS)
+        timeoutId = setTimeout(resolve, remainingMs)
         timeoutId.unref?.()
       })
-      return Promise.race([
-        flushPromise.then(
-          () => undefined,
-          () => undefined
-        ),
-        bounded
-      ]).finally(() => {
+      return Promise.race([flushPromise, bounded]).finally(() => {
         if (timeoutId) clearTimeout(timeoutId)
       })
     }

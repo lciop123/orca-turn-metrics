@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { AgentSource, SessionMetrics } from './protocol.ts'
 import { cloneSessionMetrics, exactFsKey } from './adapters/common.ts'
 
@@ -5,17 +6,20 @@ export const PERSISTENT_SESSION_CACHE_VERSION = 1
 export const PERSISTENT_SESSION_CACHE_STORAGE_KEY = 'cache.sessionSummaries.v1'
 export const PERSISTENT_SESSION_CACHE_META_KEY = `${PERSISTENT_SESSION_CACHE_STORAGE_KEY}.meta`
 export const MAX_STORAGE_CHUNK_BYTES = 196_608
-export const MAX_STORAGE_TOTAL_BYTES = 2_400_000
+export const MAX_STORAGE_TOTAL_BYTES = 1_800_000
 export const MAX_CACHE_CHUNKS = 16
 
 const DEFAULT_IMMUTABLE_MIN_AGE_MS = 10_000
 const DEFAULT_MAX_PERSISTED_ENTRIES = 800
 const DEFAULT_MAX_PERSISTED_BYTES = MAX_STORAGE_TOTAL_BYTES
-const CHUNK_WRAPPER_OVERHEAD_BYTES = Buffer.byteLength(
-  JSON.stringify({ version: PERSISTENT_SESSION_CACHE_VERSION, entries: [] }),
-  'utf8'
-)
-const META_RESERVE_BYTES = 256
+const META_RESERVE_BYTES = 320
+
+let snapshotSeq = 0
+
+function createSnapshotId(savedAt: number): string {
+  snapshotSeq++
+  return `${savedAt.toString(36)}-${snapshotSeq.toString(36)}-${randomUUID().slice(0, 8)}`
+}
 
 export function getPersistentSessionCacheChunkKey(index: number): string {
   return `${PERSISTENT_SESSION_CACHE_STORAGE_KEY}.p${index}`
@@ -41,6 +45,7 @@ export interface PersistedSessionCacheBlob {
 
 export interface PersistedSessionCacheMeta {
   version: number
+  snapshotId: string
   savedAt: number
   chunkCount: number
   entryCount: number
@@ -48,6 +53,7 @@ export interface PersistedSessionCacheMeta {
 
 export interface PersistedSessionCacheChunk {
   version: number
+  snapshotId: string
   entries: PersistedSessionEntry[]
 }
 
@@ -120,6 +126,7 @@ function isValidPersistedMeta(raw: unknown): raw is PersistedSessionCacheMeta {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
   const rec = raw as Record<string, unknown>
   if (rec.version !== PERSISTENT_SESSION_CACHE_VERSION) return false
+  if (typeof rec.snapshotId !== 'string' || !rec.snapshotId) return false
   if (
     typeof rec.chunkCount !== 'number' ||
     !Number.isInteger(rec.chunkCount) ||
@@ -135,6 +142,7 @@ function isValidPersistedChunk(raw: unknown): raw is PersistedSessionCacheChunk 
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
   const rec = raw as Record<string, unknown>
   if (rec.version !== PERSISTENT_SESSION_CACHE_VERSION) return false
+  if (typeof rec.snapshotId !== 'string' || !rec.snapshotId) return false
   if (!Array.isArray(rec.entries)) return false
   return true
 }
@@ -316,8 +324,10 @@ export class PersistentSessionCache {
       this.storageStateKnown = true
 
       let validChunks = 0
+      const expectedSnapshotId = rawMeta.snapshotId
       for (const rawChunk of rawChunks) {
         if (!isValidPersistedChunk(rawChunk)) continue
+        if (rawChunk.snapshotId !== expectedSnapshotId) continue
         validChunks++
         this.hydrateEntryList(rawChunk.entries)
         if (this.entries.size >= this.maxEntries) break
@@ -551,11 +561,23 @@ export class PersistentSessionCache {
   /**
    * Serializes cache entries into strictly bounded chunks (`<= maxChunkBytes` each,
    * total `<= maxBytes` across manifest + all chunks, at most `maxChunks` chunks).
+   * Stamps a shared `snapshotId` into `.meta` and every chunk so partial overwrites
+   * can never produce mixed-generation reads.
    * Compacts or drops any individual entry that exceeds `maxChunkBytes`.
    */
   serializeShardedForStorage(
     keepFullTurnsKeys?: ReadonlySet<string>
   ): SerializedShardedSessionCache {
+    const savedAt = Date.now()
+    const snapshotId = createSnapshotId(savedAt)
+    const chunkWrapperBytes = Buffer.byteLength(
+      JSON.stringify({
+        version: PERSISTENT_SESSION_CACHE_VERSION,
+        snapshotId,
+        entries: []
+      }),
+      'utf8'
+    )
     const sorted = this.getSortedEntries()
     const chunks: PersistedSessionCacheChunk[] = []
     let currentEntries: PersistedSessionEntry[] = []
@@ -570,18 +592,18 @@ export class PersistentSessionCache {
       let itemBytes = Buffer.byteLength(JSON.stringify(prepared), 'utf8')
 
       // Guard against any single oversized entry: compact first, then drop if still too big
-      if (CHUNK_WRAPPER_OVERHEAD_BYTES + itemBytes > this.maxChunkBytes) {
+      if (chunkWrapperBytes + itemBytes > this.maxChunkBytes) {
         if (entry.session && !prepared.compacted) {
           prepared = this.prepareEntryForStorage(entry, keepFullTurnsKeys, true)
           itemBytes = Buffer.byteLength(JSON.stringify(prepared), 'utf8')
         }
-        if (CHUNK_WRAPPER_OVERHEAD_BYTES + itemBytes > this.maxChunkBytes) {
+        if (chunkWrapperBytes + itemBytes > this.maxChunkBytes) {
           continue
         }
       }
 
       if (currentEntries.length === 0) {
-        const needed = CHUNK_WRAPPER_OVERHEAD_BYTES + itemBytes
+        const needed = chunkWrapperBytes + itemBytes
         if (reservedTotalBytes + needed > this.maxBytes) break
         currentEntries.push(prepared)
         currentChunkBytes = needed
@@ -597,10 +619,11 @@ export class PersistentSessionCache {
         entryCount++
       } else {
         if (chunks.length + 1 >= this.maxChunks) break
-        const needed = CHUNK_WRAPPER_OVERHEAD_BYTES + itemBytes
+        const needed = chunkWrapperBytes + itemBytes
         if (reservedTotalBytes + needed > this.maxBytes) break
         chunks.push({
           version: PERSISTENT_SESSION_CACHE_VERSION,
+          snapshotId,
           entries: currentEntries
         })
         currentEntries = [prepared]
@@ -614,13 +637,15 @@ export class PersistentSessionCache {
     if (currentEntries.length > 0) {
       chunks.push({
         version: PERSISTENT_SESSION_CACHE_VERSION,
+        snapshotId,
         entries: currentEntries
       })
     }
 
     const meta: PersistedSessionCacheMeta = {
       version: PERSISTENT_SESSION_CACHE_VERSION,
-      savedAt: Date.now(),
+      snapshotId,
+      savedAt,
       chunkCount: chunks.length,
       entryCount
     }
@@ -633,21 +658,44 @@ export class PersistentSessionCache {
   }
 
   /**
-   * Atomically saves sharded cache chunks (`p0..p{N-1}`) FIRST, then writes `.meta`,
-   * marks clean ONLY after all writes succeed (and only if no newer mutation occurred
-   * mid-flush), and finally cleans up obsolete chunks and legacy single-key blob.
+   * Captures a pre-serialized snapshot alongside current storage cleanup metadata
+   * synchronously (safe to commit later during bounded shutdown after `clear()`).
    */
-  async saveShardedToStorage(
+  captureShardedSnapshot(keepFullTurnsKeys?: ReadonlySet<string>): {
+    serialized: SerializedShardedSessionCache
+    startGen: number
+    resetEpoch: number
+    hadLegacy: boolean
+    prevCount: number
+    stateKnown: boolean
+  } {
+    return {
+      serialized: this.serializeShardedForStorage(keepFullTurnsKeys),
+      startGen: this.mutationVersion,
+      resetEpoch: this.clearEpoch,
+      hadLegacy: this.hadLegacyBlob,
+      prevCount: this.persistedChunkCount,
+      stateKnown: this.storageStateKnown
+    }
+  }
+
+  /**
+   * Commits a previously captured sharded snapshot to storage (chunks first, then `.meta`,
+   * then clean-generation update and best-effort stale/legacy key cleanup).
+   */
+  async commitCapturedShardedSnapshot(
     storage: PersistentCacheStorageLike,
-    keepFullTurnsKeys?: ReadonlySet<string>
+    captured: {
+      serialized: SerializedShardedSessionCache
+      startGen: number
+      resetEpoch: number
+      hadLegacy: boolean
+      prevCount: number
+      stateKnown: boolean
+    }
   ): Promise<SerializedShardedSessionCache> {
-    // Capture snapshot and generation synchronously before any await
-    const startGen = this.mutationVersion
-    const resetEpoch = this.clearEpoch
-    const hadLegacy = this.hadLegacyBlob
-    let prevCount = this.persistedChunkCount
-    const stateKnown = this.storageStateKnown
-    const serialized = this.serializeShardedForStorage(keepFullTurnsKeys)
+    const { serialized, startGen, resetEpoch, hadLegacy, stateKnown } = captured
+    let prevCount = captured.prevCount
     const { meta, chunks } = serialized
 
     if (!stateKnown && typeof storage.get === 'function') {
@@ -733,6 +781,20 @@ export class PersistentSessionCache {
     }
 
     return serialized
+  }
+
+  /**
+   * Atomically saves sharded cache chunks (`p0..p{N-1}`) FIRST, then writes `.meta`,
+   * marks clean ONLY after all writes succeed (and only if no newer mutation occurred
+   * mid-flush), and finally cleans up obsolete chunks and legacy single-key blob.
+   */
+  async saveShardedToStorage(
+    storage: PersistentCacheStorageLike,
+    keepFullTurnsKeys?: ReadonlySet<string>
+  ): Promise<SerializedShardedSessionCache> {
+    // Capture snapshot and generation synchronously before any await
+    const captured = this.captureShardedSnapshot(keepFullTurnsKeys)
+    return this.commitCapturedShardedSnapshot(storage, captured)
   }
 }
 
