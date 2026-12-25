@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "turn-metrics",
   "name": "Turn Metrics · 对话速率与用量",
-  "version": "1.12.0",
+  "version": "1.13.0",
   "execution": "trusted-worker",
   "description": "Live status bar & companion panel for per-session tokens, cache hit rate, reasoning share, turns, TTFT & tok/s, with Minimal/Standard/Full/Custom status bar presets, a 365-day heatmap, project & model analytics, optional floating popover, Light/Dark/Auto themes & EN/中文 UI across 20 local-metrics CLI agents (DeepSeek Harness, Antigravity, Claude Code, Codex, OpenCode/OpenCode 2, ZCode, GitHub Copilot, Gemini CLI, pi, OMP, Prime Agent, OpenClaw, Qoder CLI, Kimi, Muse, Devin, Jcode, Droid, Qwen Code, Hermes) plus strict non-hijacking awareness for all 47 Orca CLIs. 底部状态栏与详情面板实时展示 Token、缓存命中率、思考占比、回合数、TTFT 与 tok/s，支持极简/日常/完整/自定义状态栏档位、DeepSeek Harness 与 20 类本地日志 CLI 读取、全部 47 类 Orca Agent 防串台识别、365 天热力图、项目/模型聚合、浅色/深色主题与中英双语。",
   "cover": {

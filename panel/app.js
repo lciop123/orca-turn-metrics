@@ -736,6 +736,7 @@ let customRatesSaving = false
 let customRatesEntries = []
 let exportMenuOpen = false
 let panelDisposed = false
+let livePaneDirty = false
 let collapsedSections = new Set()
 let collapseMutationSeq = 0
 const pendingSectionCollapse = new Map()
@@ -981,7 +982,11 @@ function applyStaticTranslations() {
     setTitleIfChanged(sAvgEl, lastState?.active ? `${d.ttftTooltip}\n${d.tpsTooltip}` : '')
   }
   if (lastState) {
-    renderLiveCostStrip(lastState.active, lastState.activeCost, { immediate: true })
+    if (activeMainTab === 'live') {
+      renderLiveCostStrip(lastState.active, lastState.activeCost, { immediate: true })
+    } else {
+      livePaneDirty = true
+    }
   }
 
   const noticeEl = el('settingsNotice')
@@ -1344,10 +1349,16 @@ function setMainTab(tab, opts = {}) {
     syncLiveRuntimeTimer()
     void loadHistory(false)
   } else {
+    hideHeatmapFloatTip()
     setExportMenuOpen(false)
-    renderCacheHealth(cacheHealthBase)
+    if (livePaneDirty && lastState) {
+      livePaneDirty = false
+      renderLivePane(lastState, { immediate: true })
+    } else {
+      renderCacheHealth(cacheHealthBase)
+      renderLiveRuntimeUi(undefined, { force: true })
+    }
     syncCacheHealthTimer()
-    renderLiveRuntimeUi(undefined, { force: true })
     syncLiveRuntimeTimer()
   }
 }
@@ -1365,6 +1376,7 @@ function setHistorySub(sub) {
   setStylePropIfChanged(models, 'display', activeHistSub === 'models' ? 'flex' : 'none')
 
   if (changed) {
+    if (activeHistSub !== 'overview') hideHeatmapFloatTip()
     const activePane =
       activeHistSub === 'projects' ? projects : activeHistSub === 'models' ? models : overview
     triggerPaneEnter(activePane)
@@ -1658,6 +1670,69 @@ function renderHeatmapDayModels(day, immediate = false) {
   patchDistContainer(container, entries, immediate)
 }
 
+function hideHeatmapFloatTip() {
+  const tip = el('heatmapFloatTip')
+  if (!tip) return
+  if (!tip.hidden) tip.hidden = true
+}
+
+function showHeatmapFloatTip(day, cellEl) {
+  const tip = el('heatmapFloatTip')
+  if (!tip || !day || !cellEl || typeof cellEl.getBoundingClientRect !== 'function') {
+    hideHeatmapFloatTip()
+    return
+  }
+  const showValue = valueDisplayMode !== 'tokens-only'
+  const summary = I18N.formatHeatmapDayTip(day, fmtTokens(day.totalTokens), activeLang, {
+    showValue,
+    fmtCost
+  })
+  const models = Array.isArray(day.models) && day.models.length
+    ? day.models
+        .slice(0, 2)
+        .map((m) => I18N.translateModelName(m, activeLang))
+        .join(' · ') + (day.models.length > 2 ? ` +${day.models.length - 2}` : '')
+    : ''
+
+  if (!tip._mainLine) {
+    const mainLine = document.createElement('div')
+    const modelLine = document.createElement('div')
+    modelLine.className = 'heatmap-float-tip-models'
+    tip.textContent = ''
+    tip.appendChild(mainLine)
+    tip.appendChild(modelLine)
+    tip._mainLine = mainLine
+    tip._modelLine = modelLine
+  }
+  setTextIfChanged(tip._mainLine, summary)
+  if (models) {
+    setTextIfChanged(tip._modelLine, models)
+    setStylePropIfChanged(tip._modelLine, 'display', 'block')
+  } else {
+    setStylePropIfChanged(tip._modelLine, 'display', 'none')
+  }
+
+  tip.hidden = false
+  const cellRect = cellEl.getBoundingClientRect()
+  const tipRect = tip.getBoundingClientRect()
+  const vw = window.innerWidth || document.documentElement?.clientWidth || 320
+  const vh = window.innerHeight || document.documentElement?.clientHeight || 600
+  const margin = 8
+  const gap = 8
+
+  let left = cellRect.left + cellRect.width / 2 - tipRect.width / 2
+  left = Math.max(margin, Math.min(left, vw - tipRect.width - margin))
+
+  let top = cellRect.top - tipRect.height - gap
+  if (top < margin) {
+    top = cellRect.bottom + gap
+  }
+  top = Math.max(margin, Math.min(top, vh - tipRect.height - margin))
+
+  setStylePropIfChanged(tip, 'left', `${Math.round(left)}px`)
+  setStylePropIfChanged(tip, 'top', `${Math.round(top)}px`)
+}
+
 function showHeatmapTip(day, cellEl, opts = {}) {
   const tipEl = el('heatmapTip')
   if (selectedHeatmapCell && selectedHeatmapCell !== cellEl) {
@@ -1729,19 +1804,30 @@ function setupHeatmapInteractions() {
       return cell && cell._dayData ? cell : null
     }
     grid.addEventListener('mouseover', (ev) => {
-      if (heatmapDidDrag) return
+      if (heatmapDidDrag) {
+        hideHeatmapFloatTip()
+        return
+      }
       const cell = resolveCell(ev.target)
-      if (cell) showHeatmapTip(cell._dayData, cell)
+      if (cell) showHeatmapFloatTip(cell._dayData, cell)
+      else hideHeatmapFloatTip()
+    })
+    grid.addEventListener('mouseleave', () => {
+      hideHeatmapFloatTip()
     })
     grid.addEventListener('click', (ev) => {
       if (heatmapDidDrag) return
       const cell = resolveCell(ev.target)
-      if (cell) showHeatmapTip(cell._dayData, cell)
+      if (cell) {
+        hideHeatmapFloatTip()
+        showHeatmapTip(cell._dayData, cell)
+      }
     })
   }
 
   if (sc) {
     sc.addEventListener('scroll', () => {
+      hideHeatmapFloatTip()
       updateHeatmapScrollFades()
     })
 
@@ -1822,6 +1908,7 @@ function setupHeatmapInteractions() {
       const dx = ev.clientX - startX
       if (!heatmapDidDrag && Math.abs(dx) >= 4) {
         heatmapDidDrag = true
+        hideHeatmapFloatTip()
         sc.classList.add('is-dragging')
         if (typeof sc.setPointerCapture === 'function' && activePointerId != null) {
           try {
@@ -1838,7 +1925,11 @@ function setupHeatmapInteractions() {
     })
 
     const onWinPointerUp = (ev) => endDrag(ev)
-    const onWinBlur = () => endDrag()
+    const onWinBlur = () => {
+      hideHeatmapFloatTip()
+      endDrag()
+    }
+    const onWinScroll = () => hideHeatmapFloatTip()
 
     sc.addEventListener('pointerup', endDrag)
     sc.addEventListener('pointercancel', endDrag)
@@ -1848,9 +1939,11 @@ function setupHeatmapInteractions() {
     })
     window.addEventListener('pointerup', onWinPointerUp)
     window.addEventListener('blur', onWinBlur)
+    window.addEventListener('scroll', onWinScroll, { passive: true })
     cleanupCallbacks.push(() => {
       window.removeEventListener?.('pointerup', onWinPointerUp)
       window.removeEventListener?.('blur', onWinBlur)
+      window.removeEventListener?.('scroll', onWinScroll)
     })
   }
 }
@@ -1882,6 +1975,7 @@ function renderHeatmap(days, opts = {}) {
   const d = I18N.dict(activeLang)
 
   if (!days || !days.length) {
+    hideHeatmapFloatTip()
     lastHeatmapLayoutKey = ''
     heatmapCellMap.clear()
     heatmapMonthSpans = []
@@ -1925,8 +2019,9 @@ function renderHeatmap(days, opts = {}) {
       const isSel = cell === selectedHeatmapCell || (prevSelectedDate && day.date === prevSelectedDate)
       const nextCls = `hm-cell lv-${day.level || 0}${isSel ? ' sel' : ''}`
       setClassIfChanged(cell, nextCls)
-      setTitleIfChanged(
+      setAttrIfChanged(
         cell,
+        'aria-label',
         I18N.formatHeatmapDayTitle(day, fmtTokens(day.totalTokens), activeLang, dayTipOpts)
       )
       cell._dayData = day
@@ -1999,7 +2094,10 @@ function renderHeatmap(days, opts = {}) {
     }
     if (cell.dataset) cell.dataset.date = day.date
     cell._dayData = day
-    cell.title = I18N.formatHeatmapDayTitle(day, fmtTokens(day.totalTokens), activeLang, dayTipOpts)
+    cell.setAttribute?.(
+      'aria-label',
+      I18N.formatHeatmapDayTitle(day, fmtTokens(day.totalTokens), activeLang, dayTipOpts)
+    )
     heatmapCellMap.set(day.date, cell)
     if (day.totalTokens > 0) {
       latestActive = { day, cell }
@@ -2639,7 +2737,9 @@ function renderHistory(data, opts = {}) {
   renderHeatmap(data.heatmapDays || [], { animateReveal })
   renderProjects(data.projects || [], { animateReveal, immediate })
   renderModels(data.models || [], data.agents || [], { animateReveal, immediate })
-  renderCustomRatesUnpricedPills()
+  if (customRatesDrawerOpen) {
+    renderCustomRatesUnpricedPills()
+  }
 }
 
 /* ========== Value Display Mode & Reconciled CSV Export ========== */
@@ -2679,11 +2779,15 @@ function applyValueDisplayModeUi() {
   if (lastHistory) {
     renderHistory(lastHistory, { immediate: true, displayOnly: true })
   }
-  if (cacheHealthBase) {
-    renderCacheHealth(cacheHealthBase)
-  }
-  if (lastState) {
-    renderLiveCostStrip(lastState.active, lastState.activeCost, { immediate: true })
+  if (activeMainTab === 'live') {
+    if (cacheHealthBase) {
+      renderCacheHealth(cacheHealthBase)
+    }
+    if (lastState) {
+      renderLiveCostStrip(lastState.active, lastState.activeCost, { immediate: true })
+    }
+  } else {
+    livePaneDirty = true
   }
 }
 
@@ -3308,7 +3412,7 @@ function computeClientCacheHealth(base, nowMs) {
   }
 }
 
-function renderCacheHealth(baseHealth, nowMsOverride) {
+function renderCacheHealth(baseHealth, nowMsOverride, opts = {}) {
   const card = el('cacheHealthCard')
   const heroBar = el('heroBar')
   const live = computeClientCacheHealth(baseHealth, nowMsOverride)
@@ -3331,7 +3435,7 @@ function renderCacheHealth(baseHealth, nowMsOverride) {
     }
   }
 
-  if (!card) return live
+  if (opts.heroOnly || !card) return live
 
   if (!live.enabled || live.status === 'disabled' || live.coldResendTokens <= 0) {
     setStylePropIfChanged(card, 'display', 'none')
@@ -3771,6 +3875,10 @@ function renderLiveRuntimeUi(nowMsOverride, opts = {}) {
       setStylePropIfChanged(mDurSep, 'display', 'none')
       setStylePropIfChanged(mDurEl, 'display', 'none')
     }
+  }
+
+  if (activeMainTab !== 'live' && !opts.force) {
+    return live
   }
 
   const updatedAtEl = el('updatedAt')
@@ -4768,7 +4876,8 @@ function render(state, opts = {}) {
     lastCacheHealthSyncAt = state.updatedAt
     cacheHealthClockOffset = Date.now() - state.updatedAt
   }
-  const liveHealth = renderCacheHealth(cacheHealthBase)
+  const liveVisible = activeMainTab === 'live' || Boolean(opts.forceLivePane)
+  const liveHealth = renderCacheHealth(cacheHealthBase, undefined, { heroOnly: !liveVisible })
 
   if (liveHealth.status !== 'cold') {
     tweener.setNumber(
@@ -4806,8 +4915,32 @@ function render(state, opts = {}) {
     { duration: heroDuration, immediate, snapOnFirst: true, fallback: '-- tok/s' }
   )
 
+  if (!liveVisible) {
+    renderLiveRuntimeUi()
+    syncLiveRuntimeTimer()
+    livePaneDirty = true
+    if (customRatesDrawerOpen) renderCustomRatesUnpricedPills()
+    return
+  }
+
+  livePaneDirty = false
+  renderLivePane(state, { immediate })
+  if (customRatesDrawerOpen) renderCustomRatesUnpricedPills()
+}
+
+function renderLivePane(state, opts = {}) {
+  if (!state || panelDisposed) return
+  const immediate = Boolean(opts.immediate)
+  const lang = activeLang
+  const d = I18N.dict(lang)
+  const s = state.active
+  const isUnsupportedAgent = !s && state.followMode === 'unsupported-agent'
+  const isEmptyChat =
+    !s && (state.followMode === 'empty-chat' || state.followMode === 'workspace-empty')
+
+  renderCacheHealth(cacheHealthBase)
   const pill = el('agentPill')
-  const liveRuntimeNow = renderLiveRuntimeUi()
+  const liveRuntimeNow = renderLiveRuntimeUi(undefined, { force: true })
   syncLiveRuntimeTimer()
   if (s) {
     const meta = getSourceMeta(s.source)
@@ -4936,7 +5069,6 @@ function render(state, opts = {}) {
   }
 
   renderSessions(state.sessions || [], state.selectedKey, d)
-  renderCustomRatesUnpricedPills()
 }
 
 /* ========== Visual Custom Model Pricing Editor ========== */
@@ -5847,9 +5979,11 @@ window.TurnMetricsUI = {
   saveCustomRateFromForm,
   deleteCustomRateByKey,
   getCustomRatesState,
-  render,
+  render: (state, opts = {}) =>
+    render(state, opts.forceLivePane !== undefined ? opts : { ...opts, forceLivePane: true }),
   renderHistory,
   renderLiveCostStrip,
+  isLivePaneDirty: () => livePaneDirty,
   buildDayModelShareEntries,
   renderHeatmapDayModels,
   showHeatmapTip,
@@ -6504,8 +6638,12 @@ async function init() {
   if (bridge.canRequest()) {
     setLiveSkeletonState(true)
     try {
-      await hostLocaleReady
-      render(await bridge.request('getState'))
+      // Fire reportHostLocale in parallel without blocking initial getState paint;
+      // pass hostLocale inline so worker resolves auto-language on the very first state response.
+      void hostLocaleReady
+      const initialLocale = detectHostLocale()
+      const stateInput = initialLocale ? { hostLocale: initialLocale } : undefined
+      render(await bridge.request('getState', stateInput))
     } catch (err) {
       setLiveSkeletonState(false)
       console.error('Failed to load initial state:', err)

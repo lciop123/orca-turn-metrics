@@ -2,9 +2,11 @@ import crypto from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { performance } from 'node:perf_hooks'
 import zlib from 'node:zlib'
 import { annotateCacheExpiryTurns } from '../cache-health.ts'
 import { MAX_TURN_WALL_MS, mergeTimeIntervalsMs } from '../runtime.ts'
+import { persistentSessionCache } from '../session-cache.ts'
 import {
   ALL_SOURCES,
   calcCachePct,
@@ -1479,6 +1481,8 @@ export class LruCache<K, V> {
 }
 
 const HASH_CHUNK_BYTES = 65_536
+const FULL_HASH_MAX_OFFSET = 65_536
+const BOUNDARY_HASH_BYTES = 16_384
 
 export type JsonlReadMode = 'hit' | 'incremental' | 'full'
 
@@ -1499,19 +1503,26 @@ export interface IncrementalJsonlEntry<TState, TResult> {
   dev: bigint
   committedOffset: number
   committedPrefixHash: string
-  state: TState
+  hashMode: 'full' | 'boundary'
+  headHash?: string
+  state: TState | null
   result: TResult
   lastReadMode: JsonlReadMode
+  compacted?: boolean
 }
 
 export interface IncrementalJsonlOptions<TState, TResult> {
   maxEntries?: number
+  maxHotStateEntries?: number
   createState: (filePath: string) => TState
   cloneState: (state: TState) => TState
   feedLine: (state: TState, line: string) => void
   buildResult: (state: TState, filePath: string, mtimeMs: number, st: fs.BigIntStats) => TResult
   refreshHit?: (cached: TResult, mtimeMs: number, st: fs.BigIntStats) => TResult
   readSync?: ReadSyncFn
+  persistentSource?: AgentSource
+  wrapPersistentSession?: (session: SessionMetrics | null) => TResult
+  unwrapPersistentSession?: (result: TResult) => SessionMetrics | null
 }
 
 function readExact(
@@ -1551,26 +1562,100 @@ function hashFilePrefix(
   return { digest: hasher.copy().digest('hex'), hasher }
 }
 
+function hashSha256(buf: Buffer): string {
+  return crypto.createHash('sha256').update(buf).digest('hex')
+}
+
+function computeBoundaryDigest(committedOffset: number, headHash: string, tailHash: string): string {
+  return `b:${committedOffset}:${headHash}:${tailHash}`
+}
+
+function verifyBoundaryPrefix(
+  fd: number,
+  committedOffset: number,
+  expectedDigest: string,
+  readFn: ReadSyncFn
+): { ok: boolean; headHash: string } {
+  const win = Math.min(BOUNDARY_HASH_BYTES, committedOffset)
+  const headBuf = Buffer.allocUnsafe(win)
+  if (readExact(fd, headBuf, win, 0, readFn) !== win) return { ok: false, headHash: '' }
+  const headHash = hashSha256(headBuf)
+  const tailStart = Math.max(0, committedOffset - win)
+  const tailBuf = Buffer.allocUnsafe(win)
+  if (readExact(fd, tailBuf, win, tailStart, readFn) !== win) return { ok: false, headHash: '' }
+  const tailHash = hashSha256(tailBuf)
+  return {
+    ok: computeBoundaryDigest(committedOffset, headHash, tailHash) === expectedDigest,
+    headHash
+  }
+}
+
+export function yieldToEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve))
+}
+
+export async function parseItemsCooperatively<T, R>(
+  items: readonly T[],
+  parseItem: (item: T) => R | null,
+  opts?: { isCancelled?: () => boolean; yieldEveryMs?: number }
+): Promise<R[]> {
+  const out: R[] = []
+  const budgetMs = Math.max(4, opts?.yieldEveryMs ?? 12)
+  let sliceStart = performance.now()
+  for (let i = 0; i < items.length; i++) {
+    if (opts?.isCancelled?.()) return out
+    const res = parseItem(items[i])
+    if (res !== null) out.push(res)
+    if (i + 1 < items.length && performance.now() - sliceStart >= budgetMs) {
+      await yieldToEventLoop()
+      if (opts?.isCancelled?.()) return out
+      sliceStart = performance.now()
+    }
+  }
+  return out
+}
+
 export class IncrementalJsonlCache<TState, TResult> {
   private readonly cache: LruCache<string, IncrementalJsonlEntry<TState, TResult>>
+  private readonly hotStateKeys = new Set<string>()
+  private readonly maxHotStateEntries: number
   private readonly opts: IncrementalJsonlOptions<TState, TResult>
   private readonly readFn: ReadSyncFn
 
   constructor(opts: IncrementalJsonlOptions<TState, TResult>) {
     this.opts = opts
     this.readFn = opts.readSync ?? fs.readSync
-    this.cache = new LruCache(opts.maxEntries ?? 150)
+    this.cache = new LruCache(opts.maxEntries ?? 512)
+    this.maxHotStateEntries = Math.max(4, Math.floor(opts.maxHotStateEntries ?? 64))
   }
 
   get size(): number {
     return this.cache.size
   }
 
+  getHotStateCount(): number {
+    return this.hotStateKeys.size
+  }
+
+  private markHotState(filePath: string): void {
+    this.hotStateKeys.delete(filePath)
+    this.hotStateKeys.add(filePath)
+    while (this.hotStateKeys.size > this.maxHotStateEntries) {
+      const oldestKey = this.hotStateKeys.values().next().value as string | undefined
+      if (oldestKey === undefined) break
+      this.hotStateKeys.delete(oldestKey)
+      const entry = this.cache.peek(oldestKey)
+      if (entry) entry.state = null
+    }
+  }
+
   clear(): void {
     this.cache.clear()
+    this.hotStateKeys.clear()
   }
 
   delete(filePath: string): boolean {
+    this.hotStateKeys.delete(filePath)
     return this.cache.delete(filePath)
   }
 
@@ -1584,19 +1669,53 @@ export class IncrementalJsonlCache<TState, TResult> {
     return { size: e.size, committedOffset: e.committedOffset, lastReadMode: e.lastReadMode }
   }
 
-  parse(filePath: string, mtimeMs: number): TResult | null {
+  parse(filePath: string, mtimeMs: number, parseOpts?: { requireFullTurns?: boolean }): TResult | null {
     const st = statBigIntSafe(filePath)
     if (!st || !st.isFile()) return null
     const hit = this.cache.get(filePath)
     if (
       hit &&
+      !(parseOpts?.requireFullTurns && hit.compacted) &&
       hit.sizeBig === st.size &&
       hit.mtimeNs === st.mtimeNs &&
       hit.ctimeNs === st.ctimeNs &&
       (hit.ino === 0n || st.ino === 0n || (hit.ino === st.ino && hit.dev === st.dev))
     ) {
       hit.lastReadMode = 'hit'
+      if (hit.state !== null) this.markHotState(filePath)
       return this.opts.refreshHit ? this.opts.refreshHit(hit.result, mtimeMs, st) : hit.result
+    }
+
+    // Check persistent session summary cache before opening/reading disk on cold restarts
+    if (!hit && this.opts.persistentSource && this.opts.wrapPersistentSession) {
+      const fileMtimeMs = Number(st.mtimeMs)
+      const pHit = persistentSessionCache.get(
+        this.opts.persistentSource,
+        filePath,
+        Number(st.size),
+        fileMtimeMs,
+        '',
+        { requireFullTurns: parseOpts?.requireFullTurns }
+      )
+      if (pHit.hit) {
+        const wrapped = this.opts.wrapPersistentSession(pHit.session)
+        this.cache.set(filePath, {
+          size: Number(st.size),
+          sizeBig: st.size,
+          mtimeNs: st.mtimeNs,
+          ctimeNs: st.ctimeNs,
+          ino: st.ino,
+          dev: st.dev,
+          committedOffset: 0,
+          committedPrefixHash: '',
+          hashMode: 'full',
+          state: null,
+          result: wrapped,
+          lastReadMode: 'hit',
+          compacted: pHit.compacted
+        })
+        return this.opts.refreshHit ? this.opts.refreshHit(wrapped, mtimeMs, st) : wrapped
+      }
     }
 
     let fd: number
@@ -1612,6 +1731,8 @@ export class IncrementalJsonlCache<TState, TResult> {
       const fileSize = Number(fSt.size)
       let canIncremental = Boolean(
         hit &&
+          hit.state !== null &&
+          !(parseOpts?.requireFullTurns && hit.compacted) &&
           hit.committedOffset > 0 &&
           hit.committedPrefixHash &&
           fSt.size > hit.sizeBig &&
@@ -1620,12 +1741,22 @@ export class IncrementalJsonlCache<TState, TResult> {
       )
 
       let verifiedPrefixHasher: crypto.Hash | null = null
+      let verifiedHeadHash = hit?.headHash || ''
       if (canIncremental && hit) {
-        const verified = hashFilePrefix(fd, hit.committedOffset, this.readFn)
-        if (!verified || verified.digest !== hit.committedPrefixHash) {
-          canIncremental = false
+        if (hit.hashMode === 'boundary') {
+          const boundary = verifyBoundaryPrefix(fd, hit.committedOffset, hit.committedPrefixHash, this.readFn)
+          if (!boundary.ok) {
+            canIncremental = false
+          } else {
+            verifiedHeadHash = boundary.headHash
+          }
         } else {
-          verifiedPrefixHasher = verified.hasher
+          const verified = hashFilePrefix(fd, hit.committedOffset, this.readFn)
+          if (!verified || verified.digest !== hit.committedPrefixHash) {
+            canIncremental = false
+          } else {
+            verifiedPrefixHasher = verified.hasher
+          }
         }
       }
 
@@ -1633,7 +1764,9 @@ export class IncrementalJsonlCache<TState, TResult> {
         const mode: JsonlReadMode = incremental ? 'incremental' : 'full'
         // Parse transactionally onto a fresh/cloned state so a mid-parse error never mutates cached hit.state
         const state =
-          incremental && hit ? this.opts.cloneState(hit.state) : this.opts.createState(filePath)
+          incremental && hit && hit.state !== null
+            ? this.opts.cloneState(hit.state)
+            : this.opts.createState(filePath)
         const readStart = incremental && hit ? hit.committedOffset : 0
 
         const toRead = Math.max(0, fileSize - readStart)
@@ -1669,22 +1802,50 @@ export class IncrementalJsonlCache<TState, TResult> {
 
         // Never commit incomplete/short-read data to cache so the next poll re-reads cleanly
         if (isShortRead) {
-          this.cache.delete(filePath)
+          this.delete(filePath)
           return this.opts.refreshHit ? this.opts.refreshHit(result, mtimeMs, fSt) : result
         }
 
         let committedPrefixHash = ''
+        let hashMode: 'full' | 'boundary' = 'full'
+        let headHash: string | undefined
         if (committedOffset > 0) {
-          if (incremental && prefixHasher) {
-            if (lastNl >= 0) {
-              prefixHasher.update(slice.subarray(0, lastNl + 1))
+          if (committedOffset <= FULL_HASH_MAX_OFFSET) {
+            hashMode = 'full'
+            if (incremental && prefixHasher) {
+              if (lastNl >= 0) {
+                prefixHasher.update(slice.subarray(0, lastNl + 1))
+              }
+              committedPrefixHash = prefixHasher.digest('hex')
+            } else {
+              committedPrefixHash = hashSha256(slice.subarray(0, committedOffset))
             }
-            committedPrefixHash = prefixHasher.digest('hex')
           } else {
-            committedPrefixHash = crypto
-              .createHash('sha256')
-              .update(slice.subarray(0, committedOffset))
-              .digest('hex')
+            hashMode = 'boundary'
+            const win = Math.min(BOUNDARY_HASH_BYTES, committedOffset)
+            if (incremental && verifiedHeadHash) {
+              headHash = verifiedHeadHash
+            } else if (!incremental && slice.length >= win) {
+              headHash = hashSha256(slice.subarray(0, win))
+            } else {
+              const headBuf = Buffer.allocUnsafe(win)
+              if (readExact(fd, headBuf, win, 0, this.readFn) === win) {
+                headHash = hashSha256(headBuf)
+              }
+            }
+            let tailHash = ''
+            const tailStart = committedOffset - win
+            if (tailStart >= readStart && committedOffset - readStart <= slice.length) {
+              tailHash = hashSha256(slice.subarray(tailStart - readStart, committedOffset - readStart))
+            } else {
+              const tailBuf = Buffer.allocUnsafe(win)
+              if (readExact(fd, tailBuf, win, tailStart, this.readFn) === win) {
+                tailHash = hashSha256(tailBuf)
+              }
+            }
+            if (headHash && tailHash) {
+              committedPrefixHash = computeBoundaryDigest(committedOffset, headHash, tailHash)
+            }
           }
         }
 
@@ -1697,16 +1858,32 @@ export class IncrementalJsonlCache<TState, TResult> {
           dev: fSt.dev,
           committedOffset,
           committedPrefixHash,
+          hashMode,
+          headHash,
           state,
           result,
-          lastReadMode: mode
+          lastReadMode: mode,
+          compacted: false
         })
+        this.markHotState(filePath)
+
+        if (this.opts.persistentSource && this.opts.unwrapPersistentSession) {
+          persistentSessionCache.set(
+            this.opts.persistentSource,
+            filePath,
+            fileSize,
+            Number(fSt.mtimeMs),
+            '',
+            this.opts.unwrapPersistentSession(result)
+          )
+        }
+
         return this.opts.refreshHit ? this.opts.refreshHit(result, mtimeMs, fSt) : result
       }
 
       return executeParse(canIncremental, verifiedPrefixHasher)
     } catch {
-      this.cache.delete(filePath)
+      this.delete(filePath)
       if (!hit) return null
       return this.opts.refreshHit ? this.opts.refreshHit(hit.result, mtimeMs, st) : hit.result
     } finally {

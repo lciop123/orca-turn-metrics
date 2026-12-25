@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
+import { persistentSessionCache } from '../session-cache.ts'
 import {
   LruCache,
   buildSessionMetrics,
@@ -10,7 +11,6 @@ import {
   exactFsKey,
   extractCleanSessionTitle,
   extractCleanTitleFromParts,
-  normFsPath,
   normalizeModelName,
   parseAdapterPriorityQuery,
   parsePositiveContextWindow,
@@ -35,6 +35,10 @@ const opencodeDbCache = new LruCache<
   string,
   { sig: string; cachedAt: number; hasRunning: boolean; sessions: SessionMetrics[] }
 >(32)
+const opencodeSessionCache = new LruCache<
+  string,
+  { sig: string; cachedAt: number; wasRunning: boolean; compacted?: boolean; session: SessionMetrics | null }
+>(512)
 
 export function defaultOpenCodeDbPath(homeDir = defaultHomeDir(), override?: string): string {
   if (override && override.trim()) return override.trim()
@@ -101,6 +105,7 @@ function extractOpenCodeUserTitle(d: Record<string, any>): string | null {
 
 export function clearOpenCodeCache(): void {
   opencodeDbCache.clear()
+  opencodeSessionCache.clear()
 }
 
 export function scanOpenCodeSessions(
@@ -108,16 +113,17 @@ export function scanOpenCodeSessions(
   dbOverride?: string,
   limit = 8,
   maxAgeMs = 14 * 86_400_000,
-  priorityIds: AdapterPriorityInput = []
+  priorityIds: AdapterPriorityInput = [],
+  opts?: { requireFullTurns?: boolean }
 ): SessionMetrics[] {
   const dbPaths = discoverOpenCodeDbPaths(homeDir, dbOverride)
   if (!dbPaths.length) return []
   if (dbPaths.length === 1) {
-    return scanSingleOpenCodeDb(dbPaths[0], limit, maxAgeMs, priorityIds)
+    return scanSingleOpenCodeDb(dbPaths[0], limit, maxAgeMs, priorityIds, opts)
   }
   const byKey = new Map<string, SessionMetrics>()
   for (const dbPath of dbPaths) {
-    for (const s of scanSingleOpenCodeDb(dbPath, limit, maxAgeMs, priorityIds)) {
+    for (const s of scanSingleOpenCodeDb(dbPath, limit, maxAgeMs, priorityIds, opts)) {
       const prev = byKey.get(s.key)
       if (!prev || s.updatedAt > prev.updatedAt) byKey.set(s.key, s)
     }
@@ -129,16 +135,23 @@ function scanSingleOpenCodeDb(
   dbPath: string,
   limit = 8,
   maxAgeMs = 14 * 86_400_000,
-  priorityIds: AdapterPriorityInput = []
+  priorityIds: AdapterPriorityInput = [],
+  opts?: { requireFullTurns?: boolean }
 ): SessionMetrics[] {
   const mainSt = statSafe(dbPath)
   if (!mainSt || !mainSt.isFile()) return []
 
   const query = parseAdapterPriorityQuery(priorityIds)
   const sig = dbSig(dbPath)
-  const cacheKey = `${exactFsKey(dbPath)}|${limit}|${maxAgeMs}|${query.cacheKey}`
+  const dbKey = exactFsKey(dbPath)
+  const cacheKey = `${dbKey}|${limit}|${maxAgeMs}|${query.cacheKey}`
   const hit = opencodeDbCache.get(cacheKey)
-  if (hit && hit.sig === sig && (!hit.hasRunning || Date.now() - hit.cachedAt < 5_000)) {
+  if (
+    !opts?.requireFullTurns &&
+    hit &&
+    hit.sig === sig &&
+    (!hit.hasRunning || Date.now() - hit.cachedAt < 5_000)
+  ) {
     const nowMs = Date.now()
     return hit.sessions.map((s) => {
       const stillRunning = Boolean(s.running && nowMs - s.updatedAt < 120_000)
@@ -262,8 +275,89 @@ function scanSingleOpenCodeDb(
        ORDER BY time_created ASC`
     )
 
+    // Detect child-only inserts/updates/deletes even when session.time_updated stays unchanged
+    const childSigBySession = new Map<string, string>()
+    if (sessions.length > 0) {
+      const ids = sessions.map((s) => s.id)
+      for (let i = 0; i < ids.length; i += 400) {
+        const chunk = ids.slice(i, i + 400)
+        const ph = chunk.map(() => '?').join(', ')
+        const aggRows = db
+          .prepare(
+            `SELECT session_id, COUNT(*) AS cnt, MAX(id) AS max_id, MAX(time_updated) AS max_upd, SUM(LENGTH(data)) AS total_len
+             FROM ${msgTable}
+             WHERE session_id IN (${ph})
+             GROUP BY session_id`
+          )
+          .all(...chunk) as Array<{
+          session_id: string
+          cnt: number
+          max_id: string | number | null
+          max_upd: number | null
+          total_len: number | null
+        }>
+        for (const row of aggRows) {
+          childSigBySession.set(
+            row.session_id,
+            `${row.cnt || 0}:${row.max_id ?? ''}:${row.max_upd || 0}:${row.total_len || 0}`
+          )
+        }
+      }
+    }
+
     const out: SessionMetrics[] = []
+    const scanNowMs = Date.now()
     for (const sess of sessions) {
+      const sessCacheKey = `${dbKey}\0${sess.id}`
+      const childSig = childSigBySession.get(sess.id) || '0::0:0'
+      const sessAuxSig = `${sess.time_busy || 0}:${sess.time_idle || 0}:${sess.title || ''}:${sess.model || ''}:${sess.directory || ''}|m:${childSig}`
+      const sessSig = `${sess.time_updated || 0}:${sessAuxSig}`
+      const sessBusyUnclosed = Boolean(
+        sess.time_busy && (!sess.time_idle || sess.time_busy > sess.time_idle)
+      )
+      const sHit = opencodeSessionCache.get(sessCacheKey)
+      if (
+        sHit &&
+        sHit.sig === sessSig &&
+        !(opts?.requireFullTurns && sHit.compacted) &&
+        !sessBusyUnclosed &&
+        (!sHit.wasRunning || scanNowMs - sHit.cachedAt < 5_000)
+      ) {
+        if (sHit.session) {
+          const stillRunning = Boolean(sHit.session.running && scanNowMs - sHit.session.updatedAt < 120_000)
+          const copy = cloneSessionMetrics(sHit.session, stillRunning)!
+          if (!stillRunning) {
+            copy.hasLogRunningSignal = false
+            delete copy.openTurnStartedAt
+            delete copy.openTurnIndex
+          }
+          out.push(copy)
+        }
+        continue
+      }
+
+      if (!sessBusyUnclosed && (!sHit || (opts?.requireFullTurns && sHit.compacted))) {
+        const pHit = persistentSessionCache.get(
+          'opencode',
+          `${dbPath}#${sess.id}`,
+          0,
+          sess.time_updated || 0,
+          sessAuxSig,
+          { requireFullTurns: opts?.requireFullTurns }
+        )
+        if (pHit.hit) {
+          opencodeSessionCache.set(sessCacheKey, {
+            sig: sessSig,
+            cachedAt: scanNowMs,
+            wasRunning: false,
+            compacted: pHit.compacted,
+            session: pHit.session ? cloneSessionMetrics(pHit.session, false) : null
+          })
+          if (pHit.session) out.push(pHit.session)
+          continue
+        }
+      }
+
       const rows = msgStmt.all(sess.id) as OcMsgRow[]
       let turnCount = 0
       let model = normalizeModelName(sess.model)
@@ -413,14 +507,37 @@ function scanSingleOpenCodeDb(
         openTurnIndex,
         hasLogRunningSignal: isBusy && openTurnStartedAt > 0
       })
+      opencodeSessionCache.set(sessCacheKey, {
+        sig: sessSig,
+        cachedAt: nowMs,
+        wasRunning: Boolean(built?.running),
+        compacted: false,
+        session: built ? cloneSessionMetrics(built) : null
+      })
+      if (!isBusy && !sessBusyUnclosed && latestUpdated > 0 && nowMs - latestUpdated >= 10_000) {
+        persistentSessionCache.set(
+          'opencode',
+          `${dbPath}#${sess.id}`,
+          0,
+          sess.time_updated || 0,
+          sessAuxSig,
+          built,
+          nowMs
+        )
+      }
       if (built) out.push(built)
     }
-    opencodeDbCache.set(cacheKey, {
-      sig,
-      cachedAt: Date.now(),
-      hasRunning: out.some((s) => s.running),
-      sessions: out
-    })
+    if (opts?.requireFullTurns) {
+      // Evict stale whole-query snapshots that may still hold compacted 1-turn copies
+      opencodeDbCache.clear()
+    } else {
+      opencodeDbCache.set(cacheKey, {
+        sig,
+        cachedAt: Date.now(),
+        hasRunning: out.some((s) => s.running),
+        sessions: out
+      })
+    }
     return out.map((s) => cloneSessionMetrics(s)!)
   } catch {
     return []

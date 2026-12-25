@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { toLocalDateKey, type SessionMetrics } from '../protocol.ts'
+import { persistentSessionCache } from '../session-cache.ts'
 import {
   DirectoryDiscoveryCache,
   InternalFileIdIndex,
@@ -37,7 +38,10 @@ function parseTimestampAny(v: unknown): number {
  *    + agents/<main>/wire.jsonl + session_index.jsonl
  * ========================================================================== */
 
-const kimiCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
+const kimiCache = new LruCache<
+  string,
+  { stateSig: string; wirePath: string; wireSig: string; compacted?: boolean; session: SessionMetrics | null }
+>(512)
 const kimiDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const kimiInternalIdIndex = new InternalFileIdIndex(2048)
 
@@ -64,9 +68,26 @@ function readKimiSessionIndex(indexPath: string): Map<string, string> {
   return map
 }
 
-export function parseKimiStateFile(statePath: string, mtimeMs: number): SessionMetrics | null {
+export function parseKimiStateFile(
+  statePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
   const st = statSafe(statePath)
   if (!st || !st.isFile()) return null
+
+  const stateSig = `${st.size}:${Math.round(st.mtimeMs)}`
+  const hit = kimiCache.get(statePath)
+  if (hit && hit.stateSig === stateSig && !(opts?.requireFullTurns && hit.compacted)) {
+    const cachedWireSt = statSafe(hit.wirePath)
+    const cachedWireSig = `${cachedWireSt?.size || 0}:${Math.round(cachedWireSt?.mtimeMs || 0)}`
+    if (cachedWireSig === hit.wireSig) {
+      return cloneSessionMetrics(
+        hit.session,
+        hit.session ? Date.now() - hit.session.updatedAt < 8000 : undefined
+      )
+    }
+  }
 
   let stateDoc: Record<string, unknown>
   try {
@@ -92,13 +113,25 @@ export function parseKimiStateFile(statePath: string, mtimeMs: number): SessionM
   }
   const wirePath = path.join(path.dirname(statePath), 'agents', mainAgent, 'wire.jsonl')
   const wireSt = statSafe(wirePath)
-  const sig = `${st.size}:${Math.round(st.mtimeMs)}:${wireSt?.size || 0}:${Math.round(wireSt?.mtimeMs || 0)}`
-  const hit = kimiCache.get(statePath)
-  if (hit && hit.sig === sig) {
-    return cloneSessionMetrics(
-      hit.session,
-      hit.session ? Date.now() - hit.session.updatedAt < 8000 : undefined
-    )
+  const wireSig = `${wireSt?.size || 0}:${Math.round(wireSt?.mtimeMs || 0)}`
+
+  if (!hit || (opts?.requireFullTurns && hit.compacted)) {
+    const pHit = persistentSessionCache.get('kimi', statePath, st.size, st.mtimeMs, wireSig, {
+      requireFullTurns: opts?.requireFullTurns
+    })
+    if (pHit.hit) {
+      const running = pHit.session ? Date.now() - pHit.session.updatedAt < 8000 : false
+      const session = pHit.session ? cloneSessionMetrics(pHit.session, running) : null
+      kimiCache.set(statePath, {
+        stateSig,
+        wirePath,
+        wireSig,
+        compacted: pHit.compacted,
+        session: pHit.session ? cloneSessionMetrics(pHit.session, false) : null
+      })
+      if (session) kimiInternalIdIndex.set(session.sessionId.toLowerCase(), statePath)
+      return session
+    }
   }
 
   const sessionId = path.basename(path.dirname(statePath))
@@ -277,7 +310,11 @@ export function parseKimiStateFile(statePath: string, mtimeMs: number): SessionM
     turnWallBounds
   })
 
-  kimiCache.set(statePath, { sig, session })
+  kimiCache.set(statePath, { stateSig, wirePath, wireSig, compacted: false, session })
+  const latestKimiMtime = Math.max(st.mtimeMs, wireSt?.mtimeMs || 0)
+  if (Date.now() - latestKimiMtime >= 10_000) {
+    persistentSessionCache.set('kimi', statePath, st.size, st.mtimeMs, wireSig, session)
+  }
   if (session) kimiInternalIdIndex.set(session.sessionId.toLowerCase(), statePath)
   return cloneSessionMetrics(session)
 }
@@ -329,7 +366,7 @@ export function scanKimiSessions(
  *    ~/.local/share/muse/sessions/<id>/session.jsonl
  * ========================================================================== */
 
-const museCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
+const museCache = new LruCache<string, { sig: string; compacted?: boolean; session: SessionMetrics | null }>(512)
 const museDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const museInternalIdIndex = new InternalFileIdIndex(2048)
 
@@ -586,7 +623,7 @@ export function scanMuseSessions(
  *    or %APPDATA%/devin/cli/... or ~/.local/share/devin/cli/...
  * ========================================================================== */
 
-const devinCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
+const devinCache = new LruCache<string, { sig: string; compacted?: boolean; session: SessionMetrics | null }>(512)
 const devinDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const devinInternalIdIndex = new InternalFileIdIndex(2048)
 
@@ -799,7 +836,7 @@ export function scanDevinSessions(
  *    $JCODE_HOME/sessions/session_*.json or ~/.jcode/sessions/session_*.json
  * ========================================================================== */
 
-const jcodeCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
+const jcodeCache = new LruCache<string, { sig: string; compacted?: boolean; session: SessionMetrics | null }>(512)
 const jcodeDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const jcodeInternalIdIndex = new InternalFileIdIndex(2048)
 
@@ -973,7 +1010,7 @@ export function scanJcodeSessions(
 //    ~/.factory/{sessions,projects}/**/*.jsonl + sibling <stem>.settings.json
 // ============================================================================
 
-const droidCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
+const droidCache = new LruCache<string, { sig: string; compacted?: boolean; session: SessionMetrics | null }>(512)
 const droidDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const droidInternalIdIndex = new InternalFileIdIndex(2048)
 

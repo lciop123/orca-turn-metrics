@@ -12,11 +12,13 @@ import {
   normalizeModelName,
   parseAdapterPriorityQuery,
   parseIsoMs,
+  parseItemsCooperatively,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
   rootsCacheKey,
   selectPriorityFiles,
   type AdapterPriorityInput,
+  type DiscoveredFileItem,
   type RawStep,
   type TurnWallBound
 } from './common.ts'
@@ -352,7 +354,16 @@ function hydrateClaudeResult(cached: ClaudeCacheResult | null, nowMs = Date.now(
 
 function createClaudeFamilyCache(source: AgentSource, fallbackLabel: string) {
   return new IncrementalJsonlCache<ClaudeParseState, ClaudeCacheResult>({
-    maxEntries: 150,
+    maxEntries: 512,
+    maxHotStateEntries: 64,
+    persistentSource: source,
+    wrapPersistentSession: (session) => ({
+      session,
+      openTurnActivityMs: 0,
+      openTurnStartMs: 0,
+      openTurnIndex: 0
+    }),
+    unwrapPersistentSession: (res) => res.session,
     createState: createClaudeState,
     cloneState: cloneClaudeState,
     feedLine: feedClaudeLine,
@@ -437,16 +448,24 @@ const claudeInternalIdIndex = new InternalFileIdIndex(2048)
 const qoderDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const qoderInternalIdIndex = new InternalFileIdIndex(2048)
 
-export function parseClaudeFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  const session = hydrateClaudeResult(claudeCache.parse(filePath, mtimeMs))
+export function parseClaudeFile(
+  filePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
+  const session = hydrateClaudeResult(claudeCache.parse(filePath, mtimeMs, opts))
   if (session?.sessionId) {
     claudeInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
   }
   return session
 }
 
-export function parseQoderFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  const session = hydrateClaudeResult(qoderCache.parse(filePath, mtimeMs))
+export function parseQoderFile(
+  filePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
+  const session = hydrateClaudeResult(qoderCache.parse(filePath, mtimeMs, opts))
   if (session?.sessionId) {
     qoderInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
   }
@@ -466,12 +485,12 @@ export function clearClaudeCache(): void {
   qoderInternalIdIndex.clear()
 }
 
-export function scanClaudeSessions(
-  homeDir = defaultHomeDir(),
-  limit = 8,
-  maxAgeMs = 30 * 86_400_000,
-  priorityIds: AdapterPriorityInput = []
-): SessionMetrics[] {
+function collectClaudeTargets(
+  homeDir: string,
+  limit: number,
+  maxAgeMs: number,
+  priorityIds: AdapterPriorityInput
+): DiscoveredFileItem[] {
   const roots = [path.join(homeDir, '.claude', 'projects')]
   const envDir = (process.env.CLAUDE_CONFIG_DIR ?? '').trim()
   if (envDir) roots.unshift(path.join(envDir, 'projects'))
@@ -499,6 +518,16 @@ export function scanClaudeSessions(
     })
     recent.push(...extra)
   }
+  return recent
+}
+
+export function scanClaudeSessions(
+  homeDir = defaultHomeDir(),
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = []
+): SessionMetrics[] {
+  const recent = collectClaudeTargets(homeDir, limit, maxAgeMs, priorityIds)
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parseClaudeFile(item.file, item.mtimeMs)
@@ -507,12 +536,24 @@ export function scanClaudeSessions(
   return out
 }
 
-export function scanQoderSessions(
+export async function scanClaudeSessionsAsync(
   homeDir = defaultHomeDir(),
   limit = 8,
   maxAgeMs = 30 * 86_400_000,
-  priorityIds: AdapterPriorityInput = []
-): SessionMetrics[] {
+  priorityIds: AdapterPriorityInput = [],
+  opts?: { isCancelled?: () => boolean; yieldEveryMs?: number }
+): Promise<SessionMetrics[]> {
+  if (opts?.isCancelled?.()) return []
+  const recent = collectClaudeTargets(homeDir, limit, maxAgeMs, priorityIds)
+  return parseItemsCooperatively(recent, (item) => parseClaudeFile(item.file, item.mtimeMs), opts)
+}
+
+function collectQoderTargets(
+  homeDir: string,
+  limit: number,
+  maxAgeMs: number,
+  priorityIds: AdapterPriorityInput
+): DiscoveredFileItem[] {
   const roots = [
     path.join(homeDir, '.qoder', 'projects'),
     path.join(homeDir, '.qoder-cn', 'projects')
@@ -540,10 +581,32 @@ export function scanQoderSessions(
     })
     recent.push(...extra)
   }
+  return recent
+}
+
+export function scanQoderSessions(
+  homeDir = defaultHomeDir(),
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = []
+): SessionMetrics[] {
+  const recent = collectQoderTargets(homeDir, limit, maxAgeMs, priorityIds)
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parseQoderFile(item.file, item.mtimeMs)
     if (s) out.push(s)
   }
   return out
+}
+
+export async function scanQoderSessionsAsync(
+  homeDir = defaultHomeDir(),
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = [],
+  opts?: { isCancelled?: () => boolean; yieldEveryMs?: number }
+): Promise<SessionMetrics[]> {
+  if (opts?.isCancelled?.()) return []
+  const recent = collectQoderTargets(homeDir, limit, maxAgeMs, priorityIds)
+  return parseItemsCooperatively(recent, (item) => parseQoderFile(item.file, item.mtimeMs), opts)
 }

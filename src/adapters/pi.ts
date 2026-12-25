@@ -13,11 +13,13 @@ import {
   normalizeModelName,
   parseAdapterPriorityQuery,
   parseIsoMs,
+  parseItemsCooperatively,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
   rootsCacheKey,
   selectPriorityFiles,
   type AdapterPriorityInput,
+  type DiscoveredFileItem,
   type RawStep,
   type TurnWallBound
 } from './common.ts'
@@ -393,7 +395,16 @@ function feedPiLine(state: PiParseState, line: string): void {
 
 function createPiFamilyCache(source: AgentSource, fallbackLabel: string) {
   return new IncrementalJsonlCache<PiParseState, PiCacheResult>({
-    maxEntries: 150,
+    maxEntries: 512,
+    maxHotStateEntries: 64,
+    persistentSource: source,
+    wrapPersistentSession: (session) => ({
+      session,
+      openTurnActivityMs: 0,
+      openTurnStartMs: 0,
+      openTurnIndex: 0
+    }),
+    unwrapPersistentSession: (res) => res.session,
     createState: createPiState,
     cloneState: clonePiState,
     feedLine: feedPiLine,
@@ -459,9 +470,10 @@ function parsePiFamilyFile(
   cache: IncrementalJsonlCache<PiParseState, PiCacheResult>,
   idIndex: InternalFileIdIndex,
   filePath: string,
-  mtimeMs: number
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
 ): SessionMetrics | null {
-  const cached = cache.parse(filePath, mtimeMs)
+  const cached = cache.parse(filePath, mtimeMs, opts)
   const session = hydratePiResult(cached)
   if (session) {
     idIndex.set(session.sessionId.toLowerCase(), filePath)
@@ -472,20 +484,36 @@ function parsePiFamilyFile(
   return session
 }
 
-export function parsePiFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  return parsePiFamilyFile(piCache, piInternalIdIndex, filePath, mtimeMs)
+export function parsePiFile(
+  filePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
+  return parsePiFamilyFile(piCache, piInternalIdIndex, filePath, mtimeMs, opts)
 }
 
-export function parseOmpFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  return parsePiFamilyFile(ompCache, ompInternalIdIndex, filePath, mtimeMs)
+export function parseOmpFile(
+  filePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
+  return parsePiFamilyFile(ompCache, ompInternalIdIndex, filePath, mtimeMs, opts)
 }
 
-export function parsePrimeAgentFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  return parsePiFamilyFile(primeCache, primeInternalIdIndex, filePath, mtimeMs)
+export function parsePrimeAgentFile(
+  filePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
+  return parsePiFamilyFile(primeCache, primeInternalIdIndex, filePath, mtimeMs, opts)
 }
 
-export function parseOpenClawFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  return parsePiFamilyFile(openclawCache, openclawInternalIdIndex, filePath, mtimeMs)
+export function parseOpenClawFile(
+  filePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
+  return parsePiFamilyFile(openclawCache, openclawInternalIdIndex, filePath, mtimeMs, opts)
 }
 
 export function getPiCacheStats(filePath: string) {
@@ -507,7 +535,7 @@ export function clearPiCache(): void {
   openclawInternalIdIndex.clear()
 }
 
-function scanPiFamilyRoots(params: {
+function collectPiFamilyTargets(params: {
   prefix: string
   roots: string[]
   pred: (p: string) => boolean
@@ -516,8 +544,7 @@ function scanPiFamilyRoots(params: {
   priorityIds: AdapterPriorityInput
   discovery: DirectoryDiscoveryCache
   idIndex: InternalFileIdIndex
-  parseFile: (f: string, mtimeMs: number) => SessionMetrics | null
-}): SessionMetrics[] {
+}): DiscoveredFileItem[] {
   const existing = params.roots.filter((r) => fs.existsSync(r))
   if (!existing.length) return []
   const cacheKey = rootsCacheKey(params.prefix, existing)
@@ -543,12 +570,46 @@ function scanPiFamilyRoots(params: {
     })
     recent.push(...extra)
   }
+  return recent
+}
+
+function scanPiFamilyRoots(params: {
+  prefix: string
+  roots: string[]
+  pred: (p: string) => boolean
+  limit: number
+  maxAgeMs: number
+  priorityIds: AdapterPriorityInput
+  discovery: DirectoryDiscoveryCache
+  idIndex: InternalFileIdIndex
+  parseFile: (f: string, mtimeMs: number) => SessionMetrics | null
+}): SessionMetrics[] {
+  const recent = collectPiFamilyTargets(params)
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = params.parseFile(item.file, item.mtimeMs)
     if (s) out.push(s)
   }
   return out
+}
+
+async function scanPiFamilyRootsAsync(
+  params: {
+    prefix: string
+    roots: string[]
+    pred: (p: string) => boolean
+    limit: number
+    maxAgeMs: number
+    priorityIds: AdapterPriorityInput
+    discovery: DirectoryDiscoveryCache
+    idIndex: InternalFileIdIndex
+    parseFile: (f: string, mtimeMs: number) => SessionMetrics | null
+  },
+  opts?: { isCancelled?: () => boolean; yieldEveryMs?: number }
+): Promise<SessionMetrics[]> {
+  if (opts?.isCancelled?.()) return []
+  const recent = collectPiFamilyTargets(params)
+  return parseItemsCooperatively(recent, (item) => params.parseFile(item.file, item.mtimeMs), opts)
 }
 
 export function scanPiSessions(
@@ -572,6 +633,31 @@ export function scanPiSessions(
   })
 }
 
+export async function scanPiSessionsAsync(
+  homeDir = defaultHomeDir(),
+  rootOverride?: string,
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = [],
+  opts?: { isCancelled?: () => boolean; yieldEveryMs?: number }
+): Promise<SessionMetrics[]> {
+  const root = defaultPiSessionsRoot(homeDir, rootOverride)
+  return scanPiFamilyRootsAsync(
+    {
+      prefix: 'pi',
+      roots: [root],
+      pred: (p) => p.endsWith('.jsonl'),
+      limit,
+      maxAgeMs,
+      priorityIds,
+      discovery: piDiscovery,
+      idIndex: piInternalIdIndex,
+      parseFile: parsePiFile
+    },
+    opts
+  )
+}
+
 export function scanOmpSessions(
   homeDir = defaultHomeDir(),
   limit = 8,
@@ -589,6 +675,29 @@ export function scanOmpSessions(
     idIndex: ompInternalIdIndex,
     parseFile: parseOmpFile
   })
+}
+
+export async function scanOmpSessionsAsync(
+  homeDir = defaultHomeDir(),
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = [],
+  opts?: { isCancelled?: () => boolean; yieldEveryMs?: number }
+): Promise<SessionMetrics[]> {
+  return scanPiFamilyRootsAsync(
+    {
+      prefix: 'omp',
+      roots: defaultOmpSessionsRoots(homeDir),
+      pred: (p) => p.endsWith('.jsonl'),
+      limit,
+      maxAgeMs,
+      priorityIds,
+      discovery: ompDiscovery,
+      idIndex: ompInternalIdIndex,
+      parseFile: parseOmpFile
+    },
+    opts
+  )
 }
 
 export function scanPrimeAgentSessions(
@@ -610,6 +719,29 @@ export function scanPrimeAgentSessions(
   })
 }
 
+export async function scanPrimeAgentSessionsAsync(
+  homeDir = defaultHomeDir(),
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = [],
+  opts?: { isCancelled?: () => boolean; yieldEveryMs?: number }
+): Promise<SessionMetrics[]> {
+  return scanPiFamilyRootsAsync(
+    {
+      prefix: 'prime-agent',
+      roots: defaultPrimeAgentSessionsRoots(homeDir),
+      pred: (p) => p.endsWith('.jsonl'),
+      limit,
+      maxAgeMs,
+      priorityIds,
+      discovery: primeDiscovery,
+      idIndex: primeInternalIdIndex,
+      parseFile: parsePrimeAgentFile
+    },
+    opts
+  )
+}
+
 export function scanOpenClawSessions(
   homeDir = defaultHomeDir(),
   limit = 8,
@@ -627,4 +759,27 @@ export function scanOpenClawSessions(
     idIndex: openclawInternalIdIndex,
     parseFile: parseOpenClawFile
   })
+}
+
+export async function scanOpenClawSessionsAsync(
+  homeDir = defaultHomeDir(),
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = [],
+  opts?: { isCancelled?: () => boolean; yieldEveryMs?: number }
+): Promise<SessionMetrics[]> {
+  return scanPiFamilyRootsAsync(
+    {
+      prefix: 'openclaw',
+      roots: defaultOpenClawSessionsRoots(homeDir),
+      pred: (p) => p.endsWith('.jsonl') && p.replace(/\\/g, '/').includes('/sessions/'),
+      limit,
+      maxAgeMs,
+      priorityIds,
+      discovery: openclawDiscovery,
+      idIndex: openclawInternalIdIndex,
+      parseFile: parseOpenClawFile
+    },
+    opts
+  )
 }

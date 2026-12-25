@@ -9,11 +9,11 @@ import {
   defaultHomeDir,
   extractCleanSessionTitle,
   extractCleanTitleFromParts,
-  normFsPath,
   normalizeModelName,
   orcaAppDataRoots,
   parseAdapterPriorityQuery,
   parseIsoMs,
+  parseItemsCooperatively,
   parsePositiveContextWindow,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
@@ -21,11 +21,15 @@ import {
   selectPriorityFiles,
   statSafe,
   type AdapterPriorityInput,
+  type DiscoveredFileItem,
   type RawStep,
   type TurnWallBound
 } from './common.ts'
 
 const UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i
+const CODEX_HEAD_TS_RE = /"timestamp"\s*:\s*(?:"([^"]+)"|(\d+(?:\.\d+)?))/
+const CODEX_HANDLED_EVENT_MSG_RE =
+  /"type"\s*:\s*"(?:task_started|task_complete|turn_aborted|user_message|agent_reasoning|agent_message|token_count)"/
 
 function codexSessionRoots(homeDir: string): string[] {
   const roots = [path.join(homeDir, '.codex', 'sessions')]
@@ -143,6 +147,36 @@ function cloneCodexState(state: CodexParseState): CodexParseState {
 function feedCodexLine(state: CodexParseState, line: string): void {
   const trimmed = line.trim()
   if (!trimmed) return
+
+  // O(1) head pre-filter for giant non-usage Codex lines (item_completed & *_tool_call_output = ~82% of bytes)
+  const head = trimmed.length > 256 ? trimmed.slice(0, 256) : trimmed
+  if (
+    (head.includes('"type":"event_msg"') || head.includes('"type": "event_msg"')) &&
+    (head.includes('"type":"item_completed"') || head.includes('"type": "item_completed"')) &&
+    !CODEX_HANDLED_EVENT_MSG_RE.test(head)
+  ) {
+    return
+  }
+  if (
+    (head.includes('"type":"response_item"') || head.includes('"type": "response_item"')) &&
+    (head.includes('"type":"custom_tool_call_output"') ||
+      head.includes('"type": "custom_tool_call_output"') ||
+      head.includes('"type":"function_call_output"') ||
+      head.includes('"type": "function_call_output"')) &&
+    !head.includes('"role"')
+  ) {
+    const tsMatch = CODEX_HEAD_TS_RE.exec(head)
+    if (tsMatch) {
+      const rawTs = tsMatch[1] !== undefined ? tsMatch[1] : Number(tsMatch[2])
+      const ts = parseIsoMs(rawTs)
+      if (ts > state.lastEventTs) state.lastEventTs = ts
+      if (ts) state.lastCallStartTs = ts
+      state.firstActivityTs = 0
+      state.firstVisibleTextTs = 0
+      return
+    }
+  }
+
   let row: Record<string, unknown>
   try {
     const parsed: unknown = JSON.parse(trimmed)
@@ -376,7 +410,11 @@ function feedCodexLine(state: CodexParseState, line: string): void {
 }
 
 const codexCache = new IncrementalJsonlCache<CodexParseState, SessionMetrics | null>({
-  maxEntries: 150,
+  maxEntries: 512,
+  maxHotStateEntries: 64,
+  persistentSource: 'codex',
+  wrapPersistentSession: (session) => session,
+  unwrapPersistentSession: (session) => session,
   createState: createCodexState,
   cloneState: cloneCodexState,
   feedLine: feedCodexLine,
@@ -439,8 +477,12 @@ const codexCache = new IncrementalJsonlCache<CodexParseState, SessionMetrics | n
 const codexDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const codexInternalIdIndex = new InternalFileIdIndex(2048)
 
-export function parseCodexFile(filePath: string, mtimeMs: number): SessionMetrics | null {
-  const session = codexCache.parse(filePath, mtimeMs)
+export function parseCodexFile(
+  filePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
+  const session = codexCache.parse(filePath, mtimeMs, opts)
   if (session?.sessionId) {
     codexInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
   }
@@ -457,12 +499,12 @@ export function clearCodexCache(): void {
   codexInternalIdIndex.clear()
 }
 
-export function scanCodexSessions(
-  homeDir = defaultHomeDir(),
-  limit = 8,
-  maxAgeMs = 30 * 86_400_000,
-  priorityIds: AdapterPriorityInput = []
-): SessionMetrics[] {
+function collectCodexTargets(
+  homeDir: string,
+  limit: number,
+  maxAgeMs: number,
+  priorityIds: AdapterPriorityInput
+): DiscoveredFileItem[] {
   const roots = codexSessionRoots(homeDir)
   const cacheKey = rootsCacheKey('codex', roots)
   const { allFiles, recent, dirSig } = codexDiscovery.scan(
@@ -487,10 +529,32 @@ export function scanCodexSessions(
     })
     recent.push(...extra)
   }
+  return recent
+}
+
+export function scanCodexSessions(
+  homeDir = defaultHomeDir(),
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = []
+): SessionMetrics[] {
+  const recent = collectCodexTargets(homeDir, limit, maxAgeMs, priorityIds)
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parseCodexFile(item.file, item.mtimeMs)
     if (s) out.push(s)
   }
   return out
+}
+
+export async function scanCodexSessionsAsync(
+  homeDir = defaultHomeDir(),
+  limit = 8,
+  maxAgeMs = 30 * 86_400_000,
+  priorityIds: AdapterPriorityInput = [],
+  opts?: { isCancelled?: () => boolean; yieldEveryMs?: number }
+): Promise<SessionMetrics[]> {
+  if (opts?.isCancelled?.()) return []
+  const recent = collectCodexTargets(homeDir, limit, maxAgeMs, priorityIds)
+  return parseItemsCooperatively(recent, (item) => parseCodexFile(item.file, item.mtimeMs), opts)
 }

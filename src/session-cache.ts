@@ -1,0 +1,373 @@
+import type { AgentSource, SessionMetrics } from './protocol.ts'
+import { cloneSessionMetrics, exactFsKey } from './adapters/common.ts'
+
+export const PERSISTENT_SESSION_CACHE_VERSION = 1
+export const PERSISTENT_SESSION_CACHE_STORAGE_KEY = 'cache.sessionSummaries.v1'
+
+const DEFAULT_IMMUTABLE_MIN_AGE_MS = 10_000
+const DEFAULT_MAX_PERSISTED_ENTRIES = 800
+const DEFAULT_MAX_PERSISTED_BYTES = 1_500_000
+
+export interface PersistedSessionEntry {
+  key: string
+  source: AgentSource
+  filePathOrId?: string
+  size: number
+  mtimeMs: number
+  auxSig: string
+  compacted?: boolean
+  session: SessionMetrics | null
+  lastUsedAt: number
+}
+
+export interface PersistedSessionCacheBlob {
+  version: number
+  savedAt: number
+  entries: PersistedSessionEntry[]
+}
+
+export interface PersistentCacheLookupOptions {
+  requireFullTurns?: boolean
+  running?: boolean
+}
+
+export type PersistentCacheLookupResult =
+  | { hit: true; session: SessionMetrics | null; compacted: boolean }
+  | { hit: false }
+
+function makeCacheKey(source: AgentSource, filePathOrId: string): string {
+  const hashIdx = filePathOrId.indexOf('#')
+  if (hashIdx > 0) {
+    const basePath = filePathOrId.slice(0, hashIdx)
+    const suffix = filePathOrId.slice(hashIdx + 1)
+    return `${source}\0${exactFsKey(basePath)}#${suffix}`
+  }
+  return `${source}\0${exactFsKey(filePathOrId)}`
+}
+
+function isValidPersistedEntry(raw: unknown): raw is PersistedSessionEntry {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+  const rec = raw as Record<string, unknown>
+  if (typeof rec.key !== 'string' || !rec.key) return false
+  if (typeof rec.source !== 'string' || !rec.source) return false
+  if (typeof rec.size !== 'number' || !Number.isFinite(rec.size) || rec.size < 0) return false
+  if (typeof rec.mtimeMs !== 'number' || !Number.isFinite(rec.mtimeMs) || rec.mtimeMs < 0) return false
+  if (typeof rec.auxSig !== 'string') return false
+  if (rec.session !== null) {
+    if (!rec.session || typeof rec.session !== 'object' || Array.isArray(rec.session)) return false
+    const sess = rec.session as Record<string, unknown>
+    if (typeof sess.key !== 'string' || typeof sess.sessionId !== 'string') return false
+    if (!sess.totals || typeof sess.totals !== 'object') return false
+    if (!Array.isArray(sess.turns)) return false
+  }
+  return true
+}
+
+function compactSessionForStorage(session: SessionMetrics): {
+  session: SessionMetrics
+  compacted: boolean
+} {
+  const copy = cloneSessionMetrics(session, false)!
+  copy.hasLogRunningSignal = false
+  delete copy.openTurnStartedAt
+  delete copy.openTurnIndex
+  if (copy.turns.length > 1) {
+    copy.turns = copy.turns.slice(0, 1)
+    return { session: copy, compacted: true }
+  }
+  return { session: copy, compacted: false }
+}
+
+/**
+ * Versioned persistent session summary cache stored in Orca's `storage:own`.
+ * Strictly validates `(source, exactPath, size, Math.round(mtimeMs), auxSig)`
+ * on every lookup and only persists immutable non-running entries (>=10s old).
+ */
+export class PersistentSessionCache {
+  private readonly entries = new Map<string, PersistedSessionEntry>()
+  private readonly compactedSessionKeys = new Map<string, string>()
+  private readonly maxEntries: number
+  private readonly maxBytes: number
+  private readonly minAgeMs: number
+  private dirty = false
+
+  constructor(opts?: { maxEntries?: number; maxBytes?: number; minAgeMs?: number }) {
+    this.maxEntries = Math.max(64, opts?.maxEntries ?? DEFAULT_MAX_PERSISTED_ENTRIES)
+    this.maxBytes = Math.max(64_000, opts?.maxBytes ?? DEFAULT_MAX_PERSISTED_BYTES)
+    this.minAgeMs = Math.max(0, opts?.minAgeMs ?? DEFAULT_IMMUTABLE_MIN_AGE_MS)
+  }
+
+  get size(): number {
+    return this.entries.size
+  }
+
+  isDirty(): boolean {
+    return this.dirty
+  }
+
+  markClean(): void {
+    this.dirty = false
+  }
+
+  clear(): void {
+    this.entries.clear()
+    this.compactedSessionKeys.clear()
+    this.dirty = false
+  }
+
+  isSessionCompacted(sessionKey: string): boolean {
+    return this.compactedSessionKeys.has(sessionKey)
+  }
+
+  getCompactedEntryLocation(sessionKey: string): { source: AgentSource; filePathOrId: string } | null {
+    const cacheKey = this.compactedSessionKeys.get(sessionKey)
+    if (!cacheKey) return null
+    const entry = this.entries.get(cacheKey)
+    if (!entry || !entry.filePathOrId) return null
+    return { source: entry.source, filePathOrId: entry.filePathOrId }
+  }
+
+  markSessionHydrated(sessionKey: string): void {
+    this.compactedSessionKeys.delete(sessionKey)
+  }
+
+  loadFromStorage(raw: unknown): boolean {
+    this.entries.clear()
+    this.compactedSessionKeys.clear()
+    this.dirty = false
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return false
+    const blob = raw as Record<string, unknown>
+    if (blob.version !== PERSISTENT_SESSION_CACHE_VERSION) return false
+    if (!Array.isArray(blob.entries)) return false
+    for (const item of blob.entries) {
+      if (!isValidPersistedEntry(item)) continue
+      let loadedSession: SessionMetrics | null = null
+      if (item.session) {
+        loadedSession = {
+          ...item.session,
+          running: false,
+          hasLogRunningSignal: false
+        }
+        delete loadedSession.openTurnStartedAt
+        delete loadedSession.openTurnIndex
+      }
+      const entry: PersistedSessionEntry = {
+        key: item.key,
+        source: item.source,
+        ...(typeof item.filePathOrId === 'string' && item.filePathOrId
+          ? { filePathOrId: item.filePathOrId }
+          : {}),
+        size: item.size,
+        mtimeMs: Math.round(item.mtimeMs),
+        auxSig: item.auxSig,
+        ...(item.compacted ? { compacted: true } : {}),
+        session: loadedSession,
+        lastUsedAt:
+          typeof item.lastUsedAt === 'number' && Number.isFinite(item.lastUsedAt)
+            ? item.lastUsedAt
+            : 0
+      }
+      this.entries.set(entry.key, entry)
+      if (entry.compacted && entry.session?.key) {
+        this.compactedSessionKeys.set(entry.session.key, entry.key)
+      }
+      if (this.entries.size >= this.maxEntries) break
+    }
+    return true
+  }
+
+  get(
+    source: AgentSource,
+    filePathOrId: string,
+    size: number,
+    mtimeMs: number,
+    auxSig = '',
+    opts?: PersistentCacheLookupOptions
+  ): PersistentCacheLookupResult {
+    const key = makeCacheKey(source, filePathOrId)
+    const entry = this.entries.get(key)
+    if (!entry) return { hit: false }
+    const roundedMtime = Math.round(mtimeMs)
+    if (entry.size !== size || entry.mtimeMs !== roundedMtime || entry.auxSig !== auxSig) {
+      return { hit: false }
+    }
+    if (opts?.requireFullTurns && entry.compacted) {
+      return { hit: false }
+    }
+    entry.lastUsedAt = Date.now()
+    if (!entry.session) {
+      return { hit: true, session: null, compacted: false }
+    }
+    const copy = cloneSessionMetrics(entry.session, opts?.running ?? false)!
+    copy.hasLogRunningSignal = false
+    delete copy.openTurnStartedAt
+    delete copy.openTurnIndex
+    if (entry.compacted) {
+      if (!entry.filePathOrId && filePathOrId) entry.filePathOrId = filePathOrId
+      this.compactedSessionKeys.set(copy.key, key)
+    }
+    return { hit: true, session: copy, compacted: Boolean(entry.compacted) }
+  }
+
+  set(
+    source: AgentSource,
+    filePathOrId: string,
+    size: number,
+    mtimeMs: number,
+    auxSig: string,
+    session: SessionMetrics | null,
+    nowMs = Date.now()
+  ): boolean {
+    if (!Number.isFinite(size) || size < 0 || !Number.isFinite(mtimeMs) || mtimeMs < 0) {
+      return false
+    }
+    // Never persist actively streaming or freshly modified files (< minAgeMs old)
+    if (mtimeMs > 0 && nowMs - mtimeMs < this.minAgeMs) {
+      return false
+    }
+    if (session && (session.running || session.hasLogRunningSignal)) {
+      return false
+    }
+
+    const key = makeCacheKey(source, filePathOrId)
+    const roundedMtime = Math.round(mtimeMs)
+    const prev = this.entries.get(key)
+    if (
+      prev &&
+      !prev.compacted &&
+      prev.size === size &&
+      prev.mtimeMs === roundedMtime &&
+      prev.auxSig === auxSig &&
+      ((prev.session === null && session === null) ||
+        (prev.session !== null && session !== null && prev.session.updatedAt === session.updatedAt))
+    ) {
+      prev.lastUsedAt = nowMs
+      return false
+    }
+
+    let storedSession: SessionMetrics | null = null
+    if (session) {
+      storedSession = cloneSessionMetrics(session, false)!
+      storedSession.hasLogRunningSignal = false
+      delete storedSession.openTurnStartedAt
+      delete storedSession.openTurnIndex
+      this.compactedSessionKeys.delete(storedSession.key)
+    }
+
+    this.entries.set(key, {
+      key,
+      source,
+      filePathOrId,
+      size,
+      mtimeMs: roundedMtime,
+      auxSig,
+      session: storedSession,
+      lastUsedAt: nowMs
+    })
+
+    if (this.entries.size > this.maxEntries * 1.25) {
+      this.evictOldest()
+    }
+    this.dirty = true
+    return true
+  }
+
+  invalidate(source: AgentSource, filePathOrId: string): void {
+    const key = makeCacheKey(source, filePathOrId)
+    const prev = this.entries.get(key)
+    if (prev) {
+      if (prev.session?.key) this.compactedSessionKeys.delete(prev.session.key)
+      this.entries.delete(key)
+      this.dirty = true
+    }
+  }
+
+  private evictOldest(): void {
+    if (this.entries.size <= this.maxEntries) return
+    const sorted = [...this.entries.values()].sort((a, b) => b.lastUsedAt - a.lastUsedAt)
+    this.entries.clear()
+    this.compactedSessionKeys.clear()
+    for (const item of sorted.slice(0, this.maxEntries)) {
+      this.entries.set(item.key, item)
+      if (item.compacted && item.session?.key) {
+        this.compactedSessionKeys.set(item.session.key, item.key)
+      }
+    }
+  }
+
+  /**
+   * Produces a bounded, storage-ready snapshot. Sessions not in `keepFullTurnsKeys`
+   * have `turns` compacted to `turns.slice(0, 1)` while preserving all aggregate totals,
+   * `usageBuckets`, `unattributedUsage`, `latestTurn`, `latestContext`, and runtime metrics.
+   */
+  serializeForStorage(keepFullTurnsKeys?: ReadonlySet<string>): PersistedSessionCacheBlob {
+    const sorted = [...this.entries.values()].sort((a, b) => {
+      const ta = a.session?.updatedAt || a.mtimeMs || a.lastUsedAt
+      const tb = b.session?.updatedAt || b.mtimeMs || b.lastUsedAt
+      if (tb !== ta) return tb - ta
+      return b.lastUsedAt - a.lastUsedAt
+    })
+
+    const out: PersistedSessionEntry[] = []
+    let estBytes = 64
+
+    for (const entry of sorted) {
+      if (out.length >= this.maxEntries) break
+      let prepared: PersistedSessionEntry
+      if (entry.session) {
+        const keepFull = Boolean(keepFullTurnsKeys?.has(entry.session.key))
+        if (keepFull && !entry.compacted) {
+          prepared = {
+            key: entry.key,
+            source: entry.source,
+            ...(entry.filePathOrId ? { filePathOrId: entry.filePathOrId } : {}),
+            size: entry.size,
+            mtimeMs: entry.mtimeMs,
+            auxSig: entry.auxSig,
+            session: entry.session,
+            lastUsedAt: entry.lastUsedAt
+          }
+        } else {
+          const { session: compactedSess, compacted } = compactSessionForStorage(entry.session)
+          const isCompacted = Boolean(entry.compacted || compacted)
+          prepared = {
+            key: entry.key,
+            source: entry.source,
+            ...(entry.filePathOrId ? { filePathOrId: entry.filePathOrId } : {}),
+            size: entry.size,
+            mtimeMs: entry.mtimeMs,
+            auxSig: entry.auxSig,
+            ...(isCompacted ? { compacted: true } : {}),
+            session: compactedSess,
+            lastUsedAt: entry.lastUsedAt
+          }
+        }
+      } else {
+        prepared = {
+          key: entry.key,
+          source: entry.source,
+          size: entry.size,
+          mtimeMs: entry.mtimeMs,
+          auxSig: entry.auxSig,
+          session: null,
+          lastUsedAt: entry.lastUsedAt
+        }
+      }
+
+      const itemBytes = Buffer.byteLength(JSON.stringify(prepared), 'utf8') + 2
+      if (estBytes + itemBytes > this.maxBytes && out.length > 0) {
+        break
+      }
+      estBytes += itemBytes
+      out.push(prepared)
+    }
+
+    return {
+      version: PERSISTENT_SESSION_CACHE_VERSION,
+      savedAt: Date.now(),
+      entries: out
+    }
+  }
+}
+
+export const persistentSessionCache = new PersistentSessionCache()

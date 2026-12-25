@@ -2,18 +2,19 @@ import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import type { SessionMetrics } from '../protocol.ts'
+import { persistentSessionCache } from '../session-cache.ts'
 import {
-  DirectoryDiscoveryCache,
   LruCache,
   buildSessionMetrics,
   cloneSessionMetrics,
   defaultHomeDir,
+  exactFsKey,
   extractCleanSessionTitle,
-  normFsPath,
   normalizeModelName,
   orcaAppDataRoots,
   parseAdapterPriorityQuery,
   parseIsoMs,
+  parseItemsCooperatively,
   resolveEffectiveUpdatedAt,
   resolveSessionTitle,
   rootsCacheKey,
@@ -21,6 +22,7 @@ import {
   statBigIntSafe,
   statSafe,
   type AdapterPriorityInput,
+  type DiscoveredFileItem,
   type RawStep,
   type TurnWallBound
 } from './common.ts'
@@ -90,7 +92,7 @@ function parseStepMetadata(buf: Uint8Array): StepTiming {
   return { startMs, firstMs, endMs, ttftMs, genMs, durMs }
 }
 
-const dbMemo = new LruCache<string, { sig: string; info: AgyDbInfo }>(200)
+const dbMemo = new LruCache<string, { sig: string; info: AgyDbInfo }>(512)
 const req = createRequire(import.meta.url)
 
 function isOrcaScratchPath(p: string): boolean {
@@ -217,25 +219,162 @@ function extractRequestTitle(row: Record<string, unknown>, rawLine: string): str
   return null
 }
 
-function discoverBrainDirs(homeDir: string): string[] {
-  const dirs: string[] = []
-  const cliBrain = path.join(homeDir, '.gemini', 'antigravity-cli', 'brain')
-  if (fs.existsSync(cliBrain)) dirs.push(cliBrain)
+interface BrainDirCacheEntry {
+  dir: string
+  mtimeNs: bigint
+  rev: number
+  items: DiscoveredFileItem[]
+  /** Recent conversation dirs without a transcript_full.jsonl yet (e.g., brand-new chat). */
+  pendingConvDirs: Array<{ convDir: string; hasShort: boolean }>
+}
 
-  for (const appRoot of orcaAppDataRoots(homeDir)) {
+const AGY_FULL_RESTAT_MS = 10_000
+const brainRootsCache = new LruCache<
+  string,
+  { agySessionsSig: string; cliBrainExists: boolean; brainDirs: string[]; pendingBrainDirs: string[] }
+>(16)
+const brainDirEntries = new LruCache<string, BrainDirCacheEntry>(256)
+const agySortedSnapshotCache = new LruCache<
+  string,
+  { dirSig: string; lastFullRestatAt: number; allFiles: string[]; sortedItems: DiscoveredFileItem[] }
+>(16)
+
+function probeConvTranscript(convDir: string): { item: DiscoveredFileItem | null; isFull: boolean } {
+  const logsDir = path.join(convDir, '.system_generated', 'logs')
+  const fullPath = path.join(logsDir, 'transcript_full.jsonl')
+  const fullSt = statSafe(fullPath)
+  if (fullSt && fullSt.isFile() && fullSt.size > 0) {
+    return { item: { file: fullPath, mtimeMs: fullSt.mtimeMs, size: fullSt.size }, isFull: true }
+  }
+  const shortPath = path.join(logsDir, 'transcript.jsonl')
+  const shortSt = statSafe(shortPath)
+  if (shortSt && shortSt.isFile() && shortSt.size > 0) {
+    return { item: { file: shortPath, mtimeMs: shortSt.mtimeMs, size: shortSt.size }, isFull: false }
+  }
+  return { item: null, isFull: false }
+}
+
+function discoverBrainDirs(homeDir: string): string[] {
+  const cliBrain = path.join(homeDir, '.gemini', 'antigravity-cli', 'brain')
+  const cliSt = statBigIntSafe(cliBrain)
+  const cliBrainExists = Boolean(cliSt?.isDirectory())
+
+  const appRoots = orcaAppDataRoots(homeDir)
+  const agySessionDirs: Array<{ dir: string; mtimeNs: bigint }> = []
+  for (const appRoot of appRoots) {
     const agySessions = path.join(appRoot, 'agy-sessions')
-    if (!fs.existsSync(agySessions)) continue
+    const st = statBigIntSafe(agySessions)
+    if (st?.isDirectory()) {
+      agySessionDirs.push({ dir: agySessions, mtimeNs: st.mtimeNs })
+    }
+  }
+  const agySessionsSig = agySessionDirs.map((d) => `${d.dir}:${d.mtimeNs}`).join('|')
+  const homeKey = exactFsKey(homeDir)
+  const cached = brainRootsCache.get(homeKey)
+  if (cached && cached.agySessionsSig === agySessionsSig && cached.cliBrainExists === cliBrainExists) {
+    if (cached.pendingBrainDirs.length > 0) {
+      const remaining: string[] = []
+      for (const b of cached.pendingBrainDirs) {
+        if (statSafe(b)?.isDirectory()) cached.brainDirs.push(b)
+        else remaining.push(b)
+      }
+      cached.pendingBrainDirs = remaining
+    }
+    return cached.brainDirs
+  }
+
+  const dirs: string[] = []
+  const pendingBrainDirs: string[] = []
+  if (cliBrainExists) dirs.push(cliBrain)
+  for (const { dir: agySessions } of agySessionDirs) {
     try {
       for (const ent of fs.readdirSync(agySessions, { withFileTypes: true })) {
         if (!ent.isDirectory()) continue
         const b = path.join(agySessions, ent.name, 'brain')
-        if (fs.existsSync(b)) dirs.push(b)
+        if (statSafe(b)?.isDirectory()) dirs.push(b)
+        else pendingBrainDirs.push(b)
       }
     } catch {
       /* ignore */
     }
   }
+  brainRootsCache.set(homeKey, {
+    agySessionsSig,
+    cliBrainExists,
+    brainDirs: dirs,
+    pendingBrainDirs
+  })
   return dirs
+}
+
+function scanBrainDir2Level(brainDir: string, nowMs: number): BrainDirCacheEntry | null {
+  const bSt = statBigIntSafe(brainDir)
+  if (!bSt || !bSt.isDirectory()) return null
+  const key = exactFsKey(brainDir)
+  const hit = brainDirEntries.get(key)
+  if (hit && hit.mtimeNs === bSt.mtimeNs) {
+    // Re-probe only recent pending conversation dirs (brand-new chats waiting for first transcript write)
+    if (hit.pendingConvDirs.length > 0) {
+      const stillPending: Array<{ convDir: string; hasShort: boolean }> = []
+      for (const p of hit.pendingConvDirs) {
+        const probed = probeConvTranscript(p.convDir)
+        if (probed.item) {
+          const existingIdx = hit.items.findIndex(
+            (x) => exactFsKey(path.dirname(x.file)) === exactFsKey(path.dirname(probed.item!.file))
+          )
+          if (existingIdx >= 0) {
+            if (hit.items[existingIdx].file !== probed.item.file) hit.rev++
+            hit.items[existingIdx] = probed.item
+          } else {
+            hit.items.push(probed.item)
+            hit.rev++
+          }
+          if (!probed.isFull) stillPending.push({ convDir: p.convDir, hasShort: true })
+        } else {
+          const cSt = statSafe(p.convDir)
+          if (cSt && nowMs - cSt.mtimeMs < 600_000) {
+            stillPending.push(p)
+          }
+        }
+      }
+      hit.pendingConvDirs = stillPending
+    }
+    return hit
+  }
+
+  const items: DiscoveredFileItem[] = []
+  const pendingConvDirs: Array<{ convDir: string; hasShort: boolean }> = []
+  let entries: fs.Dirent[]
+  try {
+    entries = fs.readdirSync(brainDir, { withFileTypes: true })
+  } catch {
+    return null
+  }
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue
+    const convDir = path.join(brainDir, ent.name)
+    const probed = probeConvTranscript(convDir)
+    if (probed.item) {
+      items.push(probed.item)
+      if (!probed.isFull && nowMs - probed.item.mtimeMs < 600_000) {
+        pendingConvDirs.push({ convDir, hasShort: true })
+      }
+    } else {
+      const cSt = statSafe(convDir)
+      if (cSt && nowMs - cSt.mtimeMs < 600_000) {
+        pendingConvDirs.push({ convDir, hasShort: false })
+      }
+    }
+  }
+  const entry: BrainDirCacheEntry = {
+    dir: brainDir,
+    mtimeNs: bSt.mtimeNs,
+    rev: 0,
+    items,
+    pendingConvDirs: pendingConvDirs.slice(0, 16)
+  }
+  brainDirEntries.set(key, entry)
+  return entry
 }
 
 const sessionCache = new LruCache<
@@ -245,15 +384,17 @@ const sessionCache = new LruCache<
     openTurnActivityMs: number
     openTurnStartMs: number
     openTurnIndex: number
+    compacted?: boolean
     session: SessionMetrics | null
   }
->(150)
-const agyDiscovery = new DirectoryDiscoveryCache(16, 10_000)
+>(512)
 
 export function clearAntigravityCache(): void {
   sessionCache.clear()
   dbMemo.clear()
-  agyDiscovery.clear()
+  brainRootsCache.clear()
+  brainDirEntries.clear()
+  agySortedSnapshotCache.clear()
 }
 
 function isAntigravitySessionRunning(
@@ -265,7 +406,11 @@ function isAntigravitySessionRunning(
   return updatedAt > 0 && nowMs - updatedAt < 8000
 }
 
-export function parseAntigravityFile(filePath: string, mtimeMs: number): SessionMetrics | null {
+export function parseAntigravityFile(
+  filePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
   const normPath = filePath.replace(/\\/g, '/')
   const convMatch = normPath.match(/\/brain\/([^/]+)\/\.system_generated\//)
   const convId = convMatch?.[1] || path.basename(path.dirname(filePath))
@@ -275,9 +420,10 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
   const st = statSafe(filePath)
   if (!st) return null
 
-  const sig = `${st.size}:${Math.round(st.mtimeMs)}:${dbSt?.size || 0}:${Math.round(dbSt?.mtimeMs || 0)}:${walSt?.size || 0}:${Math.round(walSt?.mtimeMs || 0)}`
+  const auxSig = `${dbSt?.size || 0}:${Math.round(dbSt?.mtimeMs || 0)}:${walSt?.size || 0}:${Math.round(walSt?.mtimeMs || 0)}`
+  const sig = `${st.size}:${Math.round(st.mtimeMs)}:${auxSig}`
   const cached = sessionCache.get(filePath)
-  if (cached && cached.sig === sig) {
+  if (cached && cached.sig === sig && !(opts?.requireFullTurns && cached.compacted)) {
     const nowMs = Date.now()
     const logOpen = Boolean(
       cached.openTurnActivityMs > 0 &&
@@ -301,6 +447,27 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
       }
     }
     return copy
+  }
+
+  // Persistent session summary cache check (zero SQLite open, zero transcript read on restart)
+  if (!cached || (opts?.requireFullTurns && cached.compacted)) {
+    const pHit = persistentSessionCache.get('antigravity', filePath, st.size, st.mtimeMs, auxSig, {
+      requireFullTurns: opts?.requireFullTurns
+    })
+    if (pHit.hit) {
+      const nowMs = Date.now()
+      const running = pHit.session ? nowMs - pHit.session.updatedAt < 8000 : false
+      const session = pHit.session ? cloneSessionMetrics(pHit.session, running) : null
+      sessionCache.set(filePath, {
+        sig,
+        openTurnActivityMs: 0,
+        openTurnStartMs: 0,
+        openTurnIndex: 0,
+        compacted: pHit.compacted,
+        session: pHit.session ? cloneSessionMetrics(pHit.session, false) : null
+      })
+      return session
+    }
   }
 
   const dbInfo = readAntigravityDb(filePath, convId)
@@ -495,8 +662,10 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
       openTurnActivityMs: 0,
       openTurnStartMs: 0,
       openTurnIndex: 0,
+      compacted: false,
       session: null
     })
+    persistentSessionCache.set('antigravity', filePath, st.size, st.mtimeMs, auxSig, null)
     return null
   }
 
@@ -543,7 +712,18 @@ export function parseAntigravityFile(filePath: string, mtimeMs: number): Session
     hasLogRunningSignal: logOpen
   })
 
-  sessionCache.set(filePath, { sig, openTurnActivityMs, openTurnStartMs, openTurnIndex, session })
+  sessionCache.set(filePath, {
+    sig,
+    openTurnActivityMs,
+    openTurnStartMs,
+    openTurnIndex,
+    compacted: false,
+    session
+  })
+  const latestFileMtime = Math.max(st.mtimeMs, dbSt?.mtimeMs || 0, walSt?.mtimeMs || 0)
+  if (nowMs - latestFileMtime >= 10_000) {
+    persistentSessionCache.set('antigravity', filePath, st.size, st.mtimeMs, auxSig, session, nowMs)
+  }
   return cloneSessionMetrics(session)
 }
 
@@ -554,59 +734,121 @@ function extractAgyConvId(filePath: string): string[] {
   return convId ? [convId] : []
 }
 
+function collectAntigravityTargets(
+  homeDir: string,
+  limit: number,
+  priorityIds: AdapterPriorityInput,
+  maxAgeMs: number
+): DiscoveredFileItem[] {
+  const brainDirs = discoverBrainDirs(homeDir)
+  if (!brainDirs.length) return []
+
+  const nowMs = Date.now()
+  const cutoff = nowMs - maxAgeMs
+  const dirEntries: BrainDirCacheEntry[] = []
+  for (const bd of brainDirs) {
+    const entry = scanBrainDir2Level(bd, nowMs)
+    if (entry) dirEntries.push(entry)
+  }
+  if (!dirEntries.length) return []
+
+  const cacheKey = rootsCacheKey('agy', brainDirs)
+  const dirSig = dirEntries.map((e) => `${e.dir}:${e.mtimeNs}:${e.rev}:${e.items.length}`).join('|')
+  let snap = agySortedSnapshotCache.get(cacheKey)
+  let recent: DiscoveredFileItem[]
+
+  if (snap && snap.dirSig === dirSig) {
+    const needFullRestat = nowMs - snap.lastFullRestatAt >= AGY_FULL_RESTAT_MS || limit > 24
+    if (needFullRestat) {
+      // Flat-stat all known transcript paths (no recursive dir walk) and re-sort in place so
+      // resumed rank-25+ conversations surface promptly in both Live and History.
+      const refreshed: DiscoveredFileItem[] = []
+      for (const item of snap.sortedItems) {
+        let filePath = item.file
+        let st = statSafe(filePath)
+        if (path.basename(filePath) === 'transcript.jsonl') {
+          const fullSibling = path.join(path.dirname(filePath), 'transcript_full.jsonl')
+          const fullSt = statSafe(fullSibling)
+          if (fullSt && fullSt.isFile() && fullSt.size > 0) {
+            filePath = fullSibling
+            st = fullSt
+          }
+        }
+        if (!st || !st.isFile() || st.size <= 0) continue
+        refreshed.push({ file: filePath, mtimeMs: st.mtimeMs, size: st.size })
+      }
+      refreshed.sort((a, b) => b.mtimeMs - a.mtimeMs)
+      snap.sortedItems = refreshed
+      snap.allFiles = refreshed.map((x) => x.file)
+      snap.lastFullRestatAt = nowMs
+      recent = refreshed.filter((item) => item.mtimeMs >= cutoff).slice(0, limit)
+    } else {
+      // Re-stat ONLY the bounded hot slice (top max(limit, 24)) on warm <10s ticks
+      const hotCap = Math.min(snap.sortedItems.length, Math.max(limit, 24))
+      recent = []
+      for (let i = 0; i < hotCap; i++) {
+        if (recent.length >= limit) break
+        const item = snap.sortedItems[i]
+        const st = statSafe(item.file)
+        if (!st || !st.isFile() || st.size <= 0) continue
+        item.mtimeMs = st.mtimeMs
+        item.size = st.size
+        if (st.mtimeMs < cutoff) continue
+        recent.push({ file: item.file, mtimeMs: st.mtimeMs, size: st.size })
+      }
+      recent.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    }
+  } else {
+    const sortedItems: DiscoveredFileItem[] = []
+    for (const entry of dirEntries) {
+      for (const item of entry.items) {
+        sortedItems.push({ file: item.file, mtimeMs: item.mtimeMs, size: item.size })
+      }
+    }
+    sortedItems.sort((a, b) => b.mtimeMs - a.mtimeMs)
+    const allFiles = sortedItems.map((x) => x.file)
+    snap = { dirSig, lastFullRestatAt: nowMs, allFiles, sortedItems }
+    agySortedSnapshotCache.set(cacheKey, snap)
+    recent = sortedItems.filter((item) => item.mtimeMs >= cutoff).slice(0, limit)
+  }
+
+  const seenFiles = new Set(recent.map((r) => r.file))
+  const query = parseAdapterPriorityQuery(priorityIds)
+  if (query.allLower.length) {
+    const extra = selectPriorityFiles({
+      allFiles: snap.allFiles,
+      seenFiles,
+      query,
+      fileIdExtractor: extractAgyConvId
+    })
+    recent.push(...extra)
+  }
+  return recent
+}
+
 export function scanAntigravitySessions(
   homeDir = defaultHomeDir(),
   limit = 24,
   priorityIds: AdapterPriorityInput = [],
   maxAgeMs = 30 * 86_400_000
 ): SessionMetrics[] {
-  const brainDirs = discoverBrainDirs(homeDir)
-  if (!brainDirs.length) return []
-  const cacheKey = rootsCacheKey('agy', brainDirs)
-  const { allFiles, recent, dirSig } = agyDiscovery.scan(
-    cacheKey,
-    brainDirs,
-    (p) => {
-      const base = path.basename(p)
-      return (
-        (base === 'transcript_full.jsonl' || base === 'transcript.jsonl') &&
-        p.replace(/\\/g, '/').includes('/.system_generated/logs/')
-      )
-    },
-    limit,
-    maxAgeMs,
-    (files) => {
-      // Prefer transcript_full.jsonl over transcript.jsonl within the same conversation dir
-      const byConv = new Map<string, string>()
-      for (const f of files) {
-        const key = path.dirname(f).toLowerCase()
-        const prev = byConv.get(key)
-        if (!prev || (path.basename(f) === 'transcript_full.jsonl' && path.basename(prev) !== 'transcript_full.jsonl')) {
-          byConv.set(key, f)
-        }
-      }
-      return [...byConv.values()]
-    }
-  )
-
-  const seenFiles = new Set(recent.map((r) => r.file))
-  const query = parseAdapterPriorityQuery(priorityIds)
-  if (query.allLower.length) {
-    const extra = selectPriorityFiles({
-      allFiles,
-      seenFiles,
-      query,
-      discoveryCache: agyDiscovery,
-      missScope: cacheKey,
-      dirSig,
-      fileIdExtractor: extractAgyConvId
-    })
-    recent.push(...extra)
-  }
+  const recent = collectAntigravityTargets(homeDir, limit, priorityIds, maxAgeMs)
   const out: SessionMetrics[] = []
   for (const item of recent) {
     const s = parseAntigravityFile(item.file, item.mtimeMs)
     if (s) out.push(s)
   }
   return out
+}
+
+export async function scanAntigravitySessionsAsync(
+  homeDir = defaultHomeDir(),
+  limit = 24,
+  priorityIds: AdapterPriorityInput = [],
+  maxAgeMs = 30 * 86_400_000,
+  opts?: { isCancelled?: () => boolean; yieldEveryMs?: number }
+): Promise<SessionMetrics[]> {
+  if (opts?.isCancelled?.()) return []
+  const recent = collectAntigravityTargets(homeDir, limit, priorityIds, maxAgeMs)
+  return parseItemsCooperatively(recent, (item) => parseAntigravityFile(item.file, item.mtimeMs), opts)
 }

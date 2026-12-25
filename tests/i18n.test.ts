@@ -705,7 +705,7 @@ test('popover auto mode mismatch uses worker resolvedLanguage for tooltip/first-
   assert.match(rt.getEl('langBtn').title, /click to switch to Auto/)
 })
 
-test('sidebar startup awaits reportHostLocale before requesting initial getState', async () => {
+test('sidebar startup fires reportHostLocale and getState(hostLocale) in parallel without losing first-paint locale', async () => {
   const order: string[] = []
   let hostLocale: string | null = null
 
@@ -722,8 +722,9 @@ test('sidebar startup awaits reportHostLocale before requesting initial getState
         return { ok: true, resolvedLanguage: resolveLanguage('auto', hostLocale) }
       }
       if (name === 'getState') {
-        order.push(`getState:hostLocale=${hostLocale}`)
-        const resolvedLanguage = resolveLanguage('auto', hostLocale, 'zh-CN')
+        const inlineLocale = typeof input?.hostLocale === 'string' ? input.hostLocale : null
+        order.push(`getState:inlineLocale=${inlineLocale}`)
+        const resolvedLanguage = resolveLanguage('auto', inlineLocale || hostLocale, 'zh-CN')
         return {
           updatedAt: Date.now(),
           focusedWorkspace: null,
@@ -754,8 +755,8 @@ test('sidebar startup awaits reportHostLocale before requesting initial getState
 
   assert.deepEqual(order, [
     'reportHostLocale:start',
-    'reportHostLocale:done',
-    'getState:hostLocale=en-US'
+    'getState:inlineLocale=en-US',
+    'reportHostLocale:done'
   ])
   assert.equal(rt.docEl.dataset.lang, 'en')
 })

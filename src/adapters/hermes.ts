@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import path from 'node:path'
 import { toLocalDateKey, type SessionMetrics } from '../protocol.ts'
+import { persistentSessionCache } from '../session-cache.ts'
 import {
   DirectoryDiscoveryCache,
   IncrementalJsonlCache,
@@ -1029,7 +1030,11 @@ function feedHermesJsonlLine(state: HermesFileState, line: string): void {
 }
 
 const hermesJsonlCache = new IncrementalJsonlCache<HermesFileState, SessionMetrics | null>({
-  maxEntries: 150,
+  maxEntries: 512,
+  maxHotStateEntries: 64,
+  persistentSource: 'hermes',
+  wrapPersistentSession: (s) => s,
+  unwrapPersistentSession: (s) => s,
   createState: createHermesFileState,
   cloneState: cloneHermesFileState,
   feedLine: feedHermesJsonlLine,
@@ -1065,7 +1070,7 @@ const hermesJsonlCache = new IncrementalJsonlCache<HermesFileState, SessionMetri
     cloneSessionMetrics(session, session ? Date.now() - session.updatedAt < 10_000 : undefined)
 })
 
-const hermesJsonCache = new LruCache<string, { sig: string; session: SessionMetrics | null }>(150)
+const hermesJsonCache = new LruCache<string, { sig: string; compacted?: boolean; session: SessionMetrics | null }>(512)
 const hermesDiscovery = new DirectoryDiscoveryCache(16, 10_000)
 const hermesInternalIdIndex = new InternalFileIdIndex(2048)
 
@@ -1081,9 +1086,13 @@ export function clearHermesFileCaches(): void {
   hermesInternalIdIndex.clear()
 }
 
-export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetrics | null {
+export function parseHermesFile(
+  filePath: string,
+  mtimeMs: number,
+  opts?: { requireFullTurns?: boolean }
+): SessionMetrics | null {
   if (!filePath.toLowerCase().endsWith('.json')) {
-    const parsed = hermesJsonlCache.parse(filePath, mtimeMs)
+    const parsed = hermesJsonlCache.parse(filePath, mtimeMs, opts)
     if (parsed?.sessionId) hermesInternalIdIndex.set(parsed.sessionId.toLowerCase(), filePath)
     return parsed
   }
@@ -1092,11 +1101,28 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
   if (!st) return null
   const sig = `${st.size}:${Math.round(st.mtimeMs)}`
   const hit = hermesJsonCache.get(filePath)
-  if (hit && hit.sig === sig) {
+  if (hit && hit.sig === sig && !(opts?.requireFullTurns && hit.compacted)) {
     return cloneSessionMetrics(
       hit.session,
       hit.session ? Date.now() - hit.session.updatedAt < 10_000 : undefined
     )
+  }
+
+  if (!hit || (opts?.requireFullTurns && hit.compacted)) {
+    const pHit = persistentSessionCache.get('hermes', filePath, st.size, st.mtimeMs, '', {
+      requireFullTurns: opts?.requireFullTurns
+    })
+    if (pHit.hit) {
+      const running = pHit.session ? Date.now() - pHit.session.updatedAt < 10_000 : false
+      const session = pHit.session ? cloneSessionMetrics(pHit.session, running) : null
+      hermesJsonCache.set(filePath, {
+        sig,
+        compacted: pHit.compacted,
+        session: pHit.session ? cloneSessionMetrics(pHit.session, false) : null
+      })
+      if (session?.sessionId) hermesInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
+      return session
+    }
   }
 
   let raw = ''
@@ -1193,7 +1219,8 @@ export function parseHermesFile(filePath: string, mtimeMs: number): SessionMetri
     steps: state.steps
   })
 
-  hermesJsonCache.set(filePath, { sig, session })
+  hermesJsonCache.set(filePath, { sig, compacted: false, session })
+  persistentSessionCache.set('hermes', filePath, st.size, st.mtimeMs, '', session)
   if (session?.sessionId) {
     hermesInternalIdIndex.set(session.sessionId.toLowerCase(), filePath)
   }
