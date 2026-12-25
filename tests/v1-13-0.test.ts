@@ -1911,6 +1911,58 @@ test('v1.13.0 Review #3: Child-only message/usage inserts on idle OpenCode & ZCo
 
 const ORCA_MAX_SINGLE_VALUE_BYTES = 262_144
 const ORCA_MAX_TOTAL_STORAGE_BYTES = 5_242_880
+const ORCA_MAX_STORAGE_KEY_LEN = 256
+const ORCA_MAX_STORAGE_KEYS = 1024
+const ORCA_RESERVED_STORAGE_KEYS = new Set(['__proto__', 'prototype', 'constructor'])
+
+/**
+ * Mirrors Orca 1.4.0's runtime Zod `z.strictObject({ key, value: z.json() })` validator:
+ * strictly rejects `undefined` own properties, non-finite numbers (`NaN`/`Infinity`),
+ * non-plain objects, symbols/bigints/functions, and reserved/oversized keys BEFORE JSON serialization.
+ */
+function assertStrictOrcaJsonValue(value: unknown, path = 'value', seen = new Set<unknown>()): void {
+  if (value === null) return
+  const t = typeof value
+  if (t === 'string' || t === 'boolean') return
+  if (t === 'number') {
+    if (!Number.isFinite(value)) {
+      const e = new Error(`${path}: Invalid input`) as Error & { code?: string }
+      e.code = 'invalid_params'
+      throw e
+    }
+    return
+  }
+  if (t !== 'object') {
+    const e = new Error(`${path}: Invalid input`) as Error & { code?: string }
+    e.code = 'invalid_params'
+    throw e
+  }
+  if (seen.has(value)) {
+    const e = new Error(`${path}: Invalid input`) as Error & { code?: string }
+    e.code = 'invalid_params'
+    throw e
+  }
+  seen.add(value)
+  try {
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) {
+        assertStrictOrcaJsonValue(value[i], `${path}[${i}]`, seen)
+      }
+      return
+    }
+    const proto = Object.getPrototypeOf(value)
+    if (proto !== Object.prototype && proto !== null) {
+      const e = new Error(`${path}: Invalid input`) as Error & { code?: string }
+      e.code = 'invalid_params'
+      throw e
+    }
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+      assertStrictOrcaJsonValue((value as Record<string, unknown>)[key], `${path}.${key}`, seen)
+    }
+  } finally {
+    seen.delete(value)
+  }
+}
 
 function createStrictOrcaStorageMock(opts?: {
   initial?: Iterable<[string, unknown]>
@@ -1950,6 +2002,18 @@ function createStrictOrcaStorageMock(opts?: {
       if (opts?.setDelayMs) {
         await new Promise((r) => setTimeout(r, opts.setDelayMs))
       }
+      if (
+        typeof key !== 'string' ||
+        key.length < 1 ||
+        key.length > ORCA_MAX_STORAGE_KEY_LEN ||
+        ORCA_RESERVED_STORAGE_KEYS.has(key)
+      ) {
+        const e = new Error('key: Invalid input') as Error & { code?: string }
+        e.code = 'invalid_params'
+        throw e
+      }
+      // Enforce Orca's strict Zod z.json() BEFORE JSON.stringify (catches undefined props & NaN/Infinity!)
+      assertStrictOrcaJsonValue(value, 'value')
       const err = opts?.failOnSet?.(key, value, idx)
       if (err) throw err
       const encoded = JSON.stringify(value)
@@ -1958,6 +2022,13 @@ function createStrictOrcaStorageMock(opts?: {
         const e = new Error(
           `storage.set(${key}) value too large: ${valBytes} > ${ORCA_MAX_SINGLE_VALUE_BYTES}`
         ) as Error & { code?: string }
+        e.code = 'too_large'
+        throw e
+      }
+      if (!store.has(key) && store.size + 1 > ORCA_MAX_STORAGE_KEYS) {
+        const e = new Error(`storage key limit exceeded: > ${ORCA_MAX_STORAGE_KEYS}`) as Error & {
+          code?: string
+        }
         e.code = 'too_large'
         throw e
       }
@@ -2725,4 +2796,72 @@ test('v1.13.0 Storage Sharding #8: Mixed-generation p0 overwrite on Flush #2 chu
   const loadedAllMismatch = await readerAllMismatch.loadShardedFromStorage(storage)
   assert.equal(loadedAllMismatch, false)
   assert.equal(readerAllMismatch.size, 0)
+})
+
+test('v1.13.0 Storage Sharding #9: Sanitizes undefined/non-finite fields for Orca Zod z.json() validation and supports string-encoded shard reload', async () => {
+  const { store, storage } = createStrictOrcaStorageMock()
+
+  // 1. Confirm the strict mock reproduces Orca 1.4.0's exact Zod z.json() rejections
+  await assert.rejects(
+    () => storage.set('test.undef', { version: 1, branch: undefined }),
+    /Invalid input/
+  )
+  await assert.rejects(
+    () => storage.set('test.nan', { version: 1, badNum: Number.NaN }),
+    /Invalid input/
+  )
+  await assert.rejects(
+    () => storage.set('test.inf', { version: 1, badNum: Number.POSITIVE_INFINITY }),
+    /Invalid input/
+  )
+
+  // 2. Seed SessionMetrics with explicit undefined optional properties (as produced by adapters/cloneSessionMetrics)
+  const writer = new PersistentSessionCache({ minAgeMs: 0 })
+  const nowMs = Date.now()
+  for (let i = 0; i < 20; i++) {
+    const sess = makeSyntheticSession(i, nowMs)
+    // Explicitly set own properties to undefined (mirrors real adapter objects)
+    ;(sess as any).branch = undefined
+    ;(sess as any).cwd = undefined
+    ;(sess as any).model = undefined
+    if (sess.latestTurn) (sess.latestTurn as any).model = undefined
+    if (sess.turns[0]) (sess.turns[0] as any).model = undefined
+    writer.set('claude', `/tmp/zod/${sess.sessionId}.jsonl`, 4000 + i, sess.updatedAt, '', sess, nowMs)
+  }
+
+  // Must succeed cleanly under strict Orca Zod z.json() mock with zero 'value: Invalid input'
+  const saved = await writer.saveShardedToStorage(storage)
+  assert.equal(saved.meta.entryCount, 20)
+  assert.equal(writer.isDirty(), false)
+
+  // Reload and verify all 20 entries restored cleanly
+  const readerObj = new PersistentSessionCache({ minAgeMs: 0 })
+  assert.equal(await readerObj.loadShardedFromStorage(storage), true)
+  assert.equal(readerObj.size, 20)
+
+  // 3. Backward-compatible string-encoded meta & chunk reload (and graceful degradation on corrupt string)
+  const stringStore = new Map<string, unknown>()
+  stringStore.set(
+    PERSISTENT_SESSION_CACHE_META_KEY,
+    JSON.stringify(store.get(PERSISTENT_SESSION_CACHE_META_KEY))
+  )
+  for (let c = 0; c < saved.meta.chunkCount; c++) {
+    const key = getPersistentSessionCacheChunkKey(c)
+    stringStore.set(key, JSON.stringify(store.get(key)))
+  }
+  const stringStorage = createStrictOrcaStorageMock({ initial: stringStore }).storage
+  const readerStr = new PersistentSessionCache({ minAgeMs: 0 })
+  assert.equal(await readerStr.loadShardedFromStorage(stringStorage), true)
+  assert.equal(readerStr.size, 20)
+
+  // Corrupt string chunk degrades cleanly without throwing
+  const corruptStrStorage = createStrictOrcaStorageMock({
+    initial: [
+      [PERSISTENT_SESSION_CACHE_META_KEY, JSON.stringify(store.get(PERSISTENT_SESSION_CACHE_META_KEY))],
+      [getPersistentSessionCacheChunkKey(0), '{not valid json']
+    ]
+  }).storage
+  const readerCorrupt = new PersistentSessionCache({ minAgeMs: 0 })
+  assert.equal(await readerCorrupt.loadShardedFromStorage(corruptStrStorage), false)
+  assert.equal(readerCorrupt.size, 0)
 })
